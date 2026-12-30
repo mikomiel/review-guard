@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/mikomiel/review-guard/internal/buildinfo"
+	"github.com/mikomiel/review-guard/internal/config"
 )
 
 type failingWriter struct {
@@ -59,7 +63,7 @@ func TestRun(t *testing.T) {
 			name:          "short help flag",
 			args:          []string{"-h"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard [options] [command]",
+			wantStdoutHas: "config init",
 		},
 		{
 			name:          "long help flag",
@@ -102,6 +106,61 @@ func TestRun(t *testing.T) {
 			args:          []string{"version", "extra"},
 			wantCode:      2,
 			wantStderrHas: "unexpected arguments for version",
+		},
+		{
+			name:          "config without subcommand",
+			args:          []string{"config"},
+			wantCode:      2,
+			wantStderrHas: "Usage: review-guard config <subcommand>",
+		},
+		{
+			name:          "config help",
+			args:          []string{"config", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard config <subcommand>",
+		},
+		{
+			name:          "config unknown subcommand",
+			args:          []string{"config", "bogus"},
+			wantCode:      2,
+			wantStderrHas: `unknown config subcommand "bogus"`,
+		},
+		{
+			name:          "config init help",
+			args:          []string{"config", "init", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard config init",
+		},
+		{
+			name:          "config init extra positional argument",
+			args:          []string{"config", "init", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for config init",
+		},
+		{
+			name:          "config init empty output flag",
+			args:          []string{"config", "init", "--output", ""},
+			wantCode:      2,
+			wantStderrHas: "--output must not be empty",
+		},
+		{
+			name:       "config init to stdout minimal",
+			args:       []string{"config", "init", "--output", "-"},
+			wantCode:   0,
+			wantStdout: config.StarterTOML(false),
+		},
+		{
+			name:       "config init to stdout tiered",
+			args:       []string{"config", "init", "--output", "-", "--tiered"},
+			wantCode:   0,
+			wantStdout: config.StarterTOML(true),
+		},
+		{
+			name:           "config init stdout write error",
+			args:           []string{"config", "init", "--output", "-"},
+			failStdoutWith: errors.New("broken pipe"),
+			wantCode:       1,
+			wantStderrHas:  "write starter config: broken pipe",
 		},
 		{
 			name:          "canceled context",
@@ -168,5 +227,89 @@ func TestRun(t *testing.T) {
 				t.Fatalf("stderr = %q, want substring %q", gotErr, tc.wantStderrHas)
 			}
 		})
+	}
+}
+
+func TestConfigInitFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	minPath := filepath.Join(dir, "review-guard.toml")
+	tieredPath := filepath.Join(dir, "tiered.toml")
+
+	// Initial minimal write succeeds and emits deterministic JSON confirmation.
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"config", "init", "--output", minPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("minimal init exit = %d, stderr = %q", code, stderr.String())
+	}
+	wantJSONBytes, err := json.Marshal(configInitOutput{OK: true, Path: minPath, Tiered: false}, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("marshal expected JSON: %v", err)
+	}
+	if got := stdout.String(); got != string(wantJSONBytes)+"\n" {
+		t.Fatalf("stdout = %q, want %q", got, string(wantJSONBytes)+"\n")
+	}
+	gotContent, err := os.ReadFile(minPath)
+	if err != nil {
+		t.Fatalf("read minPath: %v", err)
+	}
+	if string(gotContent) != config.StarterTOML(false) {
+		t.Fatalf("minPath content mismatch")
+	}
+
+	// Refuses overwriting existing file when --force is omitted.
+	stdout.Reset()
+	stderr.Reset()
+	sentinel := "# keep me\n"
+	if err := os.WriteFile(minPath, []byte(sentinel), 0o644); err != nil {
+		t.Fatalf("seed sentinel: %v", err)
+	}
+	code = run(context.Background(), []string{"config", "init", "--output", minPath}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("existing file init exit = %d, want 2 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("unexpected stdout on refusal: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "refuse to overwrite") {
+		t.Fatalf("stderr = %q, want overwrite refusal", stderr.String())
+	}
+	afterRefusal, err := os.ReadFile(minPath)
+	if err != nil {
+		t.Fatalf("read after refusal: %v", err)
+	}
+	if string(afterRefusal) != sentinel {
+		t.Fatalf("file was modified on refusal: %q", string(afterRefusal))
+	}
+
+	// Overwrites with --force and writes tiered content.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"config", "init", "--output", minPath, "--tiered", "--force"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("force tiered init exit = %d, stderr = %q", code, stderr.String())
+	}
+	afterForce, err := os.ReadFile(minPath)
+	if err != nil {
+		t.Fatalf("read after force: %v", err)
+	}
+	if string(afterForce) != config.StarterTOML(true) {
+		t.Fatalf("minPath after --force --tiered mismatch")
+	}
+
+	// Dedicated tiered path succeeds.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"config", "init", "--output", tieredPath, "--tiered"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("tiered init exit = %d, stderr = %q", code, stderr.String())
+	}
+	var parsed configInitOutput
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal stdout JSON: %v", err)
+	}
+	if !parsed.OK || parsed.Path != tieredPath || !parsed.Tiered {
+		t.Fatalf("parsed JSON = %+v", parsed)
 	}
 }

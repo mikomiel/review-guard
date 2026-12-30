@@ -1,0 +1,68 @@
+# review-guard tiered starter configuration (synthetic example values only).
+# Replace app_id, installation_id, identity, and environment variable names
+# for your deployment. Never place private keys or API tokens inline.
+
+[forge.github]
+enabled = true
+app_id = 123456
+installation_id = 789012
+identity = "my-reviewer[bot]"
+private_key_env = "GITHUB_APP_PRIVATE_KEY"
+api_base_url = "https://api.github.com"
+git_remote_base = "https://github.com"
+
+[reviewers.docs]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5-mini"
+api_key_env = "OPENAI_API_KEY"
+max_turns = 12
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+max_turns = 20
+
+[reviewers.secondary]
+kind = "direct"
+api_family = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+max_turns = 20
+
+[routing]
+default_reviewer = "primary"
+tier_docs = "docs"
+tier_ordinary = "primary"
+tier_protected_stage1 = "primary"
+tier_protected_stage2 = "secondary"
+
+[policy]
+max_diff_bytes = 2097152
+ordinary_max_diff_bytes = 524288
+budget_seconds = 900
+step_timeout_seconds = 300
+fallback_margin_seconds = 60
+timeout_seconds = 300
+first_progress_timeout_seconds = 60
+idle_timeout_seconds = 120
+docs_paths = ["README.md", "docs/*.md", "examples/*.toml"]
+protected_paths = [".github/**", "cmd/**", "internal/**", "go.mod", "go.sum"]
+allow_fork_reviews = false
+fork_allowed_reviewers = []
+docs_forbidden = ["secondary"]
+
+[classifier]
+mode = "off"
+
+[stop_rule]
+enabled = true
+max_rejections = 3
+
+# [triggers]
+# webhook_secret_env = "GITHUB_WEBHOOK_SECRET"

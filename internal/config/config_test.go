@@ -1,0 +1,584 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mikomiel/review-guard/internal/contract"
+)
+
+const minimalValidTOML = `
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = "GITHUB_APP_PRIVATE_KEY"
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[routing]
+default_reviewer = "primary"
+`
+
+func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want refusal %s", want)
+	}
+	ref, ok := errors.AsType[*contract.RefusalError](err)
+	if !ok {
+		t.Fatalf("err = %T (%v), want *contract.RefusalError(%s)", err, err, want)
+	}
+	if ref.Code != want {
+		t.Fatalf("refusal code = %s, want %s (detail: %s)", ref.Code, want, ref.Error())
+	}
+}
+
+func TestParseValidConfigs(t *testing.T) {
+	t.Parallel()
+
+	absKey := filepath.Join(t.TempDir(), "app.pem")
+	absBin := filepath.Join(t.TempDir(), "reviewer-bin")
+
+	tests := []struct {
+		name  string
+		toml  string
+		check func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "minimal github direct config applies defaults",
+			toml: minimalValidTOML,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Forge.GitHub.APIBaseURL != "https://api.github.com" {
+					t.Fatalf("APIBaseURL = %q, want default", cfg.Forge.GitHub.APIBaseURL)
+				}
+				if cfg.Forge.GitHub.GitRemoteBase != "https://github.com" {
+					t.Fatalf("GitRemoteBase = %q, want default", cfg.Forge.GitHub.GitRemoteBase)
+				}
+				if cfg.Reviewers["primary"].MaxTurns != 20 {
+					t.Fatalf("MaxTurns = %d, want 20", cfg.Reviewers["primary"].MaxTurns)
+				}
+				if *cfg.Policy.MaxDiffBytes != 2<<20 {
+					t.Fatalf("MaxDiffBytes = %d, want %d", *cfg.Policy.MaxDiffBytes, 2<<20)
+				}
+			},
+		},
+		{
+			name: "private_key_file parses purely without touching disk",
+			toml: `
+[forge.github]
+app_id = 1
+installation_id = 2
+identity = "my-reviewer[bot]"
+private_key_file = '` + absKey + `'
+
+[reviewers.primary]
+kind = "direct"
+api_family = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+max_turns = 100
+`,
+		},
+		{
+			name: "private_key_cmd and loopback URLs",
+			toml: `
+[forge.github]
+app_id = 1
+installation_id = 2
+identity = "my-reviewer[bot]"
+private_key_cmd = ["cat-key", "--profile", "ci"]
+api_base_url = "http://127.0.0.1:8080/api/v3"
+git_remote_base = "http://localhost:3000"
+
+[reviewers.local_v6]
+kind = "direct"
+api_family = "openai"
+base_url = "http://[::1]:8081/v1"
+model = "local-model"
+api_key_env = "LOCAL_API_KEY"
+`,
+		},
+		{
+			name: "forgejo-only config with cli adapters",
+			toml: `
+[forge.forgejo]
+enabled = true
+base_url = "https://forge.example.test"
+identity = "review-bot"
+token_env = "FORGEJO_TOKEN"
+
+[reviewers.pi_rev]
+kind = "pi"
+
+[reviewers.vibe_rev]
+kind = "vibe"
+
+[reviewers.claude_rev]
+kind = "claude"
+binary = "claude"
+
+[reviewers.codex_rev]
+kind = "codex"
+binary = "codex"
+
+[reviewers.cmd_rev]
+kind = "command"
+binary = '` + absBin + `'
+args = ["--json"]
+
+[routing]
+default_reviewer = "cmd_rev"
+
+[classifier]
+mode = "shadow"
+primary_url = "https://classifier.example.test/score"
+threshold = 0.75
+
+[stop_rule]
+enabled = true
+max_rejections = 2
+`,
+		},
+		{
+			name: "docs_forbidden allows distinct tier_docs reviewer",
+			toml: `
+[reviewers.docs]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5-mini"
+api_key_env = "OPENAI_API_KEY"
+
+[reviewers.deep]
+kind = "direct"
+api_family = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[routing]
+default_reviewer = "deep"
+tier_docs = "docs"
+tier_ordinary = "deep"
+
+[policy]
+docs_forbidden = ["deep"]
+`,
+		},
+		{
+			name: "disabled github section is ignored",
+			toml: `
+[forge.github]
+enabled = false
+
+[reviewers.primary]
+kind = "claude"
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := Parse([]byte(tc.toml))
+			if err != nil {
+				t.Fatalf("Parse() unexpected error: %v", err)
+			}
+			if tc.check != nil {
+				tc.check(t, cfg)
+			}
+		})
+	}
+}
+
+func TestParseInvalidConfigs(t *testing.T) {
+	t.Parallel()
+
+	fakePEM := "-----" + "BEGIN " + "PRIVATE KEY-----"
+	fakeSK := "sk" + "-example-not-real"
+	relKey := filepath.Join("relative", "key.pem")
+	traversalKey := t.TempDir() + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "escape.pem"
+
+	tests := []struct {
+		name string
+		toml string
+		want contract.RefusalCode
+	}{
+		{
+			name: "unknown top-level field",
+			toml: minimalValidTOML + "\nextra_field = true\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "unknown inline api_key rejected",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, `api_key = "`+fakeSK+`"`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "trailing tokens rejected",
+			toml: minimalValidTOML + "\n[routing] trailing\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "case-insensitive duplicate reviewer names",
+			toml: minimalValidTOML + `
+[reviewers.Primary]
+kind = "claude"
+`,
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "case-colliding struct keys",
+			toml: strings.Replace(minimalValidTOML, "app_id = 123", "app_id = 123\nAPP_ID = 999", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer name syntax",
+			toml: strings.ReplaceAll(minimalValidTOML, "primary", "Bad.Name"),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "missing reviewers section",
+			toml: `
+[forge.github]
+enabled = false
+`,
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "missing github key source",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`+"\n", "", 1),
+			want: contract.RefusalAppConfigMissing,
+		},
+		{
+			name: "multiple github key sources",
+			toml: strings.Replace(
+				minimalValidTOML,
+				`private_key_env = "GITHUB_APP_PRIVATE_KEY"`,
+				"private_key_env = \"GITHUB_APP_PRIVATE_KEY\"\nprivate_key_file = '/var/lib/review-guard/key.pem'",
+				1,
+			),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "empty private_key_cmd slice",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_cmd = []`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "inline PEM in private_key_file",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = "`+fakePEM+`"`, 1),
+			want: contract.RefusalAppKeyInvalid,
+		},
+		{
+			name: "inline PEM in private_key_env",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_env = "`+fakePEM+`"`, 1),
+			want: contract.RefusalAppKeyInvalid,
+		},
+		{
+			name: "inline PEM in private_key_cmd",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_cmd = ["echo", "`+fakePEM+`"]`, 1),
+			want: contract.RefusalAppKeyInvalid,
+		},
+		{
+			name: "token-like value in api_key_env",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, `api_key_env = "`+fakeSK+`"`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "relative private_key_file rejected",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+relKey+`'`, 1),
+			want: contract.RefusalAppConfigUnsafe,
+		},
+		{
+			name: "parent traversal private_key_file rejected",
+			toml: strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+traversalKey+`'`, 1),
+			want: contract.RefusalAppConfigUnsafe,
+		},
+		{
+			name: "non-positive app_id",
+			toml: strings.Replace(minimalValidTOML, "app_id = 123", "app_id = 0", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid github identity",
+			toml: strings.Replace(minimalValidTOML, `identity = "my-reviewer[bot]"`, `identity = "bad identity!"`, 1),
+			want: contract.RefusalAppIdentityInvalid,
+		},
+		{
+			name: "non-https non-loopback reviewer base_url",
+			toml: strings.Replace(minimalValidTOML, `https://api.openai.com/v1`, `http://example.test/v1`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "base_url with userinfo",
+			toml: strings.Replace(minimalValidTOML, `https://api.openai.com/v1`, `https://user:pass@example.test/v1`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "base_url with fragment",
+			toml: strings.Replace(minimalValidTOML, `https://api.openai.com/v1`, `https://example.test/v1#frag`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer kind",
+			toml: strings.Replace(minimalValidTOML, `kind = "direct"`, `kind = "magic"`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid direct api_family",
+			toml: strings.Replace(minimalValidTOML, `api_family = "openai"`, `api_family = "other"`, 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "direct max_turns out of range",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\nmax_turns = 101", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "command reviewer missing binary",
+			toml: `
+[reviewers.cmd]
+kind = "command"
+`,
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "command reviewer shell metacharacters in binary",
+			toml: `
+[reviewers.cmd]
+kind = "command"
+binary = "sh;id"
+`,
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "command reviewer relative path binary",
+			toml: `
+[reviewers.cmd]
+kind = "command"
+binary = "./bin/reviewer"
+`,
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "unknown reviewer in routing.tier_protected_stage2",
+			toml: minimalValidTOML + `tier_protected_stage2 = "missing"` + "\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "unknown reviewer in policy.fork_allowed_reviewers",
+			toml: minimalValidTOML + "\n[policy]\nfork_allowed_reviewers = [\"missing\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "docs_forbidden violates explicit tier_docs",
+			toml: minimalValidTOML + "tier_docs = \"primary\"\n\n[policy]\ndocs_forbidden = [\"primary\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "docs_forbidden violates implicit default_reviewer docs fallback",
+			toml: minimalValidTOML + "\n[policy]\ndocs_forbidden = [\"primary\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "explicit zero timeout rejected",
+			toml: minimalValidTOML + "\n[policy]\ntimeout_seconds = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "first_progress_timeout_seconds > timeout_seconds",
+			toml: minimalValidTOML + "\n[policy]\ntimeout_seconds = 30\nfirst_progress_timeout_seconds = 31\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "idle_timeout_seconds > timeout_seconds",
+			toml: minimalValidTOML + "\n[policy]\ntimeout_seconds = 30\nidle_timeout_seconds = 31\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "step_timeout_seconds > budget_seconds",
+			toml: minimalValidTOML + "\n[policy]\nbudget_seconds = 60\nstep_timeout_seconds = 61\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "fallback_margin_seconds >= budget_seconds",
+			toml: minimalValidTOML + "\n[policy]\nbudget_seconds = 60\nfallback_margin_seconds = 60\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "budget_seconds = 1 without fallback_margin_seconds",
+			toml: minimalValidTOML + "\n[policy]\nbudget_seconds = 1\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "ordinary_max_diff_bytes > max_diff_bytes",
+			toml: minimalValidTOML + "\n[policy]\nmax_diff_bytes = 100\nordinary_max_diff_bytes = 101\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid classifier mode",
+			toml: minimalValidTOML + "\n[classifier]\nmode = \"auto\"\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "active classifier missing primary_url",
+			toml: minimalValidTOML + "\n[classifier]\nmode = \"escalate_only\"\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "classifier threshold out of range",
+			toml: minimalValidTOML + "\n[classifier]\nmode = \"shadow\"\nprimary_url = \"https://example.test\"\nthreshold = 1.1\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "stop_rule enabled with zero max_rejections",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers with both secret env and file",
+			toml: minimalValidTOML + "\n[triggers]\nwebhook_secret_env = \"HOOK_SECRET\"\nwebhook_secret_file = '/var/lib/review-guard/hook'\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "forgejo missing token source",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\n",
+			want: contract.RefusalAppConfigMissing,
+		},
+		{
+			name: "forgejo both token sources",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\ntoken_file = '/var/lib/review-guard/tok'\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "oversized config rejected",
+			toml: minimalValidTOML + "\n# " + strings.Repeat("a", MaxConfigBytes),
+			want: contract.RefusalConfigInvalid,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(tc.toml))
+			assertRefusal(t, err, tc.want)
+		})
+	}
+}
+
+func TestValidatePrivateFileAndLoadFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	goodKey := filepath.Join(dir, "good.pem")
+	if err := os.WriteFile(goodKey, []byte("synthetic"), 0o600); err != nil {
+		t.Fatalf("write goodKey: %v", err)
+	}
+	if err := ValidatePrivateFile(goodKey); err != nil {
+		t.Fatalf("ValidatePrivateFile(goodKey) error = %v", err)
+	}
+
+	missingKey := filepath.Join(dir, "missing.pem")
+	assertRefusal(t, ValidatePrivateFile(missingKey), contract.RefusalAppConfigMissing)
+
+	worldReadable := filepath.Join(dir, "open.pem")
+	if err := os.WriteFile(worldReadable, []byte("synthetic"), 0o600); err != nil {
+		t.Fatalf("write worldReadable: %v", err)
+	}
+	if err := os.Chmod(worldReadable, 0o644); err != nil {
+		t.Fatalf("chmod worldReadable: %v", err)
+	}
+	assertRefusal(t, ValidatePrivateFile(worldReadable), contract.RefusalAppConfigUnsafe)
+
+	symlinkKey := filepath.Join(dir, "link.pem")
+	if err := os.Symlink(goodKey, symlinkKey); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	assertRefusal(t, ValidatePrivateFile(symlinkKey), contract.RefusalAppConfigUnsafe)
+
+	subDir := filepath.Join(dir, "keydir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	assertRefusal(t, ValidatePrivateFile(subDir), contract.RefusalAppConfigUnsafe)
+
+	goodCfg := filepath.Join(dir, "good.toml")
+	cfgContent := strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+goodKey+`'`, 1)
+	if err := os.WriteFile(goodCfg, []byte(cfgContent), 0o644); err != nil {
+		t.Fatalf("write goodCfg: %v", err)
+	}
+	if _, err := LoadFile(goodCfg); err != nil {
+		t.Fatalf("LoadFile(goodCfg) error = %v", err)
+	}
+
+	badCfg := filepath.Join(dir, "bad.toml")
+	badContent := strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+worldReadable+`'`, 1)
+	if err := os.WriteFile(badCfg, []byte(badContent), 0o644); err != nil {
+		t.Fatalf("write badCfg: %v", err)
+	}
+	assertRefusal(t, func() error { _, err := LoadFile(badCfg); return err }(), contract.RefusalAppConfigUnsafe)
+
+	bigCfg := filepath.Join(dir, "big.toml")
+	if err := os.WriteFile(bigCfg, []byte(minimalValidTOML+"\n# "+strings.Repeat("x", MaxConfigBytes)), 0o644); err != nil {
+		t.Fatalf("write bigCfg: %v", err)
+	}
+	_, err := LoadFile(bigCfg)
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+
+	_, err = LoadFile(subDir)
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
+func TestStarterAndExampleConfigs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		tiered      bool
+		examplePath string
+	}{
+		{
+			name:        "minimal",
+			tiered:      false,
+			examplePath: filepath.Join("..", "..", "examples", "review-guard.toml"),
+		},
+		{
+			name:        "tiered",
+			tiered:      true,
+			examplePath: filepath.Join("..", "..", "examples", "review-guard-tiered.toml"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			starter := StarterTOML(tc.tiered)
+			if _, err := Parse([]byte(starter)); err != nil {
+				t.Fatalf("Parse(StarterTOML(%v)) error = %v", tc.tiered, err)
+			}
+			disk, err := os.ReadFile(tc.examplePath)
+			if err != nil {
+				t.Fatalf("ReadFile(%q) error = %v", tc.examplePath, err)
+			}
+			if _, err := Parse(disk); err != nil {
+				t.Fatalf("Parse(%q) error = %v", tc.examplePath, err)
+			}
+			if string(disk) != starter {
+				t.Fatalf("%s differs from StarterTOML(%v)", tc.examplePath, tc.tiered)
+			}
+		})
+	}
+}
