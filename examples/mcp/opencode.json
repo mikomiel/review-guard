@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "review-guard": {
+      "type": "local",
+      "command": [
+        "review-guard",
+        "mcp",
+        "--config",
+        "/path/to/review-guard.toml"
+      ],
+      "environment": {
+        "GITHUB_APP_PRIVATE_KEY": "{env:GITHUB_APP_PRIVATE_KEY}",
+        "OPENAI_API_KEY": "{env:OPENAI_API_KEY}"
+      },
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,282 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/mikomiel/review-guard/internal/buildinfo"
+	"github.com/mikomiel/review-guard/internal/config"
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/engine"
+	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/gitproof"
+	"github.com/mikomiel/review-guard/internal/mcpserver"
+	"github.com/mikomiel/review-guard/internal/verdict"
+)
+
+func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if err := ctx.Err(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitUnexpected
+	}
+
+	fs := flag.NewFlagSet(binaryName+" mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	cfgPath := fs.String("config", "", "path to TOML configuration file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if werr := writeMCPUsage(stdout); werr != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: write usage: %v\n", binaryName, werr)
+				return contract.ExitUnexpected
+			}
+			return contract.ExitOK
+		}
+		return contract.ExitRefusal
+	}
+	if rest := fs.Args(); len(rest) != 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments for mcp: %v\n", binaryName, rest)
+		return contract.ExitRefusal
+	}
+	if strings.TrimSpace(*cfgPath) == "" {
+		_, _ = fmt.Fprintf(stderr, "%s: mcp --config is required\n", binaryName)
+		return contract.ExitRefusal
+	}
+
+	cfg, err := config.LoadFile(*cfgPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+	ghCfg := cfg.Forge.GitHub
+	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: %s: forge.github is not enabled in configuration\n", binaryName, contract.RefusalAppConfigMissing)
+		return contract.ExitRefusal
+	}
+
+	allowed := make([]string, 0, len(cfg.Reviewers))
+	for name := range cfg.Reviewers {
+		allowed = append(allowed, name)
+	}
+	slices.Sort(allowed)
+
+	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	deps := mcpserver.Deps{
+		Verify: func(callCtx context.Context, req mcpserver.VerifyInput) (*contract.ReviewResult, error) {
+			res := contract.ReviewResult{
+				Schema:      contract.SchemaVersion,
+				Repository:  req.Repository,
+				PullRequest: req.PullRequest,
+			}
+			err := executeVerify(callCtx, *cfgPath, req.Repository, req.PullRequest, req.ExpectedBase, req.ExpectedHead, &res)
+			if err != nil {
+				return &res, err
+			}
+			res.OK = true
+			return &res, nil
+		},
+		Review: func(callCtx context.Context, req mcpserver.ReviewInput) (*contract.ReviewResult, error) {
+			mode := engine.PostMode(req.Post)
+			if mode == "" {
+				mode = engine.PostNone
+			}
+			engReq := engine.RunRequest{
+				Repository:     req.Repository,
+				PullRequest:    req.PullRequest,
+				Post:           mode,
+				ExpectedBase:   req.ExpectedBase,
+				ExpectedHead:   req.ExpectedHead,
+				SinceHead:      req.SinceHead,
+				Focus:          req.Focus,
+				NoCleanRefresh: req.NoCleanRefresh,
+			}
+			return executeReview(callCtx, *cfgPath, req.Reviewer, engReq, stderr)
+		},
+		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
+			return executeStatus(callCtx, *cfgPath, req)
+		},
+	}
+
+	srv, err := mcpserver.New(mcpserver.Options{
+		Version:          buildinfo.Version(),
+		Mode:             "configured (review_pr defaults to post=\"none\"; post=\"comment\" or \"review\" allowed)",
+		AllowedReviewers: allowed,
+		Logger:           logger,
+		Secrets:          collectConfiguredSecrets(cfg),
+	}, deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: init mcp server: %v\n", binaryName, err)
+		return contract.ExitUnexpected
+	}
+
+	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: mcp server stopped: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+	return contract.ExitOK
+}
+
+func executeStatus(ctx context.Context, cfgPath string, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	ghCfg := cfg.Forge.GitHub
+	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
+		return nil, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
+	}
+
+	var maxDiffBytes int64
+	if cfg.Policy.MaxDiffBytes != nil {
+		maxDiffBytes = *cfg.Policy.MaxDiffBytes
+	}
+	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	identity, err := client.GetIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pr, err := client.GetPullRequest(ctx, req.Repository, req.PullRequest)
+	if err != nil {
+		return nil, err
+	}
+	reviews, err := client.ListReviews(ctx, req.Repository, req.PullRequest)
+	if err != nil {
+		return nil, err
+	}
+	comments, err := client.ListIssueComments(ctx, req.Repository, req.PullRequest)
+	if err != nil {
+		return nil, err
+	}
+
+	reviewInfos := make([]gitproof.ReviewInfo, 0, len(reviews))
+	ownReviews := make([]mcpserver.OwnReviewStatus, 0)
+	matchingMarkers := make([]string, 0)
+
+	var latestOwnCR int64
+	var latestOwnCRTime time.Time
+	var latestOwnApproveTime time.Time
+	var latestOwnApproveID int64
+	hasOwnApprove := false
+
+	for _, r := range reviews {
+		reviewInfos = append(reviewInfos, gitproof.ReviewInfo{
+			ID:          r.ID,
+			Author:      r.Author,
+			State:       r.State,
+			SubmittedAt: r.SubmittedAt,
+			Body:        r.Body,
+		})
+		if !strings.EqualFold(r.Author, identity) {
+			continue
+		}
+		recBase, recHead, _ := verdict.ExtractRecordedChange(r.Body, verdict.DefaultLegacyMarkerPrefix)
+		matches := verdict.NamesHead(r.Body, pr.HeadSHA, verdict.DefaultLegacyMarkerPrefix)
+		if matches {
+			matchingMarkers = append(matchingMarkers, fmt.Sprintf("review:%d", r.ID))
+		}
+		ownReviews = append(ownReviews, mcpserver.OwnReviewStatus{
+			ID:           r.ID,
+			State:        r.State,
+			SubmittedAt:  r.SubmittedAt,
+			RecordedBase: recBase,
+			RecordedHead: recHead,
+			MatchesHead:  matches,
+			HTMLURL:      r.HTMLURL,
+		})
+
+		ts, _ := time.Parse(time.RFC3339Nano, r.SubmittedAt)
+		switch strings.ToUpper(r.State) {
+		case "CHANGES_REQUESTED":
+			if latestOwnCR == 0 || ts.After(latestOwnCRTime) || (ts.Equal(latestOwnCRTime) && r.ID > latestOwnCR) {
+				latestOwnCR = r.ID
+				latestOwnCRTime = ts
+			}
+		case "APPROVED":
+			if !hasOwnApprove || ts.After(latestOwnApproveTime) || (ts.Equal(latestOwnApproveTime) && r.ID > latestOwnApproveID) {
+				hasOwnApprove = true
+				latestOwnApproveTime = ts
+				latestOwnApproveID = r.ID
+			}
+		}
+	}
+
+	openCRs := []int64{}
+	if latestOwnCR != 0 && (!hasOwnApprove || latestOwnCRTime.After(latestOwnApproveTime) || (latestOwnCRTime.Equal(latestOwnApproveTime) && latestOwnCR > latestOwnApproveID)) {
+		openCRs = append(openCRs, latestOwnCR)
+	}
+
+	for _, c := range comments {
+		if !strings.EqualFold(c.Author, identity) {
+			continue
+		}
+		if verdict.NamesHead(c.Body, pr.HeadSHA, verdict.DefaultLegacyMarkerPrefix) {
+			matchingMarkers = append(matchingMarkers, fmt.Sprintf("comment:%d", c.ID))
+		}
+	}
+
+	vetoed, vetoReason := gitproof.HasExternalChangeRequest(reviewInfos, identity)
+	return &mcpserver.StatusOutput{
+		Repository:         pr.Repository,
+		PullRequest:        pr.Number,
+		State:              pr.State,
+		Draft:              pr.Draft,
+		IsFork:             pr.IsFork,
+		BaseRef:            pr.BaseRef,
+		BaseSHA:            pr.BaseSHA,
+		HeadRef:            pr.HeadRef,
+		HeadSHA:            pr.HeadSHA,
+		Author:             pr.Author,
+		ReviewerIdentity:   identity,
+		IdentityIsAuthor:   strings.EqualFold(identity, pr.Author),
+		OwnReviews:         ownReviews,
+		MatchingMarkers:    matchingMarkers,
+		OpenChangeRequests: openCRs,
+		ExternalVeto:       vetoed,
+		ExternalVetoReason: vetoReason,
+	}, nil
+}
+
+func collectConfiguredSecrets(cfg *config.Config) []string {
+	var out []string
+	addEnv := func(name string) {
+		if name == "" {
+			return
+		}
+		if val := os.Getenv(name); val != "" {
+			out = append(out, val)
+		}
+	}
+	addEnv(cfg.Forge.GitHub.PrivateKeyEnv)
+	addEnv(cfg.Forge.Forgejo.TokenEnv)
+	addEnv(cfg.Triggers.WebhookSecretEnv)
+	for _, rev := range cfg.Reviewers {
+		addEnv(rev.APIKeyEnv)
+	}
+	return out
+}
+
+func writeMCPUsage(w io.Writer) error {
+	_, err := fmt.Fprintf(w,
+		"Usage: %s mcp --config PATH\n\n"+
+			"Options:\n"+
+			"  --config PATH   Path to TOML configuration file\n"+
+			"  -h, --help      Print this usage message\n",
+		binaryName,
+	)
+	return err
+}

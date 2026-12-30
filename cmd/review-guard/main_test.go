@@ -108,6 +108,30 @@ func TestRun(t *testing.T) {
 			wantStderrHas: "invalid init-app --format",
 		},
 		{
+			name:          "mcp help flag",
+			args:          []string{"mcp", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard mcp",
+		},
+		{
+			name:          "mcp missing config",
+			args:          []string{"mcp"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "mcp unexpected positional arg",
+			args:          []string{"mcp", "--config", "cfg.toml", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for mcp",
+		},
+		{
+			name:          "mcp missing config file exits 2 with clean stdout",
+			args:          []string{"mcp", "--config", filepath.Join(t.TempDir(), "missing.toml")},
+			wantCode:      2,
+			wantStderrHas: "CONFIG_INVALID",
+		},
+		{
 			name:          "review help flag",
 			args:          []string{"review", "--help"},
 			wantCode:      0,

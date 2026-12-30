@@ -1,0 +1,24 @@
+{
+  "inputs": [
+    {
+      "id": "openai-api-key",
+      "type": "promptString",
+      "description": "Reviewer API key (referenced by api_key_env in review-guard.toml)",
+      "password": true
+    }
+  ],
+  "servers": {
+    "review-guard": {
+      "type": "stdio",
+      "command": "review-guard",
+      "args": [
+        "mcp",
+        "--config",
+        "/path/to/review-guard.toml"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "${input:openai-api-key}"
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "review-guard": {
+      "command": "review-guard",
+      "args": [
+        "mcp",
+        "--config",
+        "/path/to/review-guard.toml"
+      ],
+      "env": {
+        "GITHUB_APP_PRIVATE_KEY": "${env:GITHUB_APP_PRIVATE_KEY}",
+        "OPENAI_API_KEY": "${env:OPENAI_API_KEY}"
+      }
+    }
+  }
+}
