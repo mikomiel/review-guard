@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/mikomiel/review-guard/internal/buildinfo"
+	"github.com/mikomiel/review-guard/internal/contract"
 )
 
 const binaryName = "review-guard"
@@ -30,7 +30,7 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := ctx.Err(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
-		return 1
+		return contract.ExitUnexpected
 	}
 
 	fs := flag.NewFlagSet(binaryName, flag.ContinueOnError)
@@ -42,59 +42,62 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, flag.ErrHelp) {
 			if werr := writeUsage(stdout); werr != nil {
 				_, _ = fmt.Fprintf(stderr, "%s: write usage: %v\n", binaryName, werr)
-				return 1
+				return contract.ExitUnexpected
 			}
-			return 0
+			return contract.ExitOK
 		}
-		return 2
+		return contract.ExitRefusal
 	}
 
 	rest := fs.Args()
 	if *showVersion {
 		if len(rest) != 0 {
 			_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments with --version: %v\n", binaryName, rest)
-			return 2
+			return contract.ExitRefusal
 		}
 		return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
 	}
 
 	if len(rest) == 0 {
 		_ = writeUsage(stderr)
-		return 2
+		return contract.ExitRefusal
 	}
 
 	switch rest[0] {
 	case "version":
 		if len(rest) != 1 {
 			_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments for version: %v\n", binaryName, rest[1:])
-			return 2
+			return contract.ExitRefusal
 		}
 		return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
+	case "config":
+		return runConfig(ctx, rest[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, rest[0])
-		return 2
+		return contract.ExitRefusal
 	}
 }
 
 func writeJSON(stdout, stderr io.Writer, v any) int {
-	data, err := json.Marshal(v, json.Deterministic(true))
+	data, err := contract.MarshalDeterministicJSON(v)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: encode json output: %v\n", binaryName, err)
-		return 1
+		return contract.ExitUnexpected
 	}
 	data = append(data, '\n')
 	if _, err := stdout.Write(data); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: write json output: %v\n", binaryName, err)
-		return 1
+		return contract.ExitUnexpected
 	}
-	return 0
+	return contract.ExitOK
 }
 
 func writeUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
 		"Usage: %s [options] [command]\n\n"+
 			"Commands:\n"+
-			"  version    Print version information as JSON\n\n"+
+			"  config init    Write a starter TOML configuration\n"+
+			"  version        Print version information as JSON\n\n"+
 			"Options:\n"+
 			"  -version, --version    Print version information as JSON\n"+
 			"  -h, --help             Print this usage message\n",

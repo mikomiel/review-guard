@@ -1,0 +1,352 @@
+package contract
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"testing"
+)
+
+func TestExitCodes(t *testing.T) {
+	t.Parallel()
+
+	if ExitOK != 0 {
+		t.Fatalf("ExitOK = %d, want 0", ExitOK)
+	}
+	if ExitUnexpected != 1 {
+		t.Fatalf("ExitUnexpected = %d, want 1", ExitUnexpected)
+	}
+	if ExitRefusal != 2 {
+		t.Fatalf("ExitRefusal = %d, want 2", ExitRefusal)
+	}
+}
+
+func TestRefusalErrorAndExitCodeFor(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("boom")
+	ref := NewRefusal(RefusalConfigInvalid, "bad field")
+	wrappedRef := WrapRefusal(RefusalForgeTimeout, "request timed out", sentinel)
+	outer := fmt.Errorf("outer context: %w", wrappedRef)
+
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+	}{
+		{name: "nil error", err: nil, wantCode: ExitOK},
+		{name: "plain error", err: sentinel, wantCode: ExitUnexpected},
+		{name: "direct refusal", err: ref, wantCode: ExitRefusal},
+		{name: "wrapped refusal", err: wrappedRef, wantCode: ExitRefusal},
+		{name: "nested wrapped refusal", err: outer, wantCode: ExitRefusal},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ExitCodeFor(tc.err); got != tc.wantCode {
+				t.Fatalf("ExitCodeFor(%v) = %d, want %d", tc.err, got, tc.wantCode)
+			}
+		})
+	}
+
+	if got := ref.ExitCode(); got != ExitRefusal {
+		t.Fatalf("ExitCode() = %d, want %d", got, ExitRefusal)
+	}
+	if got := ref.Error(); got != "CONFIG_INVALID: bad field" {
+		t.Fatalf("ref.Error() = %q, want %q", got, "CONFIG_INVALID: bad field")
+	}
+	if got := wrappedRef.Error(); got != "FORGE_TIMEOUT: request timed out: boom" {
+		t.Fatalf("wrappedRef.Error() = %q, want %q", got, "FORGE_TIMEOUT: request timed out: boom")
+	}
+	if got := NewRefusal(RefusalCancelled, "").Error(); got != "CANCELLED" {
+		t.Fatalf("empty-detail Error() = %q, want %q", got, "CANCELLED")
+	}
+	if !errors.Is(outer, sentinel) {
+		t.Fatalf("errors.Is(outer, sentinel) = false, want true")
+	}
+	gotRef, ok := errors.AsType[*RefusalError](outer)
+	if !ok {
+		t.Fatalf("errors.AsType[*RefusalError](outer) = false, want true")
+	}
+	if gotRef.Code != RefusalForgeTimeout {
+		t.Fatalf("gotRef.Code = %q, want %q", gotRef.Code, RefusalForgeTimeout)
+	}
+
+	var nilRef *RefusalError
+	if got := nilRef.Error(); got != "<nil>" {
+		t.Fatalf("nilRef.Error() = %q, want %q", got, "<nil>")
+	}
+	if got := nilRef.Unwrap(); got != nil {
+		t.Fatalf("nilRef.Unwrap() = %v, want nil", got)
+	}
+}
+
+func TestIsValidRefusalCode(t *testing.T) {
+	t.Parallel()
+
+	allCodes := []RefusalCode{
+		RefusalArgumentInvalid,
+		RefusalConfigInvalid,
+		RefusalAppConfigMissing,
+		RefusalAppConfigUnsafe,
+		RefusalAppKeyInvalid,
+		RefusalAppKeyMissing,
+		RefusalAppIdentityMismatch,
+		RefusalAppIdentityInvalid,
+		RefusalAppIdentityUnavailable,
+		RefusalAppPermissionMissing,
+		RefusalAppTokenOverscoped,
+		RefusalAppTokenRefused,
+		RefusalAppTokenInvalid,
+		RefusalAppTokenUnavailable,
+		RefusalRefInvalid,
+		RefusalBaseMismatch,
+		RefusalHeadMismatch,
+		RefusalHeadMoved,
+		RefusalIdentityIsAuthor,
+		RefusalForkHead,
+		RefusalForkReviewerRefused,
+		RefusalReviewExists,
+		RefusalHistoryUnreadable,
+		RefusalDiffTooLarge,
+		RefusalLockUnsafe,
+		RefusalForgeError,
+		RefusalForgeTimeout,
+		RefusalForgeInvalidJSON,
+		RefusalForgeRateLimited,
+		RefusalNotACleanRefresh,
+		RefusalReviewerError,
+		RefusalReviewerUnavailable,
+		RefusalReviewerStalled,
+		RefusalReviewerNotStarted,
+		RefusalReviewerTimeout,
+		RefusalReviewerMalformed,
+		RefusalReviewerOutputOverflow,
+		RefusalVerdictMissing,
+		RefusalVerdictAmbiguous,
+		RefusalVerdictNotTerminal,
+		RefusalVerdictFenced,
+		RefusalVerdictIncomplete,
+		RefusalVerdictInconsistent,
+		RefusalVerdictInvalid,
+		RefusalCancelled,
+	}
+
+	if len(allCodes) != 45 {
+		t.Fatalf("len(allCodes) = %d, want 45", len(allCodes))
+	}
+
+	seen := make(map[RefusalCode]bool, len(allCodes))
+	for _, code := range allCodes {
+		if seen[code] {
+			t.Fatalf("duplicate refusal code %q", code)
+		}
+		seen[code] = true
+		if !IsValidRefusalCode(code) {
+			t.Fatalf("IsValidRefusalCode(%q) = false, want true", code)
+		}
+	}
+
+	invalid := []RefusalCode{"", "UNKNOWN", "config_invalid", "REVIEWER_UNKNOWN"}
+	for _, code := range invalid {
+		if IsValidRefusalCode(code) {
+			t.Fatalf("IsValidRefusalCode(%q) = true, want false", code)
+		}
+	}
+}
+
+func TestIsRetryableReviewerRefusal(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		code RefusalCode
+		want bool
+	}{
+		{code: RefusalReviewerError, want: true},
+		{code: RefusalReviewerUnavailable, want: true},
+		{code: RefusalReviewerStalled, want: true},
+		{code: RefusalReviewerNotStarted, want: true},
+		{code: RefusalReviewerTimeout, want: false},
+		{code: RefusalReviewerMalformed, want: false},
+		{code: RefusalReviewerOutputOverflow, want: false},
+		{code: RefusalForgeError, want: false},
+		{code: RefusalConfigInvalid, want: false},
+		{code: RefusalCancelled, want: false},
+		{code: RefusalCode("UNKNOWN"), want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(string(tc.code), func(t *testing.T) {
+			t.Parallel()
+			if got := IsRetryableReviewerRefusal(tc.code); got != tc.want {
+				t.Fatalf("IsRetryableReviewerRefusal(%q) = %v, want %v", tc.code, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClosedEnums(t *testing.T) {
+	t.Parallel()
+
+	verdictTests := []struct {
+		v    VerdictDecision
+		want bool
+	}{
+		{v: VerdictApprove, want: true},
+		{v: VerdictRequestChanges, want: true},
+		{v: VerdictIncomplete, want: true},
+		{v: VerdictDecision("approve"), want: false},
+		{v: VerdictDecision(""), want: false},
+	}
+	for _, tc := range verdictTests {
+		if got := IsValidVerdictDecision(tc.v); got != tc.want {
+			t.Fatalf("IsValidVerdictDecision(%q) = %v, want %v", tc.v, got, tc.want)
+		}
+	}
+
+	severityTests := []struct {
+		s    Severity
+		want bool
+	}{
+		{s: SeverityBlocker, want: true},
+		{s: SeverityImportant, want: true},
+		{s: SeverityOptional, want: true},
+		{s: SeverityPreExisting, want: true},
+		{s: SeverityRuntimeOnlyGap, want: true},
+		{s: Severity("LOW"), want: false},
+		{s: Severity(""), want: false},
+	}
+	for _, tc := range severityTests {
+		if got := IsValidSeverity(tc.s); got != tc.want {
+			t.Fatalf("IsValidSeverity(%q) = %v, want %v", tc.s, got, tc.want)
+		}
+	}
+
+	earlierTests := []struct {
+		s    EarlierFindingStatus
+		want bool
+	}{
+		{s: EarlierResolved, want: true},
+		{s: EarlierStillPresent, want: true},
+		{s: EarlierSuperseded, want: true},
+		{s: EarlierWrong, want: true},
+		{s: EarlierFindingStatus("RESOLVED"), want: false},
+		{s: EarlierFindingStatus(""), want: false},
+	}
+	for _, tc := range earlierTests {
+		if got := IsValidEarlierFindingStatus(tc.s); got != tc.want {
+			t.Fatalf("IsValidEarlierFindingStatus(%q) = %v, want %v", tc.s, got, tc.want)
+		}
+	}
+}
+
+func TestMarshalDeterministicJSON(t *testing.T) {
+	t.Parallel()
+
+	m := map[string]int{
+		"zebra": 3,
+		"alpha": 1,
+		"mid":   2,
+	}
+	wantMap := `{"alpha":1,"mid":2,"zebra":3}`
+	first, err := MarshalDeterministicJSON(m)
+	if err != nil {
+		t.Fatalf("MarshalDeterministicJSON(map) error = %v", err)
+	}
+	if string(first) != wantMap {
+		t.Fatalf("got %s, want %s", first, wantMap)
+	}
+	for range 20 {
+		again, err := MarshalDeterministicJSON(m)
+		if err != nil {
+			t.Fatalf("MarshalDeterministicJSON(map) repeat error = %v", err)
+		}
+		if !bytes.Equal(first, again) {
+			t.Fatalf("non-deterministic output: %s != %s", first, again)
+		}
+	}
+
+	minimal := ReviewResult{
+		Schema:      SchemaVersion,
+		OK:          false,
+		RefusalCode: RefusalConfigInvalid,
+	}
+	gotMinimal, err := MarshalDeterministicJSON(minimal)
+	if err != nil {
+		t.Fatalf("MarshalDeterministicJSON(minimal) error = %v", err)
+	}
+	wantMinimal := `{"schema":"review-guard.v1","ok":false,"refusal_code":"CONFIG_INVALID"}`
+	if string(gotMinimal) != wantMinimal {
+		t.Fatalf("minimal json = %s, want %s", gotMinimal, wantMinimal)
+	}
+
+	full := ReviewResult{
+		Schema:           SchemaVersion,
+		OK:               true,
+		Repository:       "example-org/example-repo",
+		PullRequest:      42,
+		Base:             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Head:             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Author:           "octocat",
+		ReviewerIdentity: "my-reviewer[bot]",
+		Tier:             "ordinary",
+		ReviewerUsed:     "primary",
+		Verdict: &Verdict{
+			Verdict:      VerdictApprove,
+			VerdictBasis: "diff reviewed",
+			Findings: []Finding{
+				{Severity: SeverityOptional, Path: "a.go", Line: 10, Summary: "nit"},
+			},
+			EarlierFindings: []EarlierFinding{
+				{Status: EarlierResolved, Reference: "r1#f1", Summary: "fixed"},
+			},
+			FilesRead: []FileRead{
+				{Path: "a.go", StartLine: 1, EndLine: 20},
+			},
+			FilesNotReviewed: []string{"generated.go"},
+		},
+		Usage: &Usage{
+			InputTokens:  100,
+			OutputTokens: 25,
+			ToolCalls:    2,
+			LatencyMS:    450,
+		},
+		CleanRefresh: &CleanRefreshResult{
+			Approved:     true,
+			ReviewedBase: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ReviewedHead: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+		Posted: &PostedReview{
+			Kind:  "review",
+			ID:    "123",
+			URL:   "https://example.test/pr/42#pullrequestreview-123",
+			Event: "APPROVE",
+		},
+		FallbackAttempts: []FallbackAttempt{
+			{Reviewer: "primary", Code: RefusalReviewerStalled, Detail: "no output"},
+		},
+	}
+
+	data, err := MarshalDeterministicJSON(full)
+	if err != nil {
+		t.Fatalf("MarshalDeterministicJSON(full) error = %v", err)
+	}
+	var roundTrip ReviewResult
+	if err := json.Unmarshal(data, &roundTrip); err != nil {
+		t.Fatalf("json.Unmarshal error = %v", err)
+	}
+	if roundTrip.Schema != SchemaVersion {
+		t.Fatalf("roundTrip.Schema = %q, want %q", roundTrip.Schema, SchemaVersion)
+	}
+	if !roundTrip.OK || roundTrip.PullRequest != 42 {
+		t.Fatalf("roundTrip unexpected core fields: %+v", roundTrip)
+	}
+	if roundTrip.Verdict == nil || roundTrip.Verdict.Verdict != VerdictApprove {
+		t.Fatalf("roundTrip.Verdict = %+v, want APPROVE", roundTrip.Verdict)
+	}
+	if len(roundTrip.FallbackAttempts) != 1 || roundTrip.FallbackAttempts[0].Code != RefusalReviewerStalled {
+		t.Fatalf("roundTrip.FallbackAttempts = %+v", roundTrip.FallbackAttempts)
+	}
+}
