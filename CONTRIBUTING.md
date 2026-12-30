@@ -44,7 +44,20 @@ Scan the tree for secrets and private identifiers before pushing:
 
 ```sh
 gitleaks dir . --redact=100 --no-banner
-git ls-files -z | xargs -0 cat | python3 -I scripts/check_public.py
+```
+
+```bash
+set -euo pipefail
+git ls-files -z | {
+  status=0
+  while IFS= read -r -d '' file; do
+    if ! python3 -I scripts/check_public.py < "$file"; then
+      printf '%s: private content match\n' "$file" >&2
+      status=1
+    fi
+  done
+  exit "$status"
+}
 ```
 
 Use only synthetic examples (for example `example-org/example-repo` and
