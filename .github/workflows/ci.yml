@@ -136,6 +136,8 @@ jobs:
           git log -p | python3 -I scripts/check_public.py
 
   dependency-review:
+    # Inherited contents: read is sufficient for dependency-review-action on
+    # public repositories (verified by CI) without granting pull-requests: read.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
