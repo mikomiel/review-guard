@@ -297,6 +297,20 @@ func TestConfigInitFiles(t *testing.T) {
 	if string(afterForce) != config.StarterTOML(true) {
 		t.Fatalf("minPath after --force --tiered mismatch")
 	}
+	assertNoInitTempFiles(t, dir)
+
+	// Failing atomic rename (target is a directory) returns exit 1 and cleans up temp file.
+	subDir := filepath.Join(dir, "existing-dir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir subDir: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"config", "init", "--output", subDir, "--force"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("force overwrite dir exit = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	assertNoInitTempFiles(t, dir)
 
 	// Dedicated tiered path succeeds.
 	stdout.Reset()
@@ -311,5 +325,18 @@ func TestConfigInitFiles(t *testing.T) {
 	}
 	if !parsed.OK || parsed.Path != tieredPath || !parsed.Tiered {
 		t.Fatalf("parsed JSON = %+v", parsed)
+	}
+}
+
+func assertNoInitTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %q: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".review-guard-init-") {
+			t.Fatalf("leftover temp file found: %q", entry.Name())
+		}
 	}
 }

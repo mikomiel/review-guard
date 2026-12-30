@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/config"
@@ -85,29 +86,17 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return contract.ExitOK
 	}
 
-	flags := os.O_CREATE | os.O_WRONLY
 	if *force {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_EXCL
-	}
-	f, err := os.OpenFile(*output, flags, 0o644)
-	if err != nil {
-		if !*force && errors.Is(err, os.ErrExist) {
+		if err := writeFileAtomic(*output, content); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+			return contract.ExitUnexpected
+		}
+	} else if err := writeFileExclusive(*output, content); err != nil {
+		if errors.Is(err, os.ErrExist) {
 			_, _ = fmt.Fprintf(stderr, "%s: refuse to overwrite existing file %q (pass --force to overwrite)\n", binaryName, *output)
 			return contract.ExitRefusal
 		}
-		_, _ = fmt.Fprintf(stderr, "%s: open %q: %v\n", binaryName, *output, err)
-		return contract.ExitUnexpected
-	}
-
-	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		_, _ = fmt.Fprintf(stderr, "%s: write %q: %v\n", binaryName, *output, err)
-		return contract.ExitUnexpected
-	}
-	if err := f.Close(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "%s: close %q: %v\n", binaryName, *output, err)
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitUnexpected
 	}
 
@@ -116,6 +105,72 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 		Path:   *output,
 		Tiered: *tiered,
 	})
+}
+
+func writeFileExclusive(path, content string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return fmt.Errorf("open %q: %w", path, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(path)
+		}
+	}()
+
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write %q: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync %q: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %q: %w", path, err)
+	}
+	committed = true
+	return nil
+}
+
+func writeFileAtomic(path, content string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".review-guard-init-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %q: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod %q: %w", tmpPath, err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write %q: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename %q to %q: %w", tmpPath, path, err)
+	}
+	committed = true
+	return nil
 }
 
 func writeConfigUsage(w io.Writer) error {
