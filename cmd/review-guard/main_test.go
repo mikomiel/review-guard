@@ -710,3 +710,61 @@ default_reviewer = "primary"
 		})
 	}
 }
+
+func TestDoctorSingleProviderWarnings(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "single-provider.toml")
+	cfgTOML := `
+[forge.github]
+enabled = false
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.example.test/v1"
+model = "model-a"
+api_key_env = "REVIEW_GUARD_DOC_KEY_A"
+
+[reviewers.secondary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.example.test/v1"
+model = "model-b"
+api_key_env = "REVIEW_GUARD_DOC_KEY_B"
+
+[routing]
+default_reviewer = "primary"
+tier_ordinary_chain = ["primary", "secondary"]
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"doctor", "--config", cfgPath}, &stdout, &stderr)
+	if code != contract.ExitOK {
+		t.Fatalf("doctor exit = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var report doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v", err)
+	}
+	if !report.OK || !report.ConfigValid {
+		t.Fatalf("expected ok/config_valid true, got %+v", report)
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatalf("expected single-provider warning, got none: %+v", report)
+	}
+	foundOrdinary := false
+	for _, w := range report.Warnings {
+		if strings.Contains(w, "tier_ordinary") && strings.Contains(w, "direct:api.example.test") {
+			foundOrdinary = true
+			break
+		}
+	}
+	if !foundOrdinary {
+		t.Fatalf("expected tier_ordinary direct:api.example.test warning, got %v", report.Warnings)
+	}
+}

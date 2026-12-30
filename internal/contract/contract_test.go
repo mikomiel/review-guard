@@ -124,6 +124,7 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalReviewerTimeout,
 		RefusalReviewerMalformed,
 		RefusalReviewerOutputOverflow,
+		RefusalReviewerTruncated,
 		RefusalVerdictMissing,
 		RefusalVerdictAmbiguous,
 		RefusalVerdictNotTerminal,
@@ -134,8 +135,8 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalCancelled,
 	}
 
-	if len(allCodes) != 45 {
-		t.Fatalf("len(allCodes) = %d, want 45", len(allCodes))
+	if len(allCodes) != 46 {
+		t.Fatalf("len(allCodes) = %d, want 46", len(allCodes))
 	}
 
 	seen := make(map[RefusalCode]bool, len(allCodes))
@@ -168,6 +169,7 @@ func TestIsRetryableReviewerRefusal(t *testing.T) {
 		{code: RefusalReviewerUnavailable, want: true},
 		{code: RefusalReviewerStalled, want: true},
 		{code: RefusalReviewerNotStarted, want: true},
+		{code: RefusalReviewerTruncated, want: true},
 		{code: RefusalReviewerTimeout, want: false},
 		{code: RefusalReviewerMalformed, want: false},
 		{code: RefusalReviewerOutputOverflow, want: false},
@@ -292,6 +294,10 @@ func TestMarshalDeterministicJSON(t *testing.T) {
 		Author:           "octocat",
 		ReviewerIdentity: "my-reviewer[bot]",
 		Tier:             "ordinary",
+		Stage:            "stage2",
+		Stage1Reviewer:   "fast",
+		Stage1Model:      "model-s1",
+		Stage1Verdict:    string(VerdictRequestChanges),
 		ReviewerUsed:     "primary",
 		Verdict: &Verdict{
 			Verdict:      VerdictApprove,
@@ -345,6 +351,9 @@ func TestMarshalDeterministicJSON(t *testing.T) {
 	}
 	if roundTrip.Verdict == nil || roundTrip.Verdict.Verdict != VerdictApprove {
 		t.Fatalf("roundTrip.Verdict = %+v, want APPROVE", roundTrip.Verdict)
+	}
+	if roundTrip.Stage1Reviewer != "fast" || roundTrip.Stage1Model != "model-s1" || roundTrip.Stage1Verdict != string(VerdictRequestChanges) {
+		t.Fatalf("roundTrip stage1 fields mismatch: %+v", roundTrip)
 	}
 	if len(roundTrip.FallbackAttempts) != 1 || roundTrip.FallbackAttempts[0].Code != RefusalReviewerStalled {
 		t.Fatalf("roundTrip.FallbackAttempts = %+v", roundTrip.FallbackAttempts)

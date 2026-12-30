@@ -768,6 +768,236 @@ func TestNewValidationAndEnvKeyLookup(t *testing.T) {
 	}
 }
 
+func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
+	t.Run("openai-finish-reason-length", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-test",
+				"choices": [{
+					"finish_reason": "length",
+					"message": {"role": "assistant", "content": "{\"verdict\":\"APPRO"}
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		assertRefusalCode(t, err, contract.RefusalReviewerTruncated)
+	})
+
+	t.Run("anthropic-stop-reason-max-tokens", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "claude-test",
+				"stop_reason": "max_tokens",
+				"content": [{"type": "text", "text": "{truncated"}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "anthropic",
+			BaseURL:   srv.URL,
+			Model:     "claude-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		assertRefusalCode(t, err, contract.RefusalReviewerTruncated)
+	})
+
+	t.Run("http-unavailable-status-codes", func(t *testing.T) {
+		codes := []int{
+			http.StatusPaymentRequired,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout,
+		}
+		for _, status := range codes {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("temporary failure"))
+			}))
+			r, err := New(config.ReviewerConfig{
+				Kind:      "direct",
+				APIFamily: "openai",
+				BaseURL:   srv.URL,
+				Model:     "gpt-test",
+				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			}, Options{})
+			if err != nil {
+				srv.Close()
+				t.Fatalf("New(%d): %v", status, err)
+			}
+			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			srv.Close()
+			assertRefusalCode(t, err, contract.RefusalReviewerUnavailable)
+		}
+	})
+
+	t.Run("openai-effort-max-completion-tokens-and-progress", func(t *testing.T) {
+		snap := t.TempDir()
+		writeTestFile(t, snap, "a.go", []byte("package a\n"))
+
+		var turn atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				ReasoningEffort     string `json:"reasoning_effort"`
+				MaxCompletionTokens int    `json:"max_completion_tokens"`
+			}
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if body.ReasoningEffort != "high" {
+				t.Errorf("reasoning_effort = %q, want high", body.ReasoningEffort)
+			}
+			if body.MaxCompletionTokens != 2048 {
+				t.Errorf("max_completion_tokens = %d, want 2048", body.MaxCompletionTokens)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if turn.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{
+					"choices": [{
+						"finish_reason": "tool_calls",
+						"message": {
+							"role": "assistant",
+							"tool_calls": [
+								{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
+								{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.go\"}"}}
+							]
+						}
+					}]
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"choices": [{
+					"finish_reason": "stop",
+					"message": {"role": "assistant", "content": "{\"verdict\":\"APPROVE\"}"}
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			Effort:    "high",
+			MaxTokens: 2048,
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		var progress atomic.Int32
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: snap,
+			UserPrompt:  "review",
+			OnProgress: func() {
+				progress.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+		// 2 completed model turns + 2 completed tool executions = 4.
+		if got := progress.Load(); got != 4 {
+			t.Fatalf("OnProgress count = %d, want 4", got)
+		}
+	})
+
+	t.Run("req-max-tokens-overrides-cfg-and-opts", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				MaxTokens int `json:"max_tokens"`
+			}
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if body.MaxTokens != 4096 {
+				t.Errorf("max_tokens = %d, want 4096", body.MaxTokens)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"verdict\":\"APPROVE\"}"}]}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "anthropic",
+			BaseURL:   srv.URL,
+			Model:     "claude-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			MaxTokens: 1024,
+		}, Options{MaxTokens: 2048})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: t.TempDir(),
+			UserPrompt:  "review",
+			MaxTokens:   4096,
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+	})
+
+	t.Run("openai-omits-max-completion-tokens-when-unset", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			if err := jsonv2.UnmarshalRead(r.Body, &raw); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if _, present := raw["max_completion_tokens"]; present {
+				t.Errorf("max_completion_tokens unexpectedly set when unconfigured: %v", raw["max_completion_tokens"])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"}); err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+	})
+}
+
 func assertRefusalCode(t *testing.T, err error, want contract.RefusalCode) {
 	t.Helper()
 	if err == nil {

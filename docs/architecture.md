@@ -6,15 +6,16 @@
 
 | Area | Status | Notes |
 |---|---|---|
-| Core contracts, strict TOML config, CLI (`version`, `config init`, `init-app`, `doctor`, `verify`, `review`) | Implemented (M1) | Zero external Go dependencies (`go.mod` stdlib only). |
+| Core contracts, strict TOML config, CLI (`version`, `config init`, `init-app`, `doctor`, `verify`, `review`) | Implemented (M1) | Go stdlib plus `github.com/pelletier/go-toml/v2`. |
 | GitHub App forge client (pure-Go RS256 JWT, cached `GET /app`, downscoped tokens, REST + GraphQL, `Probe`, `GitFetchOptions`) | Implemented (M1) | Pure stdlib; `http.ErrUseLastResponse` on all API calls. |
 | Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `merge-guard`-equivalent invariants, external veto ordering. |
 | Snapshot, prompt, verdict (`internal/snapshot`, `internal/prompt`, `internal/verdict`) | Implemented (M1) | `os.Root` extraction, random-hex fences, strict `encoding/json/v2`, canonical framing. |
-| Built-in `direct` reviewer (`internal/reviewer/direct`) | Implemented (M1) | OpenAI-compatible and Anthropic Messages wire loops + `os.Root` read-only tools. |
-| Engine orchestration & posting lock (`internal/engine`) | Implemented (M1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery. |
-| Subprocess CLI reviewer adapters (`claude`, `codex`, `opencode`), `bwrap`, fallback routing, PyPI wheels | **Planned (M2)** | Not yet implemented. |
+| Built-in `direct` reviewer (`internal/reviewer/direct`) | Implemented (M1/M2.1) | OpenAI-compatible and Anthropic Messages wire loops, `os.Root` read-only tools, `REVIEWER_TRUNCATED`, HTTP `402`/`429`/`502`/`503`/`504` -> `REVIEWER_UNAVAILABLE`, `OnProgress`. |
+| Tiered routing, watchdogs, fallback chains, fork confinement (`internal/routing`) | Implemented (M2.1) | 3-tier classification, 2-stage protected escalation, monotonic budget, stall/idle watchdogs, `SingleProviderWarnings`. |
+| Engine orchestration & posting lock (`internal/engine`) | Implemented (M1/M2.1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery, router integration. |
+| Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), `bwrap`, PyPI wheels | **Planned (M2.2–M2.3)** | Not yet implemented. |
 | Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
-| Forgejo adapter, classifier, stop-rule engine, multi-stage routing | **Planned (M4)** | Not yet implemented. |
+| Forgejo adapter, classifier, stop-rule engine | **Planned (M4)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -46,7 +47,7 @@ Fetches the pull request and validates:
 
 - `BaseSHA` and `HeadSHA` are valid 40-character hex commit SHAs (normalized to lowercase).
 - Optional `--expected-base` (`BASE_MISMATCH`) and `--expected-head` (`HEAD_MISMATCH`).
-- Fork policy (fail-closed): when `pr.IsFork` is `true`, `!allowFork` refuses with `FORK_HEAD`; if `allowFork` is `true` and `fork_allowed_reviewers` is empty, `reviewerName` is empty, or `reviewerName` is not in `fork_allowed_reviewers`, refuses with `FORK_REVIEWER_REFUSED`.
+- Fork policy (fail-closed): when `pr.IsFork` is `true`, `routing.CheckForkPolicy` enforces `allow_fork_reviews = true` (`FORK_HEAD`), a non-empty `HeadRepoFullName` (deleted/unavailable forks fail closed with `FORK_HEAD`), and case-insensitive membership in `fork_review_repositories` when configured (`FORK_HEAD`). `routing.FilterForkChain` filters active reviewer chains to `fork_allowed_reviewers` and fails closed with `FORK_REVIEWER_REFUSED` if empty.
 - Author separation: case-insensitive match between `identity` and `pr.Author` refuses with `IDENTITY_IS_AUTHOR`.
 
 ### 3. `check_existing_reviews`
@@ -87,7 +88,7 @@ Downloads the head repository `.tar.gz` into a `0600` temp file (removed via `de
 
 `snapshot.Build` creates an isolated `0700` temp directory (cleaned up via `defer snap.Cleanup()`) containing:
 
-- `candidate.diff`: authoritative compare diff (bounded by `MaxDiffBytes`, default `4 MiB`).
+- `candidate.diff`: authoritative compare diff (bounded by `policy.max_diff_bytes`, which defaults to `2 MiB` in the CLI; `snapshot.DefaultMaxDiffBytes` falls back to `4 MiB` when callers omit a limit).
 - `since-head.diff`: optional interdiff when `interdiff_status == "included"`.
 - `earlier-review.md`: optional body of the latest open change request (written to file, never placed in argv).
 - `pr.json`: deterministic JSON (`contract.MarshalDeterministicJSON`) with distinct unambiguous keys `pr_author` and `reviewer_identity`.
@@ -105,12 +106,28 @@ Downloads the head repository `.tar.gz` into a `0600` temp file (removed via `de
 
 ### 9. `run_reviewer` & `validate_verdict`
 
-Invokes the configured `reviewer.Reviewer` with `SnapshotDir: snap.Dir` and the composed prompt.
+When configured with `routing.Router` (default in `review-guard review`), Step 9 delegates execution to `(*routing.Router).Run` (`internal/routing/`):
 
-The M1 built-in `direct` reviewer (`internal/reviewer/direct`):
+- **3-tier classification (`routing.Classify`):** assigns a tier using exact precedence:
+  1. Any changed path matching `policy.protected_paths` -> `tier_protected` (`protected_path`).
+  2. `diffBytes > policy.ordinary_max_diff_bytes` -> `tier_protected` (`oversized_diff`).
+  3. `len(changedPaths) > policy.ordinary_max_files` (default `25`) -> `tier_protected` (`too_many_files`).
+  4. Non-empty `changedPaths` and `policy.docs_paths` where every changed path matches -> `tier_docs` (`docs_only`).
+  5. Otherwise -> `tier_ordinary` (`ordinary`).
+- **2-stage `tier_protected` escalation:** runs the Stage 1 chain first and validates its verdict via `verdict.ParseAndValidate` (overriding `files_read` with the toolbox-verified slice). If Stage 1 returns `REQUEST_CHANGES`:
+  - `stage1_rejection = "final"` (default): short-circuits at `stage1`.
+  - `stage1_rejection = "confirm_single_important"`: escalates to Stage 2 only when there are zero `BLOCKER` findings, zero `still_present` earlier findings, and exactly one `IMPORTANT` finding; otherwise short-circuits at `stage1`.
+  - `stage1_rejection = "confirm"`: always escalates to Stage 2.
+  - Escalated Stage 1 `REQUEST_CHANGES` verdicts append Stage 1's blocking findings inside `prompt.Fence("stage1-findings", ...)` so Stage 2 independently verifies or refutes each finding against the snapshot.
+  - If Stage 1 returns `APPROVE` and the filtered Stage 2 chain is non-empty, execution escalates to Stage 2. Token/tool `Usage` accumulates across Stage 1 and Stage 2, and `stage1_reviewer`, `stage1_model`, and `stage1_verdict` record Stage 1 metadata.
+- **Shared monotonic budget & fallback:** `budget_seconds` sets a single monotonic deadline shared across fallback attempts and Stage 2. Before each fallback attempt or Stage 2 step, remaining budget must be at least `fallback_margin_seconds` (else `REVIEWER_TIMEOUT`). Only the 5 retryable refusal codes (`REVIEWER_ERROR`, `REVIEWER_UNAVAILABLE`, `REVIEWER_STALLED`, `REVIEWER_NOT_STARTED`, `REVIEWER_TRUNCATED`) advance to the next reviewer in the chain. Non-retryable codes (`REVIEWER_TIMEOUT`, `REVIEWER_MALFORMED`, `REVIEWER_OUTPUT_OVERFLOW`, verdict errors, `CANCELLED`) stop immediately. `FallbackAttempt.Detail` is capped to 300 UTF-8 bytes and never emitted to `review_step` telemetry on `stderr`.
+- **Watchdogs (`routing.RunWithWatchdog`):** uses non-blocking buffered progress signaling (`req.OnProgress()`). Before the first progress event, `first_progress_timeout_seconds` (default `180s`) fires `REVIEWER_STALLED`. After first progress, each progress event resets `idle_timeout_seconds` (default `120s`), firing `REVIEWER_STALLED` on silence. `step_timeout_seconds` fires non-retryable `REVIEWER_TIMEOUT`; parent context cancellation fires `CANCELLED`.
+- **Runtime `docs_forbidden` & `--reviewer` override:** `tier_docs` chains enforce `policy.docs_forbidden` at runtime as defense-in-depth. Passing `--reviewer NAME` bypasses multi-tier routing (`tier` and `stage` left empty) while still enforcing `FilterForkChain`, watchdogs, and `step_timeout_seconds`.
 
-- Runs pure-Go `net/http` wire loops for OpenAI-compatible (`/v1/chat/completions`, `reasoning_effort`, Bearer auth) and Anthropic Messages (`/v1/messages`, grouped `tool_use`/`tool_result`, `anthropic-version: 2023-06-01`, `x-api-key`, `output_config.effort`, default `max_tokens: 4096`).
-- Enforces `https://` except loopback (`127.0.0.1`, `localhost`, `::1`), rejects userinfo/fragments, refuses redirects (`http.ErrUseLastResponse`), caps responses at `limit + 1` (`4 MiB` default -> `REVIEWER_OUTPUT_OVERFLOW`), enforces `max_turns` (`20` default -> `REVIEWER_TIMEOUT`), maps caller cancellation to `CANCELLED`, and scrubs API keys, bearer/header tokens, ANSI escapes, and control characters from all error details and causes.
+The M1/M2.1 built-in `direct` reviewer (`internal/reviewer/direct`):
+
+- Runs pure-Go `net/http` wire loops for OpenAI-compatible (`/v1/chat/completions`, `reasoning_effort`, optional `max_completion_tokens` when explicitly configured, Bearer auth) and Anthropic Messages (`/v1/messages`, grouped `tool_use`/`tool_result`, `anthropic-version: 2023-06-01`, `x-api-key`, `output_config.effort`, default `max_tokens: 8192`).
+- Enforces `https://` except loopback (`127.0.0.1`, `localhost`, `::1`), rejects userinfo/fragments, refuses redirects (`http.ErrUseLastResponse`), caps responses at `limit + 1` (`4 MiB` default -> `REVIEWER_OUTPUT_OVERFLOW`), maps HTTP `402`, `429`, `502`, `503`, and `504` to `REVIEWER_UNAVAILABLE`, detects truncation before verdict decoding (OpenAI `finish_reason == "length"` and Anthropic `stop_reason == "max_tokens"` -> `REVIEWER_TRUNCATED`), enforces `max_turns` (`20` default -> `REVIEWER_TIMEOUT`), invokes `req.OnProgress()` after each completed model turn and tool execution, maps caller cancellation to `CANCELLED`, and scrubs API keys, bearer/header tokens, ANSI escapes, and control characters from all error details and causes.
 - Exposes a pure-Go `os.Root`-confined read-only toolbox (`read`, `grep`, `find`, `ls`) rejecting `..`, absolute paths (Unix and Windows drive/UNC), backslashes, NUL bytes, symlinks (checked per component via `root.Lstat`), non-regular files, binary files (NUL probe in first `8,192` bytes), and case-insensitive `.git` variants. `read` caps at `500` lines (default `200`), `64 KiB` line length, and `32 KiB` output; `grep` caps RE2 patterns at `512` bytes, files at `2 MiB`, snippets at `300` bytes, and results at `100` (default `50`); `find` and `ls` hide `.git*` and cap at `200` entries (default `100`).
 - Tracks every file and line range actually inspected in `FilesRead()` (never `nil`, sorted, deduplicated, adjacent ranges merged). Model-supplied `files_read` entries are **overridden** by the toolbox-verified `FilesRead()` slice in both `direct.Reviewer.Review` and `validateReviewerVerdict`.
 

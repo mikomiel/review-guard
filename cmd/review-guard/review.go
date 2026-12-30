@@ -13,7 +13,9 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
+	"github.com/mikomiel/review-guard/internal/routing"
 )
 
 func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -120,49 +122,51 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
 	}
 
-	name := strings.TrimSpace(requestedReviewer)
-	if name == "" {
-		name = cfg.Routing.DefaultReviewer
-	}
-	revCfg, ok := cfg.Reviewers[name]
-	if !ok {
-		return result, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q is not configured", name))
-	}
-	if revCfg.Kind != "direct" {
-		return result, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q has unsupported kind %q (only \"direct\" is supported)", name, revCfg.Kind))
+	overrideName := strings.TrimSpace(requestedReviewer)
+	if overrideName != "" {
+		if _, ok := cfg.Reviewers[overrideName]; !ok {
+			return result, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q is not configured", overrideName))
+		}
 	}
 
 	var maxDiffBytes int64
 	if cfg.Policy.MaxDiffBytes != nil {
 		maxDiffBytes = *cfg.Policy.MaxDiffBytes
 	}
-	var timeout time.Duration
-	if cfg.Policy.TimeoutSeconds != nil && *cfg.Policy.TimeoutSeconds > 0 {
-		timeout = time.Duration(*cfg.Policy.TimeoutSeconds) * time.Second
+
+	factory := func(name string) (reviewer.Reviewer, error) {
+		revCfg, ok := cfg.Reviewers[name]
+		if !ok {
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
+		}
+		if revCfg.Kind != "direct" {
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not yet supported", name, revCfg.Kind))
+		}
+		return direct.New(revCfg, direct.Options{})
+	}
+	router, err := routing.NewRouter(cfg, factory)
+	if err != nil {
+		return result, err
 	}
 
 	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
 	if err != nil {
 		return result, err
 	}
-	rev, err := direct.New(revCfg, direct.Options{})
-	if err != nil {
-		return result, err
-	}
 	eng, err := engine.New(engine.Options{
 		Forge:                client,
-		Reviewer:             rev,
-		ReviewerName:         name,
+		Router:               router,
+		Policy:               &cfg.Policy,
 		GitFetch:             client,
 		MaxDiffBytes:         maxDiffBytes,
 		AllowFork:            cfg.Policy.AllowForkReviews,
 		ForkAllowedReviewers: cfg.Policy.ForkAllowedReviewers,
 		Stderr:               stderr,
-		Timeout:              timeout,
 	})
 	if err != nil {
 		return result, err
 	}
+	req.Reviewer = overrideName
 	return eng.Review(ctx, req)
 }
 

@@ -20,8 +20,10 @@ type Request struct {
 	SystemPrompt string
 	UserPrompt   string
 	MaxTurns     int
+	MaxTokens    int
 	Timeout      time.Duration
 	Effort       string
+	OnProgress   func()
 }
 
 // Result contains the structured verdict, raw final output, resolved model,

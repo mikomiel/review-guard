@@ -15,11 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/gitproof"
 	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/snapshot"
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
@@ -51,6 +53,8 @@ type Options struct {
 	Forge                forge.Forge
 	Reviewer             reviewer.Reviewer
 	ReviewerName         string
+	Router               *routing.Router
+	Policy               *config.PolicyConfig
 	GitFetch             GitFetchOptionsProvider
 	ProveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
 	MaxDiffBytes         int64
@@ -71,6 +75,7 @@ type RunRequest struct {
 	Repository     string
 	PullRequest    int
 	Post           PostMode
+	Reviewer       string
 	ExpectedBase   string
 	ExpectedHead   string
 	SinceHead      string
@@ -83,6 +88,8 @@ type Engine struct {
 	forge                forge.Forge
 	reviewer             reviewer.Reviewer
 	reviewerName         string
+	router               *routing.Router
+	policy               *config.PolicyConfig
 	gitFetch             GitFetchOptionsProvider
 	proveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
 	maxDiffBytes         int64
@@ -119,6 +126,8 @@ func New(opts Options) (*Engine, error) {
 		forge:                opts.Forge,
 		reviewer:             opts.Reviewer,
 		reviewerName:         opts.ReviewerName,
+		router:               opts.Router,
+		policy:               opts.Policy,
 		gitFetch:             opts.GitFetch,
 		proveCleanRefresh:    opts.ProveCleanRefresh,
 		maxDiffBytes:         maxDiff,
@@ -293,6 +302,12 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	result.ChangedPaths = snap.ChangedPaths
 
 	// Step 9: build_prompt, run_reviewer, validate_verdict.
+	var promptTier string
+	if e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
+		decision := routing.Classify(snap.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
+		promptTier = string(decision.Tier)
+	}
+
 	t = time.Now()
 	userPrompt, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
 		Repository:       req.Repository,
@@ -304,6 +319,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		Title:            pr.Title,
 		Body:             pr.Body,
 		Focus:            req.Focus,
+		Tier:             promptTier,
 		InterdiffStatus:  string(interdiffStatus),
 		ChangedPaths:     snap.ChangedPaths,
 		HasEarlierReview: strings.TrimSpace(earlierReview) != "",
@@ -318,41 +334,98 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		return fail(err)
 	}
 
-	if e.reviewer == nil {
-		err := contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewer backend configured")
-		tel.step("run_reviewer", "refusal", 0, contract.RefusalReviewerUnavailable)
-		return fail(err)
-	}
+	var parsed *contract.Verdict
+	if e.router != nil {
+		t = time.Now()
+		runRes, rerr := e.router.Run(ctx, routing.RunRequest{
+			SnapshotDir:      snap.Dir,
+			UserPrompt:       userPrompt,
+			ChangedPaths:     snap.ChangedPaths,
+			DiffBytes:        diffRes.DiffBytes,
+			IsFork:           pr.IsFork,
+			OverrideReviewer: req.Reviewer,
+			MaxTurns:         e.maxTurns,
+			Effort:           e.effort,
+		})
+		status, code = stepStatus(rerr)
+		tel.step("run_reviewer", status, time.Since(t), code)
+		if runRes != nil {
+			result.Tier = string(runRes.Tier)
+			result.TierReason = runRes.TierReason
+			result.Stage = runRes.Stage
+			if runRes.ReviewerUsed != "" {
+				result.ReviewerUsed = runRes.ReviewerUsed
+			}
+			result.ReviewerModel = runRes.ReviewerModel
+			result.PrimaryReviewer = runRes.PrimaryReviewer
+			result.PrimaryRefusal = runRes.PrimaryRefusal
+			result.FallbackAttempts = runRes.FallbackAttempts
+			result.Stage1Reviewer = runRes.Stage1Reviewer
+			result.Stage1Model = runRes.Stage1Model
+			result.Stage1Verdict = runRes.Stage1Verdict
+			usage := runRes.Usage
+			result.Usage = &usage
+			parsed = runRes.Verdict
+		}
+		if rerr != nil {
+			if parsed != nil {
+				result.Verdict = parsed
+			}
+			return fail(rerr)
+		}
 
-	t = time.Now()
-	revRes, err := e.reviewer.Review(ctx, reviewer.Request{
-		SnapshotDir: snap.Dir,
-		UserPrompt:  userPrompt,
-		MaxTurns:    e.maxTurns,
-		Timeout:     e.timeout,
-		Effort:      e.effort,
-	})
-	status, code = stepStatus(err)
-	tel.step("run_reviewer", status, time.Since(t), code)
-	if err != nil {
-		return fail(err)
-	}
-	usage := revRes.Usage
-	result.Usage = &usage
-	result.ReviewerModel = revRes.Model
+		t = time.Now()
+		var verr error
+		if parsed == nil {
+			verr = contract.NewRefusal(contract.RefusalVerdictMissing, "router returned nil verdict")
+		} else if parsed.Verdict == contract.VerdictIncomplete {
+			verr = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+		}
+		status, code = stepStatus(verr)
+		tel.step("validate_verdict", status, time.Since(t), code)
+		if parsed != nil {
+			result.Verdict = parsed
+		}
+		if verr != nil {
+			return fail(verr)
+		}
+	} else {
+		if e.reviewer == nil {
+			err := contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewer backend configured")
+			tel.step("run_reviewer", "refusal", 0, contract.RefusalReviewerUnavailable)
+			return fail(err)
+		}
 
-	t = time.Now()
-	parsed, err := validateReviewerVerdict(revRes)
-	if err == nil && parsed.Verdict == contract.VerdictIncomplete {
-		err = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
-	}
-	status, code = stepStatus(err)
-	tel.step("validate_verdict", status, time.Since(t), code)
-	if parsed != nil {
-		result.Verdict = parsed
-	}
-	if err != nil {
-		return fail(err)
+		t = time.Now()
+		revRes, err := e.reviewer.Review(ctx, reviewer.Request{
+			SnapshotDir: snap.Dir,
+			UserPrompt:  userPrompt,
+			MaxTurns:    e.maxTurns,
+			Timeout:     e.timeout,
+			Effort:      e.effort,
+		})
+		status, code = stepStatus(err)
+		tel.step("run_reviewer", status, time.Since(t), code)
+		if err != nil {
+			return fail(err)
+		}
+		usage := revRes.Usage
+		result.Usage = &usage
+		result.ReviewerModel = revRes.Model
+
+		t = time.Now()
+		parsed, err = validateReviewerVerdict(revRes)
+		if err == nil && parsed.Verdict == contract.VerdictIncomplete {
+			err = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+		}
+		status, code = stepStatus(err)
+		tel.step("validate_verdict", status, time.Since(t), code)
+		if parsed != nil {
+			result.Verdict = parsed
+		}
+		if err != nil {
+			return fail(err)
+		}
 	}
 
 	// Step 10: post_review (when Post != PostNone).
@@ -444,7 +517,11 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	if req.ExpectedHead != "" && headSHA != req.ExpectedHead {
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", headSHA, req.ExpectedHead))
 	}
-	if prCopy.IsFork {
+	if e.policy != nil || e.router != nil {
+		if err := routing.CheckForkPolicy(req.Repository, &prCopy, e.effectivePolicy()); err != nil {
+			return nil, err
+		}
+	} else if prCopy.IsFork {
 		if !e.allowFork {
 			return nil, contract.NewRefusal(contract.RefusalForkHead, "fork pull request reviews are disabled")
 		}
@@ -456,6 +533,16 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 		return nil, contract.NewRefusal(contract.RefusalIdentityIsAuthor, "reviewer identity matches pull request author")
 	}
 	return &prCopy, nil
+}
+
+func (e *Engine) effectivePolicy() config.PolicyConfig {
+	if e.policy != nil {
+		return *e.policy
+	}
+	if e.router != nil {
+		return e.router.Policy()
+	}
+	return config.PolicyConfig{}
 }
 
 func (e *Engine) fetchHistory(ctx context.Context, repo string, prNum int, includeComments bool) ([]forge.ReviewRecord, []forge.CommentRecord, error) {
