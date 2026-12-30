@@ -3,15 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json/v2"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/review-guard/internal/buildinfo"
 	"github.com/mikomiel/review-guard/internal/config"
+	"github.com/mikomiel/review-guard/internal/contract"
 )
 
 type failingWriter struct {
@@ -341,5 +352,288 @@ func assertNoInitTempFiles(t *testing.T, dir string) {
 		if strings.HasPrefix(entry.Name(), ".review-guard-init-") {
 			t.Fatalf("leftover temp file found: %q", entry.Name())
 		}
+	}
+}
+
+func TestVerifyCLI(t *testing.T) {
+	const (
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "2222222222222222222222222222222222222222"
+		other   = "3333333333333333333333333333333333333333"
+		repo    = "example-org/example-repo"
+		envKey  = "REVIEW_GUARD_VERIFY_TEST_KEY"
+	)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	t.Setenv(envKey, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+
+	sampleDiff := "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n"
+	diffDigest := sha256.Sum256([]byte(sampleDiff))
+	wantDiffSHA := hex.EncodeToString(diffDigest[:])
+
+	appSlug := "my-reviewer"
+	rateLimitPR := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeJSON(http.StatusOK, map[string]any{
+				"id":   123,
+				"slug": appSlug,
+				"permissions": map[string]string{
+					"contents":      "read",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case "/app/installations/456/access_tokens":
+			var body struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &body)
+			writeJSON(http.StatusCreated, map[string]any{
+				"token":       "ghs_verifySyntheticToken12345",
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": body.Permissions,
+			})
+		case "/repos/" + repo + "/pulls/42":
+			if rateLimitPR {
+				writeJSON(http.StatusTooManyRequests, map[string]string{"message": "rate limit"})
+				return
+			}
+			writeJSON(http.StatusOK, map[string]any{
+				"number": 42,
+				"state":  "open",
+				"user":   map[string]string{"login": "contributor"},
+				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+			})
+		case "/repos/" + repo + "/compare/" + baseSHA + "..." + headSHA:
+			if r.Header.Get("Accept") == "application/vnd.github.diff" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(sampleDiff))
+				return
+			}
+			writeJSON(http.StatusOK, map[string]any{
+				"status":            "ahead",
+				"total_commits":     1,
+				"base_commit":       map[string]string{"sha": baseSHA},
+				"merge_base_commit": map[string]string{"sha": baseSHA},
+				"commits":           []map[string]string{{"sha": headSHA}},
+				"files":             []map[string]string{{"filename": "README.md"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "review-guard.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = %q
+api_base_url = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[routing]
+default_reviewer = "primary"
+`, envKey, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	disabledCfgPath := filepath.Join(dir, "disabled.toml")
+	disabledTOML := `
+[forge.github]
+enabled = false
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[routing]
+default_reviewer = "primary"
+`
+	if err := os.WriteFile(disabledCfgPath, []byte(disabledTOML), 0o600); err != nil {
+		t.Fatalf("write disabled config: %v", err)
+	}
+
+	tests := []struct {
+		name           string
+		args           []string
+		setup          func()
+		wantCode       int
+		wantStdoutHas  string
+		wantStderrHas  string
+		wantRefusal    contract.RefusalCode
+		failStdoutWith error
+		checkResult    func(t *testing.T, res contract.ReviewResult)
+	}{
+		{
+			name:          "help prints usage",
+			args:          []string{"verify", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard verify",
+		},
+		{
+			name:          "missing config flag",
+			args:          []string{"verify", "--repository", repo, "--pull-request", "42"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "missing repository flag",
+			args:          []string{"verify", "--config", cfgPath, "--pull-request", "42"},
+			wantCode:      2,
+			wantStderrHas: "--repository is required",
+		},
+		{
+			name:          "invalid pull-request flag",
+			args:          []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "0"},
+			wantCode:      2,
+			wantStderrHas: "--pull-request must be positive",
+		},
+		{
+			name:          "unexpected positional argument",
+			args:          []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for verify",
+		},
+		{
+			name:        "invalid expected-base ref",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42", "--expected-base", "main"},
+			wantCode:    2,
+			wantRefusal: contract.RefusalRefInvalid,
+		},
+		{
+			name:        "disabled github config",
+			args:        []string{"verify", "--config", disabledCfgPath, "--repository", repo, "--pull-request", "42"},
+			wantCode:    2,
+			wantRefusal: contract.RefusalAppConfigMissing,
+		},
+		{
+			name:     "happy path verifies identity PR and diff",
+			args:     []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42", "--expected-base", baseSHA, "--expected-head", headSHA},
+			wantCode: 0,
+			checkResult: func(t *testing.T, res contract.ReviewResult) {
+				t.Helper()
+				if !res.OK || res.Schema != contract.SchemaVersion {
+					t.Fatalf("unexpected result header: %+v", res)
+				}
+				if res.ReviewerIdentity != "my-reviewer[bot]" || res.Author != "contributor" {
+					t.Fatalf("unexpected identities: %+v", res)
+				}
+				if res.Base != baseSHA || res.Head != headSHA || res.DiffSHA256 != wantDiffSHA || res.DiffBytes != int64(len(sampleDiff)) {
+					t.Fatalf("unexpected diff/SHA fields: %+v", res)
+				}
+			},
+		},
+		{
+			name:        "expected base mismatch",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42", "--expected-base", other},
+			wantCode:    2,
+			wantRefusal: contract.RefusalBaseMismatch,
+		},
+		{
+			name:        "expected head mismatch",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42", "--expected-head", other},
+			wantCode:    2,
+			wantRefusal: contract.RefusalHeadMismatch,
+		},
+		{
+			name:        "app identity mismatch",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:       func() { appSlug = "wrong-app"; rateLimitPR = false },
+			wantCode:    2,
+			wantRefusal: contract.RefusalAppIdentityMismatch,
+		},
+		{
+			name:        "rate limited",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:       func() { appSlug = "my-reviewer"; rateLimitPR = true },
+			wantCode:    2,
+			wantRefusal: contract.RefusalForgeRateLimited,
+		},
+		{
+			name:           "stdout write failure",
+			args:           []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:          func() { appSlug = "my-reviewer"; rateLimitPR = false },
+			failStdoutWith: errors.New("broken pipe"),
+			wantCode:       1,
+			wantStderrHas:  "write json output: broken pipe",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			appSlug = "my-reviewer"
+			rateLimitPR = false
+			if tc.setup != nil {
+				tc.setup()
+			}
+			var stdout, stderr bytes.Buffer
+			var code int
+			if tc.failStdoutWith != nil {
+				code = run(context.Background(), tc.args, failingWriter{err: tc.failStdoutWith}, &stderr)
+			} else {
+				code = run(context.Background(), tc.args, &stdout, &stderr)
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, stdout.String(), stderr.String())
+			}
+			if tc.wantStdoutHas != "" && !strings.Contains(stdout.String(), tc.wantStdoutHas) {
+				t.Fatalf("stdout = %q, want substring %q", stdout.String(), tc.wantStdoutHas)
+			}
+			if tc.wantStderrHas != "" && !strings.Contains(stderr.String(), tc.wantStderrHas) {
+				t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantStderrHas)
+			}
+			if tc.wantRefusal != "" || tc.checkResult != nil {
+				var res contract.ReviewResult
+				if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+					t.Fatalf("unmarshal stdout JSON %q: %v", stdout.String(), err)
+				}
+				reEncoded, err := contract.MarshalDeterministicJSON(res)
+				if err != nil {
+					t.Fatalf("re-encode JSON: %v", err)
+				}
+				if got := strings.TrimSpace(stdout.String()); got != string(reEncoded) {
+					t.Fatalf("stdout JSON not deterministic:\ngot:  %s\nwant: %s", got, reEncoded)
+				}
+				if tc.wantRefusal != "" {
+					if res.OK || res.RefusalCode != tc.wantRefusal {
+						t.Fatalf("got OK=%v RefusalCode=%q, want false/%q", res.OK, res.RefusalCode, tc.wantRefusal)
+					}
+				}
+				if tc.checkResult != nil {
+					tc.checkResult(t, res)
+				}
+			}
+		})
 	}
 }

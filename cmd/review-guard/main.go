@@ -72,6 +72,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
 	case "config":
 		return runConfig(ctx, rest[1:], stdout, stderr)
+	case "verify":
+		return runVerify(ctx, rest[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, rest[0])
 		return contract.ExitRefusal
@@ -97,6 +99,7 @@ func writeUsage(w io.Writer) error {
 		"Usage: %s [options] [command]\n\n"+
 			"Commands:\n"+
 			"  config init    Write a starter TOML configuration\n"+
+			"  verify         Verify forge identity, pull request SHAs, and compare diff\n"+
 			"  version        Print version information as JSON\n\n"+
 			"Options:\n"+
 			"  -version, --version    Print version information as JSON\n"+
