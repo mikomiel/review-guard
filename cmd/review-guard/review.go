@@ -1,0 +1,186 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/config"
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/engine"
+	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/reviewer/direct"
+)
+
+func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitUnexpected
+	}
+
+	fs := flag.NewFlagSet(binaryName+" review", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	cfgPath := fs.String("config", "", "path to TOML configuration file")
+	repo := fs.String("repository", "", "target repository in OWNER/NAME form")
+	prNum := fs.Int("pull-request", 0, "pull request number")
+	postMode := fs.String("post", string(engine.PostNone), "post mode: none, review, or comment")
+	reviewerName := fs.String("reviewer", "", "configured reviewer name (defaults to routing.default_reviewer)")
+	expectedBase := fs.String("expected-base", "", "optional expected base commit SHA")
+	expectedHead := fs.String("expected-head", "", "optional expected head commit SHA")
+	sinceHead := fs.String("since-head", "", "optional prior reviewed head commit SHA")
+	focus := fs.String("focus", "", "optional narrow focus note for the reviewer")
+	noCleanRefresh := fs.Bool("no-clean-refresh", false, "disable clean-refresh zero-LLM approval shortcut")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if werr := writeReviewUsage(stdout); werr != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: write usage: %v\n", binaryName, werr)
+				return contract.ExitUnexpected
+			}
+			return contract.ExitOK
+		}
+		return contract.ExitRefusal
+	}
+
+	if rest := fs.Args(); len(rest) != 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments for review: %v\n", binaryName, rest)
+		return contract.ExitRefusal
+	}
+	if strings.TrimSpace(*cfgPath) == "" {
+		_, _ = fmt.Fprintf(stderr, "%s: review --config is required\n", binaryName)
+		return contract.ExitRefusal
+	}
+	if strings.TrimSpace(*repo) == "" {
+		_, _ = fmt.Fprintf(stderr, "%s: review --repository is required\n", binaryName)
+		return contract.ExitRefusal
+	}
+	if *prNum <= 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: review --pull-request must be positive\n", binaryName)
+		return contract.ExitRefusal
+	}
+
+	mode := engine.PostMode(strings.TrimSpace(*postMode))
+	switch mode {
+	case engine.PostNone, engine.PostReview, engine.PostComment:
+	default:
+		_, _ = fmt.Fprintf(stderr, "%s: invalid review --post mode %q (expected none, review, or comment)\n", binaryName, *postMode)
+		return contract.ExitRefusal
+	}
+
+	req := engine.RunRequest{
+		Repository:     *repo,
+		PullRequest:    *prNum,
+		Post:           mode,
+		ExpectedBase:   *expectedBase,
+		ExpectedHead:   *expectedHead,
+		SinceHead:      *sinceHead,
+		Focus:          *focus,
+		NoCleanRefresh: *noCleanRefresh,
+	}
+
+	result, err := executeReview(ctx, *cfgPath, *reviewerName, req, stderr)
+	if result == nil {
+		result = &contract.ReviewResult{
+			Schema:      contract.SchemaVersion,
+			Repository:  *repo,
+			PullRequest: *prNum,
+		}
+	}
+	if result.Schema == "" {
+		result.Schema = contract.SchemaVersion
+	}
+	if result.Seconds == 0 {
+		result.Seconds = time.Since(start).Seconds()
+	}
+	if err != nil {
+		return writeVerifyError(stdout, stderr, result, err)
+	}
+	return writeJSON(stdout, stderr, result)
+}
+
+func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req engine.RunRequest, stderr io.Writer) (*contract.ReviewResult, error) {
+	result := &contract.ReviewResult{
+		Schema:      contract.SchemaVersion,
+		Repository:  req.Repository,
+		PullRequest: req.PullRequest,
+	}
+
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		return result, err
+	}
+	ghCfg := cfg.Forge.GitHub
+	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
+		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
+	}
+
+	name := strings.TrimSpace(requestedReviewer)
+	if name == "" {
+		name = cfg.Routing.DefaultReviewer
+	}
+	revCfg, ok := cfg.Reviewers[name]
+	if !ok {
+		return result, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q is not configured", name))
+	}
+	if revCfg.Kind != "direct" {
+		return result, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q has unsupported kind %q (only \"direct\" is supported)", name, revCfg.Kind))
+	}
+
+	var maxDiffBytes int64
+	if cfg.Policy.MaxDiffBytes != nil {
+		maxDiffBytes = *cfg.Policy.MaxDiffBytes
+	}
+	var timeout time.Duration
+	if cfg.Policy.TimeoutSeconds != nil && *cfg.Policy.TimeoutSeconds > 0 {
+		timeout = time.Duration(*cfg.Policy.TimeoutSeconds) * time.Second
+	}
+
+	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	if err != nil {
+		return result, err
+	}
+	rev, err := direct.New(revCfg, direct.Options{})
+	if err != nil {
+		return result, err
+	}
+	eng, err := engine.New(engine.Options{
+		Forge:        client,
+		Reviewer:     rev,
+		ReviewerName: name,
+		GitFetch:     client,
+		MaxDiffBytes: maxDiffBytes,
+		AllowFork:    cfg.Policy.AllowForkReviews,
+		Stderr:       stderr,
+		Timeout:      timeout,
+	})
+	if err != nil {
+		return result, err
+	}
+	return eng.Review(ctx, req)
+}
+
+func writeReviewUsage(w io.Writer) error {
+	_, err := fmt.Fprintf(w,
+		"Usage: %s review --config PATH --repository OWNER/NAME --pull-request N [options]\n\n"+
+			"Options:\n"+
+			"  --config PATH           Path to TOML configuration file\n"+
+			"  --repository OWNER/NAME Target repository\n"+
+			"  --pull-request N        Pull request number\n"+
+			"  --post MODE             Post mode: none, review, or comment (default none)\n"+
+			"  --reviewer NAME         Configured reviewer name\n"+
+			"  --expected-base SHA     Expected base commit SHA\n"+
+			"  --expected-head SHA     Expected head commit SHA\n"+
+			"  --since-head SHA        Prior reviewed head commit SHA for interdiff\n"+
+			"  --focus TEXT            Optional narrow focus note for the reviewer\n"+
+			"  --no-clean-refresh      Disable zero-LLM clean-refresh approval\n"+
+			"  -h, --help              Print this usage message\n",
+		binaryName,
+	)
+	return err
+}

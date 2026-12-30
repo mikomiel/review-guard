@@ -125,6 +125,9 @@ func executeVerify(ctx context.Context, cfgPath, repo string, prNum int, expecte
 	result.Base = pr.BaseSHA
 	result.Head = pr.HeadSHA
 	result.Author = pr.Author
+	if strings.EqualFold(identity, pr.Author) {
+		return contract.NewRefusal(contract.RefusalIdentityIsAuthor, fmt.Sprintf("reviewer identity %q cannot review its own pull request", identity))
+	}
 
 	if expectedBase != "" && !strings.EqualFold(pr.BaseSHA, expectedBase) {
 		return contract.NewRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("pull request base %s does not match expected %s", pr.BaseSHA, expectedBase))

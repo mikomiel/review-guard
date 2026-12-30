@@ -127,9 +127,9 @@ func FrameRefreshBody(opts RefreshFrameOptions) string {
 
 func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s -->\n", markerPrefix, head)
+	fmt.Fprintf(&b, "%s%s -->\n", markerPrefix, head)
 	if base != "" {
-		fmt.Fprintf(&b, "%s %s -->\n", baseMarkerPrefix, base)
+		fmt.Fprintf(&b, "%s%s -->\n", baseMarkerPrefix, base)
 	}
 	if excerpt != "" {
 		b.WriteByte('\n')

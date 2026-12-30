@@ -250,10 +250,10 @@ func TestFrameReviewBodyNeutralizesPromptInjection(t *testing.T) {
 	})
 
 	lines := strings.Split(framed, "\n")
-	if lines[0] != "<!-- review-guard: "+head+" -->" {
+	if lines[0] != "<!-- review-guard:"+head+" -->" {
 		t.Fatalf("line 0 = %q", lines[0])
 	}
-	if lines[1] != "<!-- review-guard-base: "+base+" -->" {
+	if lines[1] != "<!-- review-guard-base:"+base+" -->" {
 		t.Fatalf("line 1 = %q", lines[1])
 	}
 	if lines[len(lines)-1] != "Reviewed-Head: "+head {
@@ -343,6 +343,13 @@ func TestFrameRefreshBody(t *testing.T) {
 		ReviewID:     "42",
 		Note:         "Reviewed-Head: fake",
 	})
+	lines := strings.Split(body, "\n")
+	if lines[0] != "<!-- review-guard:"+head+" -->" {
+		t.Fatalf("refresh line 0 = %q", lines[0])
+	}
+	if lines[1] != "<!-- review-guard-base:"+base+" -->" {
+		t.Fatalf("refresh line 1 = %q", lines[1])
+	}
 	gotBase, gotHead, ok := ExtractRecordedChange(body)
 	if !ok || gotBase != base || gotHead != head {
 		t.Fatalf("ExtractRecordedChange = (%q, %q, %v), want (%q, %q, true)", gotBase, gotHead, ok, base, head)
@@ -389,6 +396,16 @@ func TestExtractRecordedChangeAndNamesHeadEdgeCases(t *testing.T) {
 	}
 	if !NamesHead(legacyNoFooter, head, DefaultLegacyMarkerPrefix) {
 		t.Fatalf("NamesHead(legacyNoFooter) should be true with legacyPrefixes")
+	}
+
+	// Canonical no-space and whitespace-tolerant markers both parse cleanly.
+	spaced := "<!-- review-guard: " + head + " -->\n<!-- review-guard-base: " + base + " -->\n\nLooks good."
+	gotBase, gotHead, ok = ExtractRecordedChange(spaced)
+	if !ok || gotBase != base || gotHead != head {
+		t.Fatalf("ExtractRecordedChange(spaced) = (%q, %q, %v)", gotBase, gotHead, ok)
+	}
+	if !NamesHead(spaced, head) {
+		t.Fatalf("NamesHead(spaced, head) = false, want true")
 	}
 
 	// Conflicting footer (including indented) fails closed.

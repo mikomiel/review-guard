@@ -16,6 +16,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 func TestEndpointResolution(t *testing.T) {
@@ -175,7 +176,7 @@ func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 				"choices": [{
 					"message": {
 						"role": "assistant",
-						"content": "` + "```json\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"verdict_basis\\\":\\\"clean\\\",\\\"files_read\\\":[{\\\"path\\\":\\\"hallucinated.go\\\",\\\"start_line\\\":1,\\\"end_line\\\":9}]}\\n```" + `"
+						"content": "{\"verdict\":\"APPROVE\",\"verdict_basis\":\"clean\",\"files_read\":[{\"path\":\"hallucinated.go\",\"start_line\":1,\"end_line\":9}]}"
 					}
 				}],
 				"usage": {"prompt_tokens": 150, "completion_tokens": 35, "prompt_tokens_details": {"cached_tokens": 60}}
@@ -591,7 +592,7 @@ func TestVerdictErrorDoesNotLeakAPIKey(t *testing.T) {
 		{
 			name:     "fence-language",
 			content:  "```\x1b[31m" + testKey + "\n{\"verdict\":\"APPROVE\"}\n```",
-			wantCode: contract.RefusalReviewerMalformed,
+			wantCode: contract.RefusalVerdictFenced,
 		},
 		{
 			name:     "finding-severity",
@@ -606,7 +607,7 @@ func TestVerdictErrorDoesNotLeakAPIKey(t *testing.T) {
 		{
 			name:     "unknown-json-member",
 			content:  `{"verdict":"APPROVE","` + testKey + `":true}`,
-			wantCode: contract.RefusalReviewerMalformed,
+			wantCode: contract.RefusalVerdictInvalid,
 		},
 	}
 
@@ -645,24 +646,24 @@ func TestVerdictErrorDoesNotLeakAPIKey(t *testing.T) {
 	}
 }
 
-func TestParseAndValidateVerdict(t *testing.T) {
+func TestParseAndValidateVerdictDelegation(t *testing.T) {
 	cases := []struct {
 		name     string
 		raw      string
 		wantCode contract.RefusalCode
 	}{
 		{"approve-direct", `{"verdict":"APPROVE","verdict_basis":"ok"}`, ""},
-		{"approve-fenced", "```json\n{\"verdict\":\"APPROVE\"}\n```", ""},
-		{"approve-bare-fence-with-inline-backticks", "```\n{\"verdict\":\"APPROVE\",\"findings\":[{\"severity\":\"OPTIONAL\",\"summary\":\"note\",\"suggestion\":\"Use ```go\\nreturn nil\\n```\"}]}\n```", ""},
+		{"approve-fenced", "```json\n{\"verdict\":\"APPROVE\"}\n```", contract.RefusalVerdictFenced},
+		{"approve-bare-fence", "```\n{\"verdict\":\"APPROVE\"}\n```", contract.RefusalVerdictFenced},
 		{"request-changes-blocker", `{"verdict":"REQUEST_CHANGES","findings":[{"severity":"BLOCKER","summary":"bug"}]}`, ""},
 		{"request-changes-still-present", `{"verdict":"REQUEST_CHANGES","earlier_findings":[{"status":"still_present","reference":"f1"}]}`, ""},
 		{"incomplete", `{"verdict":"REVIEW_INCOMPLETE","files_not_reviewed":["a.go"]}`, ""},
-		{"empty", "   ", contract.RefusalReviewerMalformed},
-		{"invalid-json", "{bad", contract.RefusalReviewerMalformed},
-		{"unknown-field", `{"verdict":"APPROVE","unknown":true}`, contract.RefusalReviewerMalformed},
-		{"prose-before-fence", "Looks good:\n```json\n{\"verdict\":\"APPROVE\"}\n```", contract.RefusalReviewerMalformed},
-		{"multiple-fences", "```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{}\n```", contract.RefusalReviewerMalformed},
-		{"wrong-fence-lang", "```yaml\nverdict: APPROVE\n```", contract.RefusalReviewerMalformed},
+		{"empty", "   ", contract.RefusalVerdictMissing},
+		{"invalid-json", "{bad", contract.RefusalVerdictInvalid},
+		{"unknown-field", `{"verdict":"APPROVE","unknown":true}`, contract.RefusalVerdictInvalid},
+		{"prose-before-fence", "Looks good:\n```json\n{\"verdict\":\"APPROVE\"}\n```", contract.RefusalVerdictInvalid},
+		{"multiple-fences", "```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{}\n```", contract.RefusalVerdictFenced},
+		{"wrong-fence-lang", "```yaml\nverdict: APPROVE\n```", contract.RefusalVerdictFenced},
 		{"invalid-decision", `{"verdict":"MERGE_NOW"}`, contract.RefusalVerdictInvalid},
 		{"invalid-severity", `{"verdict":"APPROVE","findings":[{"severity":"CRITICAL","summary":"x"}]}`, contract.RefusalVerdictInvalid},
 		{"empty-summary", `{"verdict":"APPROVE","findings":[{"severity":"OPTIONAL","summary":" "}]}`, contract.RefusalVerdictInvalid},
@@ -672,19 +673,66 @@ func TestParseAndValidateVerdict(t *testing.T) {
 		{"approve-with-blocker", `{"verdict":"APPROVE","findings":[{"severity":"BLOCKER","summary":"oops"}]}`, contract.RefusalVerdictInconsistent},
 		{"approve-with-important", `{"verdict":"APPROVE","findings":[{"severity":"IMPORTANT","summary":"oops"}]}`, contract.RefusalVerdictInconsistent},
 		{"approve-with-still-present", `{"verdict":"APPROVE","earlier_findings":[{"status":"still_present","reference":"r1"}]}`, contract.RefusalVerdictInconsistent},
-		{"approve-with-unreviewed", `{"verdict":"APPROVE","files_not_reviewed":["a.go"]}`, contract.RefusalVerdictInconsistent},
+		{"approve-with-unreviewed", `{"verdict":"APPROVE","files_not_reviewed":["a.go"]}`, contract.RefusalVerdictIncomplete},
 		{"request-changes-only-optional", `{"verdict":"REQUEST_CHANGES","findings":[{"severity":"OPTIONAL","summary":"nit"}]}`, contract.RefusalVerdictInconsistent},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseAndValidateVerdict(tc.raw, "synthetic-key")
+			_, err := verdict.ParseAndValidate([]byte(tc.raw))
+			err = scrubRefusal(err, "synthetic-key")
 			if tc.wantCode == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				return
 			}
+			assertRefusalCode(t, err, tc.wantCode)
+		})
+	}
+}
+
+func TestReviewVerdictIncompleteAndFenced(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  string
+		wantCode contract.RefusalCode
+	}{
+		{
+			name:     "approve-with-files-not-reviewed",
+			content:  `{"verdict":"APPROVE","files_not_reviewed":["other.go"]}`,
+			wantCode: contract.RefusalVerdictIncomplete,
+		},
+		{
+			name:     "fenced-json",
+			content:  "```json\n{\"verdict\":\"APPROVE\"}\n```",
+			wantCode: contract.RefusalVerdictFenced,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, err := jsonv2.Marshal(tc.content)
+			if err != nil {
+				t.Fatalf("marshal content: %v", err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` + string(encoded) + `}}]}`))
+			}))
+			defer srv.Close()
+
+			r, err := New(config.ReviewerConfig{
+				Kind:      "direct",
+				APIFamily: "openai",
+				BaseURL:   srv.URL,
+				Model:     "test-model",
+				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			}, Options{APIKey: "example-key-three"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
 			assertRefusalCode(t, err, tc.wantCode)
 		})
 	}

@@ -75,13 +75,55 @@ func TestRun(t *testing.T) {
 			name:          "short help flag",
 			args:          []string{"-h"},
 			wantCode:      0,
-			wantStdoutHas: "config init",
+			wantStdoutHas: "review",
 		},
 		{
 			name:          "long help flag",
 			args:          []string{"--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard [options] [command]",
+			wantStdoutHas: "init-app",
+		},
+		{
+			name:          "doctor help flag",
+			args:          []string{"doctor", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard doctor",
+		},
+		{
+			name:          "doctor missing config",
+			args:          []string{"doctor"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "init-app help flag",
+			args:          []string{"init-app", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard init-app",
+		},
+		{
+			name:          "init-app invalid format",
+			args:          []string{"init-app", "--format", "yaml"},
+			wantCode:      2,
+			wantStderrHas: "invalid init-app --format",
+		},
+		{
+			name:          "review help flag",
+			args:          []string{"review", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard review",
+		},
+		{
+			name:          "review missing config",
+			args:          []string{"review", "--repository", "example-org/example-repo", "--pull-request", "1"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "review invalid post mode",
+			args:          []string{"review", "--config", "cfg.toml", "--repository", "example-org/example-repo", "--pull-request", "1", "--post", "merge"},
+			wantCode:      2,
+			wantStderrHas: "invalid review --post mode",
 		},
 		{
 			name:          "no arguments prints usage to stderr",
@@ -382,6 +424,9 @@ func TestVerifyCLI(t *testing.T) {
 	var appSlug atomic.Pointer[string]
 	defaultSlug := "my-reviewer"
 	appSlug.Store(&defaultSlug)
+	var prAuthor atomic.Pointer[string]
+	defaultAuthor := "contributor"
+	prAuthor.Store(&defaultAuthor)
 	var rateLimitPR atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON := func(status int, v any) {
@@ -419,7 +464,7 @@ func TestVerifyCLI(t *testing.T) {
 			writeJSON(http.StatusOK, map[string]any{
 				"number": 42,
 				"state":  "open",
-				"user":   map[string]string{"login": "contributor"},
+				"user":   map[string]string{"login": *prAuthor.Load()},
 				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
 				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
 			})
@@ -570,6 +615,16 @@ default_reviewer = "primary"
 			wantRefusal: contract.RefusalHeadMismatch,
 		},
 		{
+			name: "self-authored pull request refused",
+			args: []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup: func() {
+				self := "MY-REVIEWER[BOT]"
+				prAuthor.Store(&self)
+			},
+			wantCode:    2,
+			wantRefusal: contract.RefusalIdentityIsAuthor,
+		},
+		{
 			name: "app identity mismatch",
 			args: []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
 			setup: func() {
@@ -609,6 +664,8 @@ default_reviewer = "primary"
 		t.Run(tc.name, func(t *testing.T) {
 			okSlug := "my-reviewer"
 			appSlug.Store(&okSlug)
+			okAuthor := "contributor"
+			prAuthor.Store(&okAuthor)
 			rateLimitPR.Store(false)
 			if tc.setup != nil {
 				tc.setup()
