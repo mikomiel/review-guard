@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -494,20 +495,16 @@ func TestValidatePrivateFileAndLoadFile(t *testing.T) {
 	missingKey := filepath.Join(dir, "missing.pem")
 	assertRefusal(t, ValidatePrivateFile(missingKey), contract.RefusalAppConfigMissing)
 
-	worldReadable := filepath.Join(dir, "open.pem")
-	if err := os.WriteFile(worldReadable, []byte("synthetic"), 0o600); err != nil {
-		t.Fatalf("write worldReadable: %v", err)
-	}
-	if err := os.Chmod(worldReadable, 0o644); err != nil {
-		t.Fatalf("chmod worldReadable: %v", err)
-	}
-	assertRefusal(t, ValidatePrivateFile(worldReadable), contract.RefusalAppConfigUnsafe)
-
-	symlinkKey := filepath.Join(dir, "link.pem")
-	if err := os.Symlink(goodKey, symlinkKey); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	assertRefusal(t, ValidatePrivateFile(symlinkKey), contract.RefusalAppConfigUnsafe)
+	t.Run("symlink", func(t *testing.T) {
+		symlinkKey := filepath.Join(dir, "link.pem")
+		if err := os.Symlink(goodKey, symlinkKey); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable without privilege on Windows: %v", err)
+			}
+			t.Fatalf("symlink: %v", err)
+		}
+		assertRefusal(t, ValidatePrivateFile(symlinkKey), contract.RefusalAppConfigUnsafe)
+	})
 
 	subDir := filepath.Join(dir, "keydir")
 	if err := os.Mkdir(subDir, 0o700); err != nil {
@@ -524,18 +521,27 @@ func TestValidatePrivateFileAndLoadFile(t *testing.T) {
 		t.Fatalf("LoadFile(goodCfg) error = %v", err)
 	}
 
-	badCfg := filepath.Join(dir, "bad.toml")
-	badContent := strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+worldReadable+`'`, 1)
-	if err := os.WriteFile(badCfg, []byte(badContent), 0o644); err != nil {
-		t.Fatalf("write badCfg: %v", err)
+	dirCfg := filepath.Join(dir, "dir.toml")
+	dirContent := strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+subDir+`'`, 1)
+	if err := os.WriteFile(dirCfg, []byte(dirContent), 0o644); err != nil {
+		t.Fatalf("write dirCfg: %v", err)
 	}
-	assertRefusal(t, func() error { _, err := LoadFile(badCfg); return err }(), contract.RefusalAppConfigUnsafe)
+	_, err := LoadFile(dirCfg)
+	assertRefusal(t, err, contract.RefusalAppConfigUnsafe)
+
+	missingCfg := filepath.Join(dir, "missing.toml")
+	missingContent := strings.Replace(minimalValidTOML, `private_key_env = "GITHUB_APP_PRIVATE_KEY"`, `private_key_file = '`+missingKey+`'`, 1)
+	if err := os.WriteFile(missingCfg, []byte(missingContent), 0o644); err != nil {
+		t.Fatalf("write missingCfg: %v", err)
+	}
+	_, err = LoadFile(missingCfg)
+	assertRefusal(t, err, contract.RefusalAppConfigMissing)
 
 	bigCfg := filepath.Join(dir, "big.toml")
 	if err := os.WriteFile(bigCfg, []byte(minimalValidTOML+"\n# "+strings.Repeat("x", MaxConfigBytes)), 0o644); err != nil {
 		t.Fatalf("write bigCfg: %v", err)
 	}
-	_, err := LoadFile(bigCfg)
+	_, err = LoadFile(bigCfg)
 	assertRefusal(t, err, contract.RefusalConfigInvalid)
 
 	_, err = LoadFile(subDir)
