@@ -1,0 +1,33 @@
+[repository]
+name = "mikomiel/review-guard"
+base_branch = "main"
+forge = "github"
+
+[review]
+reviewer_id = 351676210
+reviewer_login = "ecomwizards-gandalf[bot]"
+reviewer_type = "Bot"
+require_app_approval = true
+required_checks = ["checks", "public-content", "dependency-review"]
+gate_context = "review"
+review_workflow = "merge-guard-review.yml"
+merge_workflow = "merge-guard-merge.yml"
+carry_unchanged_diff = false
+require_reviewed_head = true
+allow_clean_refresh = true
+
+[paths]
+# Allowlist for automatic merge after green checks and exact-head App approval.
+# Everything else requires a maintainer merge, including cmd/review-guard/**,
+# internal/**, scripts/**, .github/**, action.yml, Containerfile, go.mod,
+# go.sum, AGENTS.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE,
+# and release-please*.
+ordinary = [
+    "README.md",
+    "CHANGELOG.md",
+    "docs/*.md",
+    "examples/*.toml",
+    "examples/*.json",
+    "skills/review-guard/SKILL.md",
+]
+dependency_update_exemption = false
