@@ -116,6 +116,7 @@ func TestGlobAndClassify(t *testing.T) {
 		{"**/security.go", "security.go", true},
 		{"**/security.go", "internal/auth/security.go", true},
 		{"literal[1].txt", "literal[1].txt", true},
+		{".github/", ".github/workflows/ci.yml", true},
 	}
 	for _, tc := range globTests {
 		if got := MatchGlob(tc.pattern, tc.target); got != tc.want {
@@ -301,6 +302,125 @@ func TestWatchdogAndFallbackSynctest(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("non_cooperative_reviewer_falls_back_after_cancel_grace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			release := make(chan struct{})
+			defer close(release)
+			start := time.Now()
+			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				if name == "primary" {
+					return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+						<-release
+						return reviewer.Result{}, errors.New("late exit")
+					}), nil
+				}
+				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+					return approveVerdict("m-2", 5), nil
+				}), nil
+			})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			wantElapsed := 180*time.Second + defaultCancelGrace
+			if elapsed := time.Since(start); elapsed != wantElapsed {
+				t.Fatalf("elapsed = %v, want %v", elapsed, wantElapsed)
+			}
+			if res.ReviewerUsed != "secondary" || res.PrimaryRefusal != contract.RefusalReviewerStalled {
+				t.Fatalf("unexpected fallback metadata: %+v", res)
+			}
+		})
+	})
+
+	t.Run("watchdog_explicit_cancel_grace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			start := time.Now()
+			rev := funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+				<-release
+				return reviewer.Result{}, errors.New("late")
+			})
+			_, err := RunWithWatchdog(context.Background(), rev, reviewer.Request{}, WatchdogConfig{
+				FirstProgressTimeout: 10 * time.Second,
+				CancelGrace:          5 * time.Second,
+			})
+			assertRefusal(t, err, contract.RefusalReviewerStalled)
+			if elapsed := time.Since(start); elapsed != 15*time.Second {
+				t.Fatalf("elapsed = %v, want 15s", elapsed)
+			}
+		})
+	})
+
+	t.Run("multi_turn_on_turn_start_allows_first_progress_per_turn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			start := time.Now()
+			r, _ := NewRouter(cfg, func(string) (reviewer.Reviewer, error) {
+				return funcReviewer(func(_ context.Context, req reviewer.Request) (reviewer.Result, error) {
+					req.OnTurnStart()
+					t1 := time.NewTimer(10 * time.Second)
+					defer t1.Stop()
+					<-t1.C
+					req.OnProgress()
+
+					req.OnTurnStart()
+					t2 := time.NewTimer(150 * time.Second)
+					defer t2.Stop()
+					<-t2.C
+					req.OnProgress()
+					return approveVerdict("m-1", 10), nil
+				}), nil
+			})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed != 160*time.Second {
+				t.Fatalf("elapsed = %v, want 160s", elapsed)
+			}
+			if res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+		})
+	})
+
+	t.Run("multi_turn_on_turn_start_hung_turn2_stalls_at_180s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			start := time.Now()
+			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				if name == "primary" {
+					return funcReviewer(func(ctx context.Context, req reviewer.Request) (reviewer.Result, error) {
+						req.OnTurnStart()
+						t1 := time.NewTimer(10 * time.Second)
+						defer t1.Stop()
+						<-t1.C
+						req.OnProgress()
+
+						req.OnTurnStart()
+						<-ctx.Done()
+						return reviewer.Result{}, ctx.Err()
+					}), nil
+				}
+				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+					return approveVerdict("m-2", 5), nil
+				}), nil
+			})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed != 190*time.Second {
+				t.Fatalf("elapsed = %v, want 190s (10s turn 1 + 180s stalled turn 2)", elapsed)
+			}
+			if res.ReviewerUsed != "secondary" || res.PrimaryRefusal != contract.RefusalReviewerStalled {
+				t.Fatalf("unexpected fallback metadata: %+v", res)
+			}
+		})
+	})
 }
 
 func TestDocsForbiddenAndTwoStageProtected(t *testing.T) {
@@ -349,13 +469,14 @@ func TestDocsForbiddenAndTwoStageProtected(t *testing.T) {
 	t.Run("stage1_approve_budget_exhausted_before_stage2", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := baseTestConfig()
-			cfg.Policy.BudgetSeconds = intPtr(100)
-			cfg.Policy.FallbackMarginSeconds = intPtr(60)
+			cfg.Policy.BudgetSeconds = intPtr(120)
+			cfg.Policy.StepTimeoutSeconds = intPtr(50)
+			cfg.Policy.FallbackMarginSeconds = intPtr(80)
 			s2Calls := 0
 			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
 				if name == "primary" {
 					return funcReviewer(func(_ context.Context, req reviewer.Request) (reviewer.Result, error) {
-						timer := time.NewTimer(50 * time.Second)
+						timer := time.NewTimer(45 * time.Second)
 						defer timer.Stop()
 						<-timer.C
 						req.OnProgress()
@@ -367,10 +488,97 @@ func TestDocsForbiddenAndTwoStageProtected(t *testing.T) {
 					return approveVerdict("m-s2", 10), nil
 				}), nil
 			})
-			_, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"internal/auth/a.go"}, DiffBytes: 10})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"internal/auth/a.go"}, DiffBytes: 10})
 			assertRefusal(t, err, contract.RefusalReviewerTimeout)
+			if res.Verdict != nil || res.Stage1Verdict != "APPROVE" {
+				t.Fatalf("pre-stage2 budget refusal must clear Verdict while keeping Stage1Verdict: %+v", res)
+			}
 			if s2Calls != 0 {
 				t.Fatalf("stage 2 must not start when remaining budget < fallbackMargin")
+			}
+		})
+	})
+
+	t.Run("stage2_fork_refused_clears_stage1_verdict", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			cfg.Policy.ForkAllowedReviewers = []string{"primary"}
+			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				if name == "primary" {
+					return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+						return approveVerdict("m-1", 10), nil
+					}), nil
+				}
+				t.Fatal("disallowed stage 2 reviewer must not run")
+				return nil, nil
+			})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"internal/auth/a.go"}, DiffBytes: 10, IsFork: true})
+			assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+			if res.Verdict != nil || res.Stage1Verdict != "APPROVE" {
+				t.Fatalf("stage2 fork refusal must clear Verdict while keeping Stage1Verdict: %+v", res)
+			}
+		})
+	})
+
+	t.Run("stage2_budget_reserved_caps_stage1_fallback", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			start := time.Now()
+			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				if name == "primary" {
+					return funcReviewer(func(ctx context.Context, _ reviewer.Request) (reviewer.Result, error) {
+						<-ctx.Done()
+						return reviewer.Result{}, ctx.Err()
+					}), nil
+				}
+				return funcReviewer(func(ctx context.Context, _ reviewer.Request) (reviewer.Result, error) {
+					<-ctx.Done()
+					return reviewer.Result{}, ctx.Err()
+				}), nil
+			})
+			_, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"internal/auth/a.go"}, DiffBytes: 10})
+			assertRefusal(t, err, contract.RefusalReviewerTimeout)
+			if elapsed := time.Since(start); elapsed != 300*time.Second {
+				t.Fatalf("elapsed = %v, want 300s (stage1 capped to preserve stage2 reserve)", elapsed)
+			}
+		})
+	})
+
+	t.Run("stage2_gets_full_300s_when_stage1_finishes_in_250s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := baseTestConfig()
+			var s2Timeout time.Duration
+			r, _ := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				if name == "primary" {
+					return funcReviewer(func(_ context.Context, req reviewer.Request) (reviewer.Result, error) {
+						req.OnTurnStart()
+						t1 := time.NewTimer(125 * time.Second)
+						defer t1.Stop()
+						<-t1.C
+						req.OnProgress()
+
+						req.OnTurnStart()
+						t2 := time.NewTimer(125 * time.Second)
+						defer t2.Stop()
+						<-t2.C
+						req.OnProgress()
+						return approveVerdict("m-1", 10), nil
+					}), nil
+				}
+				return funcReviewer(func(_ context.Context, req reviewer.Request) (reviewer.Result, error) {
+					s2Timeout = req.Timeout
+					return approveVerdict("m-s2", 20), nil
+				}), nil
+			})
+			res, err := r.Run(context.Background(), RunRequest{ChangedPaths: []string{"internal/auth/a.go"}, DiffBytes: 10})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if s2Timeout != 300*time.Second {
+				t.Fatalf("stage 2 Timeout = %v, want 300s", s2Timeout)
+			}
+			if res.Stage != "stage2" || res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+				t.Fatalf("unexpected result: %+v", res)
 			}
 		})
 	})
@@ -489,5 +697,33 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 	}
 	if !slices.Equal(warnings, want) {
 		t.Fatalf("SingleProviderWarnings = %v, want %v", warnings, want)
+	}
+
+	// ValidateForkRoute covers override, ordinary, and protected stage 1 / stage 2.
+	noopFactory := func(string) (reviewer.Reviewer, error) { return nil, errors.New("unused") }
+
+	cfg.Policy.ForkAllowedReviewers = []string{"primary"}
+	rFork, _ := NewRouter(cfg, noopFactory)
+	if err := rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, false, "secondary"); err != nil {
+		t.Fatalf("non-fork should bypass fork route validation: %v", err)
+	}
+	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "primary"); err != nil {
+		t.Fatalf("allowed override failed: %v", err)
+	}
+	assertRefusal(t, rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "secondary"), contract.RefusalForkReviewerRefused)
+	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, ""); err != nil {
+		t.Fatalf("allowed ordinary chain failed: %v", err)
+	}
+	// Stage 1 ("primary") is allowed, Stage 2 ("stage2") is not.
+	assertRefusal(t, rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+
+	cfg.Policy.ForkAllowedReviewers = []string{"stage2"}
+	rStage1Blocked, _ := NewRouter(cfg, noopFactory)
+	assertRefusal(t, rStage1Blocked.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+
+	cfg.Policy.ForkAllowedReviewers = []string{"primary", "stage2"}
+	rBothOK, _ := NewRouter(cfg, noopFactory)
+	if err := rBothOK.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""); err != nil {
+		t.Fatalf("allowed protected stage1+stage2 failed: %v", err)
 	}
 }

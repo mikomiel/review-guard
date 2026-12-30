@@ -13,6 +13,10 @@ import (
 // (including zero-segment '**/foo' and 'dir/**'). Leading './' prefixes are
 // normalized away before matching.
 func MatchGlob(pattern, target string) bool {
+	trimmed := strings.TrimSpace(pattern)
+	if strings.HasSuffix(trimmed, "/") {
+		pattern = trimmed + "**"
+	}
 	patSegs := splitCleanSegments(pattern)
 	tgtSegs := splitCleanSegments(target)
 	if len(patSegs) == 0 || len(tgtSegs) == 0 {

@@ -135,6 +135,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "reviewer timed out")
 		}
 
+		if req.OnTurnStart != nil {
+			req.OnTurnStart()
+		}
 		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
 		if cerr != nil {
 			if parentCtx.Err() != nil {

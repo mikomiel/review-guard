@@ -10,17 +10,23 @@ import (
 	"github.com/mikomiel/review-guard/internal/reviewer"
 )
 
-// WatchdogConfig defines progress, idle, and hard step timeouts for one
-// reviewer invocation.
+const defaultCancelGrace = 2 * time.Second
+
+// WatchdogConfig defines progress, idle, hard step, and cancellation grace
+// timeouts for one reviewer invocation.
 type WatchdogConfig struct {
 	FirstProgressTimeout time.Duration
 	IdleTimeout          time.Duration
 	StepTimeout          time.Duration
+	CancelGrace          time.Duration
 }
 
 // RunWithWatchdog invokes rev.Review under first-progress stall, mid-stream
-// idle stall, and hard step-timeout enforcement. All timers are stopped and
-// the watchdog goroutine exits before returning.
+// idle stall, and hard step-timeout enforcement. Reviewer implementations
+// should honor ctx.Done() to avoid lingering background goroutines; if a
+// reviewer does not return within CancelGrace after cancellation, the watchdog
+// refusal is returned so fallback can advance. All timers are stopped and the
+// watchdog goroutine exits before returning.
 func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Request, wcfg WatchdogConfig) (reviewer.Result, error) {
 	if rev == nil {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerUnavailable, "reviewer backend is nil")
@@ -33,7 +39,9 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 	defer cancel(nil)
 
 	progress := make(chan struct{}, 1)
+	turnStart := make(chan struct{}, 1)
 	origProgress := req.OnProgress
+	origTurnStart := req.OnTurnStart
 	reqCopy := req
 	if wcfg.StepTimeout > 0 && (reqCopy.Timeout <= 0 || reqCopy.Timeout > wcfg.StepTimeout) {
 		reqCopy.Timeout = wcfg.StepTimeout
@@ -45,6 +53,15 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 		}
 		if origProgress != nil {
 			origProgress()
+		}
+	}
+	reqCopy.OnTurnStart = func() {
+		select {
+		case turnStart <- struct{}{}:
+		default:
+		}
+		if origTurnStart != nil {
+			origTurnStart()
 		}
 	}
 
@@ -86,6 +103,21 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 			case <-ctx.Done():
 				cancel(contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err()))
 				return
+			case <-turnStart:
+				sawProgress = false
+				if idleTimer != nil {
+					idleTimer.Stop()
+					idleCh = nil
+				}
+				if wcfg.FirstProgressTimeout > 0 {
+					if firstTimer == nil {
+						firstTimer = time.NewTimer(wcfg.FirstProgressTimeout)
+					} else {
+						firstTimer.Stop()
+						firstTimer.Reset(wcfg.FirstProgressTimeout)
+					}
+					firstCh = firstTimer.C
+				}
 			case <-progress:
 				if !sawProgress {
 					sawProgress = true
@@ -126,17 +158,44 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 		done <- outcome{res: res, err: err}
 	}()
 
-	out := <-done
-	close(stopWatchdog)
-	wg.Wait()
+	grace := wcfg.CancelGrace
+	if grace <= 0 {
+		grace = defaultCancelGrace
+	}
 
-	if cause := context.Cause(runCtx); cause != nil {
-		if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
-			return reviewer.Result{}, ref
+	select {
+	case out := <-done:
+		close(stopWatchdog)
+		wg.Wait()
+		if out.err == nil && ctx.Err() == nil {
+			return out.res, nil
+		}
+		if cause := context.Cause(runCtx); cause != nil {
+			if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
+				return reviewer.Result{}, ref
+			}
+			if ctx.Err() != nil {
+				return reviewer.Result{}, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
+			}
+		}
+		return out.res, out.err
+	case <-runCtx.Done():
+		close(stopWatchdog)
+		wg.Wait()
+		graceTimer := time.NewTimer(grace)
+		defer graceTimer.Stop()
+		select {
+		case <-done:
+		case <-graceTimer.C:
+		}
+		if cause := context.Cause(runCtx); cause != nil {
+			if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
+				return reviewer.Result{}, ref
+			}
 		}
 		if ctx.Err() != nil {
 			return reviewer.Result{}, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
 		}
+		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "reviewer run cancelled")
 	}
-	return out.res, out.err
 }

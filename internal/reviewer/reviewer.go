@@ -23,6 +23,7 @@ type Request struct {
 	MaxTokens    int
 	Timeout      time.Duration
 	Effort       string
+	OnTurnStart  func()
 	OnProgress   func()
 }
 

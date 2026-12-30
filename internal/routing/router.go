@@ -98,6 +98,43 @@ func (r *Router) Policy() config.PolicyConfig {
 	return r.cfg.Policy
 }
 
+// ValidateForkRoute verifies before clean-refresh or model execution that a
+// fork pull request has at least one allowed reviewer in its effective route
+// (and in protected stage 2 when configured).
+func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string) error {
+	if !isFork {
+		return nil
+	}
+	if override := strings.TrimSpace(overrideReviewer); override != "" {
+		_, err := FilterForkChain([]string{override}, true, r.cfg.Policy)
+		return err
+	}
+	decision := Classify(changedPaths, diffBytes, r.cfg.Policy)
+	var rawChain []string
+	switch decision.Tier {
+	case TierDocs:
+		rawChain = r.cfg.Routing.DocsChain()
+	case TierOrdinary:
+		rawChain = r.cfg.Routing.OrdinaryChain()
+	case TierProtected:
+		rawChain = r.cfg.Routing.ProtectedStage1Chain()
+	}
+	if len(rawChain) == 0 {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("no reviewers configured for %s", decision.Tier))
+	}
+	if _, err := FilterForkChain(rawChain, true, r.cfg.Policy); err != nil {
+		return err
+	}
+	if decision.Tier == TierProtected {
+		if stage2Raw := r.cfg.Routing.ProtectedStage2Chain(); len(stage2Raw) > 0 {
+			if _, err := FilterForkChain(stage2Raw, true, r.cfg.Policy); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // CheckForkPolicy enforces fork PR enablement, deleted/unavailable source repo
 // checks, and optional repository allowlisting.
 func CheckForkPolicy(repo string, pr *forge.PullRequest, policy config.PolicyConfig) error {
@@ -206,7 +243,8 @@ func providerKey(name string, rc config.ReviewerConfig) string {
 // allowlisting and docs_forbidden, executes fallback chains under a shared
 // monotonic budget and watchdog, and runs Stage 2 for protected changes.
 func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
-	deadline := time.Now().Add(r.budget)
+	start := time.Now()
+	deadline := start.Add(r.budget)
 	out := &RunResult{}
 
 	if override := strings.TrimSpace(req.OverrideReviewer); override != "" {
@@ -249,7 +287,19 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return out, err
 	}
 
-	s1, err := r.runChain(ctx, chain, req, deadline)
+	var stage2Raw []string
+	stage1Deadline := deadline
+	if decision.Tier == TierProtected {
+		stage2Raw = r.cfg.Routing.ProtectedStage2Chain()
+		if len(stage2Raw) > 0 {
+			stage2Reserve := min(r.stepTimeout, r.budget/2)
+			if stage2Reserve > 0 && stage2Reserve < r.budget {
+				stage1Deadline = start.Add(r.budget - stage2Reserve)
+			}
+		}
+	}
+
+	s1, err := r.runChain(ctx, chain, req, stage1Deadline)
 	applyChainMeta(out, s1)
 	if err != nil {
 		return out, err
@@ -264,10 +314,10 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	out.Stage1Verdict = string(s1.verdict.Verdict)
 
 	if s1.verdict.Verdict == contract.VerdictIncomplete {
+		out.Verdict = nil
 		return out, contract.NewRefusal(contract.RefusalVerdictIncomplete, "stage 1 reviewer returned REVIEW_INCOMPLETE")
 	}
 
-	stage2Raw := r.cfg.Routing.ProtectedStage2Chain()
 	if len(stage2Raw) == 0 {
 		return out, nil
 	}
@@ -290,6 +340,7 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				escalateFindings = true
 			}
 		default:
+			out.Verdict = nil
 			return out, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("invalid stage1_rejection mode %q", r.cfg.Policy.Stage1Rejection))
 		}
 	}
@@ -298,10 +349,12 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	if time.Until(deadline) < r.fallbackMargin {
+		out.Verdict = nil
 		return out, contract.NewRefusal(contract.RefusalReviewerTimeout, "insufficient budget remaining for protected stage 2 review")
 	}
 	stage2Chain, err := FilterForkChain(stage2Raw, req.IsFork, r.cfg.Policy)
 	if err != nil {
+		out.Verdict = nil
 		return out, err
 	}
 
@@ -309,6 +362,7 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if escalateFindings {
 		fenced, ferr := prompt.Fence("stage1-findings", formatBlockingFindings(s1.verdict))
 		if ferr != nil {
+			out.Verdict = nil
 			return out, ferr
 		}
 		s2Req.UserPrompt = req.UserPrompt + "\n\n## Stage 1 review findings to verify\n\n" +

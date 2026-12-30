@@ -955,4 +955,93 @@ func TestEngineWithRouterTelemetryAndForkPolicy(t *testing.T) {
 		_, err = engRepo.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
 		assertRefusal(t, err, contract.RefusalForkHead)
 	})
+
+	t.Run("fork_clean_refresh_blocked_when_route_disallowed", func(t *testing.T) {
+		t.Parallel()
+		standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
+			Base:    testOldBaseSHA,
+			Head:    testOldHeadSHA,
+			Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+		})
+		standingReview := forge.ReviewRecord{
+			ID:          10,
+			NodeID:      "PRR_10",
+			Author:      testIdentity,
+			State:       "APPROVED",
+			SubmittedAt: "2026-05-01T10:00:00Z",
+			Body:        standingBody,
+		}
+
+		for _, tc := range []struct {
+			name     string
+			allowed  []string
+			override string
+		}{
+			{name: "empty fork allowlist blocks clean refresh", allowed: nil},
+			{name: "disallowed override blocks clean refresh", allowed: []string{"primary"}, override: "secondary"},
+			{name: "stage2 disallowed blocks protected clean refresh", allowed: []string{"primary"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := makeCfg()
+				cfg.Policy.ForkAllowedReviewers = tc.allowed
+				router, _ := routing.NewRouter(cfg, func(string) (reviewer.Reviewer, error) {
+					t.Fatal("reviewer must not run when fork route is disallowed")
+					return nil, nil
+				})
+				ff := newFakeForge(t)
+				ff.pr.IsFork = true
+				ff.pr.HeadRepoFullName = "fork-user/example-repo"
+				ff.reviews = []forge.ReviewRecord{standingReview}
+				proofCalled := false
+				eng, _ := New(Options{
+					Forge:    ff,
+					Router:   router,
+					Policy:   &cfg.Policy,
+					LockRoot: t.TempDir(),
+					ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+						proofCalled = true
+						return contract.CleanRefreshResult{Approved: true}
+					},
+				})
+				_, err := eng.Review(context.Background(), RunRequest{
+					Repository:  testRepo,
+					PullRequest: 42,
+					Post:        PostReview,
+					Reviewer:    tc.override,
+				})
+				assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+				if ff.postReviewCalls != 0 || proofCalled {
+					t.Fatalf("expected no clean-refresh proof or post (proofCalled=%v posts=%d)", proofCalled, ff.postReviewCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("policy_only_without_router_enforces_fork_reviewer_allowlist", func(t *testing.T) {
+		t.Parallel()
+		cfg := makeCfg()
+		cfg.Policy.ForkAllowedReviewers = []string{"primary"}
+		ff := newFakeForge(t)
+		ff.pr.IsFork = true
+		ff.pr.HeadRepoFullName = "fork-user/example-repo"
+		rev := &fakeReviewer{result: approveResult()}
+		eng, _ := New(Options{
+			Forge:        ff,
+			Policy:       &cfg.Policy,
+			Router:       nil,
+			Reviewer:     rev,
+			ReviewerName: "secondary",
+			LockRoot:     t.TempDir(),
+		})
+		_, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+		})
+		assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+		if rev.calls != 0 || ff.postReviewCalls != 0 {
+			t.Fatalf("disallowed policy-only reviewer must not run or post (calls=%d posts=%d)", rev.calls, ff.postReviewCalls)
+		}
+	})
 }

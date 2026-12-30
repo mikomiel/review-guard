@@ -126,22 +126,18 @@ func buildHTTPClient(base *http.Client) *http.Client {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := dt.Clone()
 			cloned.TLSHandshakeTimeout = 10 * time.Second
-			cloned.ResponseHeaderTimeout = 60 * time.Second
+			cloned.ResponseHeaderTimeout = 0
 			cloned.IdleConnTimeout = 90 * time.Second
 			cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 			transport = cloned
 		} else {
 			transport = &http.Transport{
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 60 * time.Second,
-				IdleConnTimeout:       90 * time.Second,
-				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+				TLSHandshakeTimeout: 10 * time.Second,
+				IdleConnTimeout:     90 * time.Second,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 			}
 		}
 		hc.Transport = transport
-	}
-	if hc.Timeout <= 0 {
-		hc.Timeout = defaultHTTPTimeout
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -240,7 +236,13 @@ func (c *Client) Complete(ctx context.Context, systemPrompt string, messages []M
 }
 
 func (c *Client) doPost(ctx context.Context, headers map[string]string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	reqCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, contract.NewRefusal(contract.RefusalReviewerError, "build request: "+scrub(err.Error(), c.apiKey))
 	}
@@ -291,7 +293,7 @@ func (c *Client) mapTransportErr(ctx context.Context, action string, err error) 
 		error
 		Timeout() bool
 	}](err); ok && netErr.Timeout() {
-		return contract.NewRefusal(contract.RefusalReviewerTimeout, action+": "+scrub(err.Error(), c.apiKey))
+		return contract.NewRefusal(contract.RefusalReviewerStalled, action+": "+scrub(err.Error(), c.apiKey))
 	}
 	return contract.NewRefusal(contract.RefusalReviewerError, action+": "+scrub(err.Error(), c.apiKey))
 }
