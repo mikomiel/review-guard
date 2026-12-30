@@ -257,6 +257,7 @@ func TestConfigInitFiles(t *testing.T) {
 	if string(gotContent) != config.StarterTOML(false) {
 		t.Fatalf("minPath content mismatch")
 	}
+	assertNoInitTempFiles(t, dir)
 
 	// Refuses overwriting existing file when --force is omitted.
 	stdout.Reset()
@@ -282,6 +283,7 @@ func TestConfigInitFiles(t *testing.T) {
 	if string(afterRefusal) != sentinel {
 		t.Fatalf("file was modified on refusal: %q", string(afterRefusal))
 	}
+	assertNoInitTempFiles(t, dir)
 
 	// Overwrites with --force and writes tiered content.
 	stdout.Reset()
@@ -326,6 +328,7 @@ func TestConfigInitFiles(t *testing.T) {
 	if !parsed.OK || parsed.Path != tieredPath || !parsed.Tiered {
 		t.Fatalf("parsed JSON = %+v", parsed)
 	}
+	assertNoInitTempFiles(t, dir)
 }
 
 func assertNoInitTempFiles(t *testing.T, dir string) {

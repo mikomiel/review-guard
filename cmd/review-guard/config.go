@@ -86,13 +86,8 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return contract.ExitOK
 	}
 
-	if *force {
-		if err := writeFileAtomic(*output, content); err != nil {
-			_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
-			return contract.ExitUnexpected
-		}
-	} else if err := writeFileExclusive(*output, content); err != nil {
-		if errors.Is(err, os.ErrExist) {
+	if err := writeStarterFile(*output, content, *force); err != nil {
+		if !*force && errors.Is(err, os.ErrExist) {
 			_, _ = fmt.Fprintf(stderr, "%s: refuse to overwrite existing file %q (pass --force to overwrite)\n", binaryName, *output)
 			return contract.ExitRefusal
 		}
@@ -107,46 +102,16 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 	})
 }
 
-func writeFileExclusive(path, content string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return err
-		}
-		return fmt.Errorf("open %q: %w", path, err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(path)
-		}
-	}()
-
-	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write %q: %w", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync %q: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close %q: %w", path, err)
-	}
-	committed = true
-	return nil
-}
-
-func writeFileAtomic(path, content string) error {
+func writeStarterFile(path, content string, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".review-guard-init-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %q: %w", dir, err)
 	}
 	tmpPath := tmp.Name()
-	committed := false
+	removeTemp := true
 	defer func() {
-		if !committed {
+		if removeTemp {
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -166,10 +131,25 @@ func writeFileAtomic(path, content string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close %q: %w", tmpPath, err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename %q to %q: %w", tmpPath, path, err)
+
+	if force {
+		if err := os.Rename(tmpPath, path); err != nil {
+			return fmt.Errorf("rename %q to %q: %w", tmpPath, path, err)
+		}
+		removeTemp = false
+		return nil
 	}
-	committed = true
+
+	if err := os.Link(tmpPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return fmt.Errorf("link %q to %q: %w", tmpPath, path, err)
+	}
+	removeTemp = false
+	if err := os.Remove(tmpPath); err != nil {
+		return fmt.Errorf("remove temp file %q: %w", tmpPath, err)
+	}
 	return nil
 }
 
