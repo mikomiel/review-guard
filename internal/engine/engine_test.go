@@ -1,0 +1,829 @@
+package engine
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/snapshot"
+	"github.com/mikomiel/review-guard/internal/verdict"
+)
+
+const (
+	testRepo       = "example-org/example-repo"
+	testIdentity   = "my-reviewer[bot]"
+	testAuthor     = "contributor"
+	testBaseSHA    = "1111111111111111111111111111111111111111"
+	testHeadSHA    = "2222222222222222222222222222222222222222"
+	testOldBaseSHA = "3333333333333333333333333333333333333333"
+	testOldHeadSHA = "4444444444444444444444444444444444444444"
+	testMovedSHA   = "5555555555555555555555555555555555555555"
+	testSampleDiff = "diff --git a/hello.go b/hello.go\n--- a/hello.go\n+++ b/hello.go\n@@ -1 +1 @@\n-old\n+new\n"
+)
+
+func buildTestTarGz(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	content := []byte("package main\n")
+	hdr := &tar.Header{
+		Name: "repo-head/hello.go",
+		Mode: 0o644,
+		Size: int64(len(content)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+type fakeForge struct {
+	mu            sync.Mutex
+	identity      string
+	pr            *forge.PullRequest
+	prSequence    []*forge.PullRequest
+	prCalls       int
+	reviews       []forge.ReviewRecord
+	reviewsAfter  []forge.ReviewRecord
+	comments      []forge.CommentRecord
+	commentsAfter []forge.CommentRecord
+	listRevCalls  int
+	listComCalls  int
+	evidence      *forge.ReviewEvidence
+	evidenceErr   error
+	diff          string
+	compareDiffFn func(baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error)
+	tarball       []byte
+
+	postReviewErrs   []error
+	postReviewCalls  int
+	lastReviewReq    forge.PostReviewRequest
+	postCommentErrs  []error
+	postCommentCalls int
+	lastCommentReq   forge.PostCommentRequest
+}
+
+func newFakeForge(t *testing.T) *fakeForge {
+	t.Helper()
+	return &fakeForge{
+		identity: testIdentity,
+		pr: &forge.PullRequest{
+			Number:     42,
+			Repository: testRepo,
+			Author:     testAuthor,
+			BaseRef:    "main",
+			BaseSHA:    testBaseSHA,
+			HeadRef:    "topic",
+			HeadSHA:    testHeadSHA,
+			Title:      "Sensitive Title Marker",
+			Body:       "Sensitive Body Marker",
+			State:      "open",
+		},
+		diff:    testSampleDiff,
+		tarball: buildTestTarGz(t),
+	}
+}
+
+func (f *fakeForge) GetIdentity(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.identity, nil
+}
+
+func (f *fakeForge) GetPullRequest(context.Context, string, int) (*forge.PullRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.prCalls
+	f.prCalls++
+	if idx < len(f.prSequence) {
+		cp := *f.prSequence[idx]
+		return &cp, nil
+	}
+	cp := *f.pr
+	return &cp, nil
+}
+
+func (f *fakeForge) ListReviews(context.Context, string, int) ([]forge.ReviewRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listRevCalls++
+	if f.postReviewCalls > 0 && f.reviewsAfter != nil {
+		return append([]forge.ReviewRecord(nil), f.reviewsAfter...), nil
+	}
+	return append([]forge.ReviewRecord(nil), f.reviews...), nil
+}
+
+func (f *fakeForge) ListIssueComments(context.Context, string, int) ([]forge.CommentRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listComCalls++
+	if f.postCommentCalls > 0 && f.commentsAfter != nil {
+		return append([]forge.CommentRecord(nil), f.commentsAfter...), nil
+	}
+	return append([]forge.CommentRecord(nil), f.comments...), nil
+}
+
+func (f *fakeForge) ListReviewComments(context.Context, string, int) ([]forge.CommentRecord, error) {
+	return nil, nil
+}
+
+func (f *fakeForge) CompareDiff(_ context.Context, _, baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.compareDiffFn != nil {
+		return f.compareDiffFn(baseSHA, headSHA, maxBytes)
+	}
+	data := []byte(f.diff)
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, contract.NewRefusal(contract.RefusalDiffTooLarge, "diff too large")
+	}
+	sum := sha256.Sum256(data)
+	return &forge.CompareResult{
+		Status:       "ahead",
+		MergeBaseSHA: baseSHA,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Diff:         data,
+		DiffSHA256:   hex.EncodeToString(sum[:]),
+		DiffBytes:    int64(len(data)),
+		ChangedPaths: []string{"hello.go"},
+	}, nil
+}
+
+func (f *fakeForge) DownloadTarball(_ context.Context, _, _ string, _ int64, dst io.Writer) (int64, error) {
+	f.mu.Lock()
+	data := f.tarball
+	f.mu.Unlock()
+	n, err := dst.Write(data)
+	return int64(n), err
+}
+
+func (f *fakeForge) GetReviewEvidence(context.Context, string) (*forge.ReviewEvidence, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.evidenceErr != nil {
+		return nil, f.evidenceErr
+	}
+	if f.evidence == nil {
+		return &forge.ReviewEvidence{NodeID: "PRR_1"}, nil
+	}
+	cp := *f.evidence
+	return &cp, nil
+}
+
+func (f *fakeForge) PostReview(_ context.Context, req forge.PostReviewRequest) (*contract.PostedReview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.postReviewCalls
+	f.postReviewCalls++
+	f.lastReviewReq = req
+	if idx < len(f.postReviewErrs) && f.postReviewErrs[idx] != nil {
+		return nil, f.postReviewErrs[idx]
+	}
+	state := "APPROVED"
+	if req.Event == "REQUEST_CHANGES" {
+		state = "CHANGES_REQUESTED"
+	}
+	return &contract.PostedReview{Kind: "review", ID: "901", URL: "https://example.test/review/901", Event: state}, nil
+}
+
+func (f *fakeForge) PostComment(_ context.Context, req forge.PostCommentRequest) (*contract.PostedReview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.postCommentCalls
+	f.postCommentCalls++
+	f.lastCommentReq = req
+	if idx < len(f.postCommentErrs) && f.postCommentErrs[idx] != nil {
+		return nil, f.postCommentErrs[idx]
+	}
+	return &contract.PostedReview{Kind: "comment", ID: "902", URL: "https://example.test/comment/902"}, nil
+}
+
+type fakeReviewer struct {
+	calls  int
+	result reviewer.Result
+	err    error
+}
+
+func (r *fakeReviewer) Review(context.Context, reviewer.Request) (reviewer.Result, error) {
+	r.calls++
+	return r.result, r.err
+}
+
+func approveResult() reviewer.Result {
+	v := contract.Verdict{
+		Verdict:      contract.VerdictApprove,
+		VerdictBasis: "Sensitive Verdict Text Marker",
+	}
+	raw, _ := contract.MarshalDeterministicJSON(v)
+	return reviewer.Result{
+		Verdict:   v,
+		RawOutput: string(raw),
+		Model:     "test-model",
+		Usage:     contract.Usage{InputTokens: 10, OutputTokens: 5},
+		FilesRead: []contract.FileRead{{Path: "hello.go", StartLine: 1, EndLine: 1}},
+	}
+}
+
+func requestChangesResult() reviewer.Result {
+	v := contract.Verdict{
+		Verdict:      contract.VerdictRequestChanges,
+		VerdictBasis: "found blocking defect",
+		Findings: []contract.Finding{
+			{Severity: contract.SeverityBlocker, Path: "hello.go", Line: 1, Summary: "broken"},
+		},
+	}
+	raw, _ := contract.MarshalDeterministicJSON(v)
+	return reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "test-model"}
+}
+
+func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want refusal %s", want)
+	}
+	ref, ok := errors.AsType[*contract.RefusalError](err)
+	if !ok {
+		t.Fatalf("err = %T (%v), want *contract.RefusalError(%s)", err, err, want)
+	}
+	if ref.Code != want {
+		t.Fatalf("refusal code = %s, want %s (detail: %s)", ref.Code, want, ref.Error())
+	}
+}
+
+func TestEnginePostModesFramingAndTelemetry(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		post      PostMode
+		revResult reviewer.Result
+		wantEvent string
+		wantPosts int
+		wantComs  int
+	}{
+		{name: "approve review", post: PostReview, revResult: approveResult(), wantEvent: "APPROVE", wantPosts: 1},
+		{name: "request changes review", post: PostReview, revResult: requestChangesResult(), wantEvent: "REQUEST_CHANGES", wantPosts: 1},
+		{name: "approve comment", post: PostComment, revResult: approveResult(), wantComs: 1},
+		{name: "post none skips posting", post: PostNone, revResult: approveResult()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			rev := &fakeReviewer{result: tc.revResult}
+			var logBuf bytes.Buffer
+			eng, err := New(Options{
+				Forge:        ff,
+				Reviewer:     rev,
+				ReviewerName: "primary",
+				LockRoot:     t.TempDir(),
+				TempBaseDir:  t.TempDir(),
+				Stderr:       &logBuf,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			res, err := eng.Review(context.Background(), RunRequest{
+				Repository:  testRepo,
+				PullRequest: 42,
+				Post:        tc.post,
+			})
+			if err != nil {
+				t.Fatalf("Review: %v", err)
+			}
+			if !res.OK || res.Schema != contract.SchemaVersion || res.InterdiffStatus != string(snapshot.InterdiffEmpty) {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if ff.postReviewCalls != tc.wantPosts || ff.postCommentCalls != tc.wantComs {
+				t.Fatalf("post counts review=%d comment=%d, want %d/%d", ff.postReviewCalls, ff.postCommentCalls, tc.wantPosts, tc.wantComs)
+			}
+			if tc.wantPosts > 0 {
+				if ff.lastReviewReq.Event != tc.wantEvent {
+					t.Fatalf("event = %q, want %q", ff.lastReviewReq.Event, tc.wantEvent)
+				}
+				base, head, ok := verdict.ExtractRecordedChange(ff.lastReviewReq.Body)
+				if !ok || base != testBaseSHA || head != testHeadSHA {
+					t.Fatalf("framed markers missing or wrong: ok=%v base=%q head=%q", ok, base, head)
+				}
+				if !strings.HasSuffix(ff.lastReviewReq.Body, "\nReviewed-Head: "+testHeadSHA) {
+					t.Fatalf("missing final Reviewed-Head footer: %q", ff.lastReviewReq.Body)
+				}
+			}
+			if tc.wantComs > 0 {
+				if !verdict.NamesHead(ff.lastCommentReq.Body, testHeadSHA) {
+					t.Fatalf("comment missing framed head marker")
+				}
+			}
+
+			// Verify content-free telemetry JSON lines.
+			logs := logBuf.String()
+			for _, forbidden := range []string{"Sensitive Title Marker", "Sensitive Body Marker", "Sensitive Verdict Text Marker", "diff --git"} {
+				if strings.Contains(logs, forbidden) {
+					t.Fatalf("telemetry leaked %q: %s", forbidden, logs)
+				}
+			}
+			for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatalf("invalid telemetry JSON %q: %v", line, err)
+				}
+				if entry["event"] != "review_step" || entry["repository"] != testRepo {
+					t.Fatalf("unexpected telemetry record: %v", entry)
+				}
+			}
+		})
+	}
+}
+
+func TestEngineSafetyRefusalsAndDuplicateDetection(t *testing.T) {
+	t.Parallel()
+
+	// Initial IDENTITY_IS_AUTHOR.
+	t.Run("identity_is_author_initial", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.pr.Author = testIdentity
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir()})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		assertRefusal(t, err, contract.RefusalIdentityIsAuthor)
+		if res.OK || res.RefusalCode != contract.RefusalIdentityIsAuthor {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	// In-lock IDENTITY_IS_AUTHOR.
+	t.Run("identity_is_author_in_lock", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		moved := *ff.pr
+		moved.Author = testIdentity
+		ff.prSequence = []*forge.PullRequest{ff.pr, &moved}
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		assertRefusal(t, err, contract.RefusalIdentityIsAuthor)
+	})
+
+	// REVIEW_EXISTS across APPROVED, CHANGES_REQUESTED, DISMISSED even when commit_id differs.
+	for _, state := range []string{"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} {
+		t.Run("review_exists_"+state, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			body := verdict.FrameReviewBody(verdict.FrameOptions{Base: testBaseSHA, Head: testHeadSHA, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}})
+			ff.reviews = []forge.ReviewRecord{
+				{ID: 1, Author: testIdentity, State: state, CommitID: testMovedSHA, SubmittedAt: "2026-05-01T10:00:00Z", Body: body},
+			}
+			eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir()})
+			_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalReviewExists)
+		})
+	}
+
+	// Mutable commit_id matching headSHA without marker in body does NOT trigger REVIEW_EXISTS.
+	t.Run("mutable_commit_id_does_not_trigger", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.reviews = []forge.ReviewRecord{
+			{ID: 1, Author: testIdentity, State: "COMMENTED", CommitID: testHeadSHA, SubmittedAt: "2026-05-01T10:00:00Z", Body: "unframed note"},
+		}
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK {
+			t.Fatalf("expected success despite matching commit_id, got res=%+v err=%v", res, err)
+		}
+	})
+
+	// HEAD_MOVED in lock (both head move and base move).
+	for _, tc := range []struct {
+		name string
+		base string
+		head string
+	}{
+		{name: "head_moved_in_lock", base: testBaseSHA, head: testMovedSHA},
+		{name: "base_moved_in_lock", base: testMovedSHA, head: testHeadSHA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			moved := *ff.pr
+			moved.BaseSHA = tc.base
+			moved.HeadSHA = tc.head
+			ff.prSequence = []*forge.PullRequest{ff.pr, &moved}
+			eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+			_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalHeadMoved)
+			if ff.postReviewCalls != 0 {
+				t.Fatalf("must not post after HEAD_MOVED")
+			}
+		})
+	}
+}
+
+func TestEnginePostRecovery(t *testing.T) {
+	t.Parallel()
+
+	framedHead := verdict.FrameReviewBody(verdict.FrameOptions{Base: testBaseSHA, Head: testHeadSHA, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}})
+
+	t.Run("found_in_history_no_retry", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.postReviewErrs = []error{contract.NewRefusal(contract.RefusalForgeTimeout, "timeout")}
+		ff.reviewsAfter = []forge.ReviewRecord{
+			{ID: 777, Author: testIdentity, State: "APPROVED", Body: framedHead, HTMLURL: "https://example.test/review/777"},
+		}
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK {
+			t.Fatalf("Review failed: res=%+v err=%v", res, err)
+		}
+		if ff.postReviewCalls != 1 || res.Posted.ID != "777" {
+			t.Fatalf("expected recovery without retry: calls=%d posted=%+v", ff.postReviewCalls, res.Posted)
+		}
+	})
+
+	t.Run("timeout_not_found_retries_once", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.postReviewErrs = []error{contract.NewRefusal(contract.RefusalForgeTimeout, "timeout"), nil}
+		ff.reviewsAfter = []forge.ReviewRecord{}
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK {
+			t.Fatalf("Review failed: res=%+v err=%v", res, err)
+		}
+		if ff.postReviewCalls != 2 {
+			t.Fatalf("postReviewCalls = %d, want 2 (initial + 1 retry)", ff.postReviewCalls)
+		}
+	})
+
+	t.Run("invalid_json_not_found_no_retry", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.postReviewErrs = []error{contract.NewRefusal(contract.RefusalForgeInvalidJSON, "bad json")}
+		ff.reviewsAfter = []forge.ReviewRecord{}
+		eng, _ := New(Options{Forge: ff, Reviewer: &fakeReviewer{result: approveResult()}, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		assertRefusal(t, err, contract.RefusalForgeInvalidJSON)
+		if ff.postReviewCalls != 1 {
+			t.Fatalf("postReviewCalls = %d, want 1 (no retry on FORGE_INVALID_JSON)", ff.postReviewCalls)
+		}
+	})
+}
+
+func TestEngineCleanRefreshAndFallbacks(t *testing.T) {
+	t.Parallel()
+
+	standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base:    testOldBaseSHA,
+		Head:    testOldHeadSHA,
+		Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+	})
+	standingReview := forge.ReviewRecord{
+		ID:          10,
+		NodeID:      "PRR_10",
+		Author:      testIdentity,
+		State:       "APPROVED",
+		SubmittedAt: "2026-05-01T10:00:00Z",
+		Body:        standingBody,
+	}
+
+	t.Run("zero_llm_clean_refresh_approves", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.reviews = []forge.ReviewRecord{standingReview}
+		rev := &fakeReviewer{result: approveResult()}
+		eng, _ := New(Options{
+			Forge:    ff,
+			Reviewer: rev,
+			LockRoot: t.TempDir(),
+			ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+				return contract.CleanRefreshResult{Approved: true, ReviewedBase: testOldBaseSHA, ReviewedHead: testOldHeadSHA}
+			},
+		})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK {
+			t.Fatalf("Review failed: res=%+v err=%v", res, err)
+		}
+		if rev.calls != 0 {
+			t.Fatalf("expected zero LLM calls on clean refresh, got %d", rev.calls)
+		}
+		if res.CleanRefresh == nil || !res.CleanRefresh.Approved || res.CleanRefresh.Reason != "" {
+			t.Fatalf("unexpected CleanRefresh: %+v", res.CleanRefresh)
+		}
+		if ff.lastReviewReq.Event != "APPROVE" {
+			t.Fatalf("posted event = %q, want APPROVE", ff.lastReviewReq.Event)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		req      RunRequest
+		evidence *forge.ReviewEvidence
+		proofOK  bool
+	}{
+		{
+			name:    "focus_forces_model_review",
+			req:     RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview, Focus: "check auth"},
+			proofOK: true,
+		},
+		{
+			name:     "edited_approval_falls_back",
+			req:      RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview},
+			evidence: &forge.ReviewEvidence{NodeID: "PRR_10", LastEditedAt: "2026-05-01T11:00:00Z"},
+			proofOK:  true,
+		},
+		{
+			name:     "base_branch_changed_falls_back",
+			req:      RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview},
+			evidence: &forge.ReviewEvidence{NodeID: "PRR_10", BaseRefChanged: true},
+			proofOK:  true,
+		},
+		{
+			name:    "proof_failed_falls_back",
+			req:     RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview},
+			proofOK: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.reviews = []forge.ReviewRecord{standingReview}
+			ff.evidence = tc.evidence
+			rev := &fakeReviewer{result: approveResult()}
+			eng, _ := New(Options{
+				Forge:       ff,
+				Reviewer:    rev,
+				LockRoot:    t.TempDir(),
+				TempBaseDir: t.TempDir(),
+				ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+					return contract.CleanRefreshResult{Approved: tc.proofOK, Reason: "proof declined"}
+				},
+			})
+			res, err := eng.Review(context.Background(), tc.req)
+			if err != nil || !res.OK {
+				t.Fatalf("Review failed: res=%+v err=%v", res, err)
+			}
+			if rev.calls != 1 {
+				t.Fatalf("expected fallback to model review (1 call), got %d", rev.calls)
+			}
+			if res.CleanRefresh == nil || res.CleanRefresh.Approved || res.CleanRefresh.Reason == "" {
+				t.Fatalf("expected CleanRefresh declined with reason: %+v", res.CleanRefresh)
+			}
+		})
+	}
+}
+
+func TestAcquirePostLockUnsafeUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix lock directory permission checks unavailable on windows")
+	}
+	t.Parallel()
+
+	uid := os.Getuid()
+
+	// Symlink lock dir rejected.
+	symRoot := t.TempDir()
+	realDir := t.TempDir()
+	symDir := filepath.Join(symRoot, fmt.Sprintf("review-guard-locks-%d", uid))
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	_, err := acquirePostLock(symRoot, testRepo, 42, testIdentity)
+	assertRefusal(t, err, contract.RefusalLockUnsafe)
+
+	// World-writable 0777 lock dir rejected.
+	openRoot := t.TempDir()
+	openDir := filepath.Join(openRoot, fmt.Sprintf("review-guard-locks-%d", uid))
+	if err := os.Mkdir(openDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(openDir, 0o777); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	_, err = acquirePostLock(openRoot, testRepo, 42, testIdentity)
+	assertRefusal(t, err, contract.RefusalLockUnsafe)
+}
+
+func TestValidateReviewerVerdictOverridesFilesRead(t *testing.T) {
+	t.Parallel()
+
+	rawWithHallucination, err := contract.MarshalDeterministicJSON(contract.Verdict{
+		Verdict:      contract.VerdictApprove,
+		VerdictBasis: "ok",
+		FilesRead:    []contract.FileRead{{Path: "hallucinated.go", StartLine: 1, EndLine: 9}},
+	})
+	if err != nil {
+		t.Fatalf("marshal raw verdict: %v", err)
+	}
+
+	verified := []contract.FileRead{{Path: "hello.go", StartLine: 1, EndLine: 3}}
+	parsed, err := validateReviewerVerdict(reviewer.Result{
+		RawOutput: string(rawWithHallucination),
+		FilesRead: verified,
+	})
+	if err != nil {
+		t.Fatalf("validateReviewerVerdict non-empty override: %v", err)
+	}
+	if len(parsed.FilesRead) != 1 || parsed.FilesRead[0] != verified[0] {
+		t.Fatalf("FilesRead = %+v, want %+v", parsed.FilesRead, verified)
+	}
+
+	cleared, err := validateReviewerVerdict(reviewer.Result{
+		RawOutput: string(rawWithHallucination),
+		FilesRead: []contract.FileRead{},
+	})
+	if err != nil {
+		t.Fatalf("validateReviewerVerdict empty non-nil override: %v", err)
+	}
+	if len(cleared.FilesRead) != 0 {
+		t.Fatalf("FilesRead = %+v, want empty slice", cleared.FilesRead)
+	}
+}
+
+func TestEngineForkReviewerAllowlist(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		allowFork            bool
+		forkAllowedReviewers []string
+		reviewerName         string
+		wantRefusal          contract.RefusalCode
+		wantRevCalls         int
+	}{
+		{
+			name:        "fork disabled returns FORK_HEAD",
+			allowFork:   false,
+			wantRefusal: contract.RefusalForkHead,
+		},
+		{
+			name:                 "fork enabled with empty allowlist returns FORK_REVIEWER_REFUSED",
+			allowFork:            true,
+			forkAllowedReviewers: nil,
+			reviewerName:         "primary",
+			wantRefusal:          contract.RefusalForkReviewerRefused,
+		},
+		{
+			name:                 "disallowed reviewer returns FORK_REVIEWER_REFUSED without calling reviewer",
+			allowFork:            true,
+			forkAllowedReviewers: []string{"primary"},
+			reviewerName:         "secondary",
+			wantRefusal:          contract.RefusalForkReviewerRefused,
+		},
+		{
+			name:                 "allowed reviewer succeeds",
+			allowFork:            true,
+			forkAllowedReviewers: []string{"primary"},
+			reviewerName:         "primary",
+			wantRevCalls:         1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.pr.IsFork = true
+			rev := &fakeReviewer{result: approveResult()}
+			eng, err := New(Options{
+				Forge:                ff,
+				Reviewer:             rev,
+				ReviewerName:         tc.reviewerName,
+				AllowFork:            tc.allowFork,
+				ForkAllowedReviewers: tc.forkAllowedReviewers,
+				LockRoot:             t.TempDir(),
+				TempBaseDir:          t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			res, err := eng.Review(context.Background(), RunRequest{
+				Repository:  testRepo,
+				PullRequest: 42,
+				Post:        PostReview,
+			})
+			if tc.wantRefusal != "" {
+				assertRefusal(t, err, tc.wantRefusal)
+				if res.OK || res.RefusalCode != tc.wantRefusal {
+					t.Fatalf("unexpected result: %+v", res)
+				}
+			} else if err != nil || !res.OK {
+				t.Fatalf("expected success, got res=%+v err=%v", res, err)
+			}
+			if rev.calls != tc.wantRevCalls {
+				t.Fatalf("reviewer calls = %d, want %d", rev.calls, tc.wantRevCalls)
+			}
+		})
+	}
+}
+
+func TestEngineInterdiffErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ErrCompareNotAncestor becomes non-fatal interdiff status", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.compareDiffFn = func(baseSHA, headSHA string, _ int64) (*forge.CompareResult, error) {
+			if baseSHA == testOldHeadSHA {
+				return nil, contract.WrapRefusal(contract.RefusalForgeError, "not found", forge.ErrCompareNotAncestor)
+			}
+			data := []byte(testSampleDiff)
+			sum := sha256.Sum256(data)
+			return &forge.CompareResult{
+				Status: "ahead", MergeBaseSHA: baseSHA, BaseSHA: baseSHA, HeadSHA: headSHA,
+				Diff: data, DiffSHA256: hex.EncodeToString(sum[:]), DiffBytes: int64(len(data)),
+				ChangedPaths: []string{"hello.go"},
+			}, nil
+		}
+		eng, _ := New(Options{
+			Forge:       ff,
+			Reviewer:    &fakeReviewer{result: approveResult()},
+			LockRoot:    t.TempDir(),
+			TempBaseDir: t.TempDir(),
+		})
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+			SinceHead:   testOldHeadSHA,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("expected non-fatal interdiff fallback, got res=%+v err=%v", res, err)
+		}
+		if res.InterdiffStatus != string(snapshot.InterdiffNotAncestor) {
+			t.Fatalf("InterdiffStatus = %q, want %q", res.InterdiffStatus, snapshot.InterdiffNotAncestor)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want contract.RefusalCode
+	}{
+		{
+			name: "plain FORGE_ERROR 500 propagates",
+			err:  contract.NewRefusal(contract.RefusalForgeError, "compare commits: HTTP 500"),
+			want: contract.RefusalForgeError,
+		},
+		{
+			name: "HEAD_MISMATCH propagates",
+			err:  contract.NewRefusal(contract.RefusalHeadMismatch, "head mismatch"),
+			want: contract.RefusalHeadMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.compareDiffFn = func(baseSHA, headSHA string, _ int64) (*forge.CompareResult, error) {
+				if baseSHA == testOldHeadSHA {
+					return nil, tc.err
+				}
+				data := []byte(testSampleDiff)
+				sum := sha256.Sum256(data)
+				return &forge.CompareResult{
+					Status: "ahead", MergeBaseSHA: baseSHA, BaseSHA: baseSHA, HeadSHA: headSHA,
+					Diff: data, DiffSHA256: hex.EncodeToString(sum[:]), DiffBytes: int64(len(data)),
+					ChangedPaths: []string{"hello.go"},
+				}, nil
+			}
+			eng, _ := New(Options{
+				Forge:       ff,
+				Reviewer:    &fakeReviewer{result: approveResult()},
+				LockRoot:    t.TempDir(),
+				TempBaseDir: t.TempDir(),
+			})
+			_, err := eng.Review(context.Background(), RunRequest{
+				Repository:  testRepo,
+				PullRequest: 42,
+				Post:        PostReview,
+				SinceHead:   testOldHeadSHA,
+			})
+			assertRefusal(t, err, tc.want)
+		})
+	}
+}

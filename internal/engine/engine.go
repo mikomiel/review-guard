@@ -1,0 +1,1021 @@
+// Package engine orchestrates exact-head review verification, clean-refresh
+// short-circuiting, snapshot creation, reviewer invocation, verdict validation,
+// and lock-protected review publication with bounded failed-POST recovery.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/gitproof"
+	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/snapshot"
+	"github.com/mikomiel/review-guard/internal/verdict"
+)
+
+// PostMode selects how a completed review result is published.
+type PostMode string
+
+const (
+	PostReview  PostMode = "review"
+	PostComment PostMode = "comment"
+	PostNone    PostMode = "none"
+
+	maxFocusBytes = 2000
+)
+
+var (
+	repoSegmentRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+	hex40Re       = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+)
+
+// GitFetchOptionsProvider supplies authenticated Git fetch options for
+// clean-refresh DAG/diff-tree proofs.
+type GitFetchOptionsProvider interface {
+	GitFetchOptions(ctx context.Context, repo, baseRef, headRef string) (gitproof.FetchOptions, error)
+}
+
+// Options configures an Engine instance.
+type Options struct {
+	Forge                forge.Forge
+	Reviewer             reviewer.Reviewer
+	ReviewerName         string
+	GitFetch             GitFetchOptionsProvider
+	ProveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
+	MaxDiffBytes         int64
+	TarballLimit         int64
+	AllowFork            bool
+	ForkAllowedReviewers []string
+	LockRoot             string
+	TempBaseDir          string
+	LegacyPrefixes       []string
+	Stderr               io.Writer
+	MaxTurns             int
+	Timeout              time.Duration
+	Effort               string
+}
+
+// RunRequest identifies one pull-request review run.
+type RunRequest struct {
+	Repository     string
+	PullRequest    int
+	Post           PostMode
+	ExpectedBase   string
+	ExpectedHead   string
+	SinceHead      string
+	Focus          string
+	NoCleanRefresh bool
+}
+
+// Engine executes exact-head reviews with fail-closed invariants.
+type Engine struct {
+	forge                forge.Forge
+	reviewer             reviewer.Reviewer
+	reviewerName         string
+	gitFetch             GitFetchOptionsProvider
+	proveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
+	maxDiffBytes         int64
+	tarballLimit         int64
+	allowFork            bool
+	forkAllowedReviewers []string
+	lockRoot             string
+	tempBaseDir          string
+	legacyPrefixes       []string
+	stderr               io.Writer
+	maxTurns             int
+	timeout              time.Duration
+	effort               string
+}
+
+// New validates opts and returns a configured Engine.
+func New(opts Options) (*Engine, error) {
+	if opts.Forge == nil {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "engine forge must not be nil")
+	}
+	maxDiff := opts.MaxDiffBytes
+	if maxDiff <= 0 {
+		maxDiff = snapshot.DefaultMaxDiffBytes
+	}
+	tarLimit := opts.TarballLimit
+	if tarLimit <= 0 {
+		tarLimit = forge.TarballLimit
+	}
+	legacy := slices.Clone(opts.LegacyPrefixes)
+	if len(legacy) == 0 {
+		legacy = []string{verdict.DefaultLegacyMarkerPrefix}
+	}
+	return &Engine{
+		forge:                opts.Forge,
+		reviewer:             opts.Reviewer,
+		reviewerName:         opts.ReviewerName,
+		gitFetch:             opts.GitFetch,
+		proveCleanRefresh:    opts.ProveCleanRefresh,
+		maxDiffBytes:         maxDiff,
+		tarballLimit:         tarLimit,
+		allowFork:            opts.AllowFork,
+		forkAllowedReviewers: slices.Clone(opts.ForkAllowedReviewers),
+		lockRoot:             opts.LockRoot,
+		tempBaseDir:          opts.TempBaseDir,
+		legacyPrefixes:       legacy,
+		stderr:               opts.Stderr,
+		maxTurns:             opts.MaxTurns,
+		timeout:              opts.Timeout,
+		effort:               opts.Effort,
+	}, nil
+}
+
+// Review runs the full exact-head review lifecycle and returns a structured
+// ReviewResult populated with known metadata even when refusing.
+func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewResult, error) {
+	start := time.Now()
+	result := &contract.ReviewResult{
+		Schema:       contract.SchemaVersion,
+		Repository:   req.Repository,
+		PullRequest:  req.PullRequest,
+		ReviewerUsed: e.reviewerName,
+	}
+	defer func() {
+		result.Seconds = time.Since(start).Seconds()
+	}()
+
+	tel := newTelemetry(e.stderr, req.Repository, req.PullRequest)
+	fail := func(err error) (*contract.ReviewResult, error) {
+		result.OK = false
+		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
+			result.RefusalCode = ref.Code
+			result.RefusalDetail = ref.Detail
+		}
+		return result, err
+	}
+
+	if err := validateRunRequest(&req); err != nil {
+		return fail(err)
+	}
+
+	// Step 2: verify_identity.
+	t := time.Now()
+	identity, err := e.forge.GetIdentity(ctx)
+	status, code := stepStatus(err)
+	tel.step("verify_identity", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	result.ReviewerIdentity = identity
+
+	// Step 3: verify_pr.
+	t = time.Now()
+	pr, err := e.verifyPR(ctx, req, identity, result)
+	status, code = stepStatus(err)
+	tel.step("verify_pr", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+
+	// Step 4: check_existing_reviews.
+	t = time.Now()
+	wantCleanRefresh := req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh
+	reviews, issueComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment || wantCleanRefresh)
+	if err == nil && req.Post != PostNone {
+		if hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
+			err = contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
+		}
+	}
+	status, code = stepStatus(err)
+	tel.step("check_existing_reviews", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+
+	// Step 5: compare_diff.
+	t = time.Now()
+	diffRes, err := e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
+	status, code = stepStatus(err)
+	tel.step("compare_diff", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	result.DiffSHA256 = diffRes.DiffSHA256
+	result.DiffBytes = diffRes.DiffBytes
+	result.ChangedPaths = diffRes.ChangedPaths
+
+	// Step 6: clean_refresh (only on PostReview without Focus/NoCleanRefresh).
+	if wantCleanRefresh {
+		t = time.Now()
+		posted, refreshErr := e.tryCleanRefresh(ctx, req, identity, pr, reviews, issueComments, result)
+		if refreshErr != nil {
+			status, code = stepStatus(refreshErr)
+			tel.step("clean_refresh", status, time.Since(t), code)
+			return fail(refreshErr)
+		}
+		if posted != nil {
+			tel.step("clean_refresh", "ok", time.Since(t), "")
+			result.Posted = posted
+			result.Verdict = &contract.Verdict{
+				Verdict:      contract.VerdictApprove,
+				VerdictBasis: "clean refresh verified",
+			}
+			result.OK = true
+			return result, nil
+		}
+		tel.step("clean_refresh", "skipped", time.Since(t), "")
+	} else if req.Post == PostReview {
+		reason := "clean refresh disabled"
+		if strings.TrimSpace(req.Focus) != "" {
+			reason = "focus requested"
+		}
+		result.CleanRefresh = &contract.CleanRefreshResult{Approved: false, Reason: reason}
+		tel.step("clean_refresh", "skipped", 0, "")
+	}
+
+	// Step 7: since_head_interdiff.
+	t = time.Now()
+	sinceHead, earlierReview := e.resolveSinceHead(req.SinceHead, reviews, identity)
+	sinceDiff, interdiffStatus, err := e.fetchInterdiff(ctx, req.Repository, sinceHead, pr.HeadSHA)
+	status, code = stepStatus(err)
+	tel.step("since_head_interdiff", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	result.InterdiffStatus = string(interdiffStatus)
+
+	// Step 8: download_tarball & build_snapshot.
+	t = time.Now()
+	tarFile, tarPath, err := e.downloadTarballTemp(ctx, req.Repository, pr.HeadSHA)
+	status, code = stepStatus(err)
+	tel.step("download_tarball", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() {
+		_ = tarFile.Close()
+		_ = os.Remove(tarPath)
+	}()
+
+	t = time.Now()
+	snap, err := snapshot.Build(ctx, snapshot.BuildOptions{
+		Repository:            req.Repository,
+		PullRequest:           req.PullRequest,
+		Base:                  pr.BaseSHA,
+		Head:                  pr.HeadSHA,
+		PRAuthor:              pr.Author,
+		ReviewerIdentity:      identity,
+		Title:                 pr.Title,
+		Body:                  pr.Body,
+		CandidateDiff:         diffRes.Diff,
+		MaxDiffBytes:          e.maxDiffBytes,
+		SinceHeadDiff:         sinceDiff,
+		InterdiffStatus:       interdiffStatus,
+		EarlierReview:         earlierReview,
+		TarballReader:         tarFile,
+		MaxTarCompressedBytes: e.tarballLimit,
+		ChangedPaths:          diffRes.ChangedPaths,
+		TempBaseDir:           e.tempBaseDir,
+	})
+	status, code = stepStatus(err)
+	tel.step("build_snapshot", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() {
+		_ = snap.Cleanup()
+	}()
+	result.ChangedPaths = snap.ChangedPaths
+
+	// Step 9: build_prompt, run_reviewer, validate_verdict.
+	t = time.Now()
+	userPrompt, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
+		Repository:       req.Repository,
+		PullRequest:      req.PullRequest,
+		Base:             pr.BaseSHA,
+		Head:             pr.HeadSHA,
+		PRAuthor:         pr.Author,
+		ReviewerIdentity: identity,
+		Title:            pr.Title,
+		Body:             pr.Body,
+		Focus:            req.Focus,
+		InterdiffStatus:  string(interdiffStatus),
+		ChangedPaths:     snap.ChangedPaths,
+		HasEarlierReview: strings.TrimSpace(earlierReview) != "",
+		HasEarlierHeads:  sinceHead != "",
+		EarlierReview:    earlierReview,
+		HasSinceHeadDiff: len(sinceDiff) > 0,
+		HasRepositoryDir: snap.RepositoryDir != "",
+	})
+	status, code = stepStatus(err)
+	tel.step("build_prompt", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+
+	if e.reviewer == nil {
+		err := contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewer backend configured")
+		tel.step("run_reviewer", "refusal", 0, contract.RefusalReviewerUnavailable)
+		return fail(err)
+	}
+
+	t = time.Now()
+	revRes, err := e.reviewer.Review(ctx, reviewer.Request{
+		SnapshotDir: snap.Dir,
+		UserPrompt:  userPrompt,
+		MaxTurns:    e.maxTurns,
+		Timeout:     e.timeout,
+		Effort:      e.effort,
+	})
+	status, code = stepStatus(err)
+	tel.step("run_reviewer", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	usage := revRes.Usage
+	result.Usage = &usage
+	result.ReviewerModel = revRes.Model
+
+	t = time.Now()
+	parsed, err := validateReviewerVerdict(revRes)
+	if err == nil && parsed.Verdict == contract.VerdictIncomplete {
+		err = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+	}
+	status, code = stepStatus(err)
+	tel.step("validate_verdict", status, time.Since(t), code)
+	if parsed != nil {
+		result.Verdict = parsed
+	}
+	if err != nil {
+		return fail(err)
+	}
+
+	// Step 10: post_review (when Post != PostNone).
+	if req.Post == PostNone {
+		tel.step("post_review", "skipped", 0, "")
+		result.OK = true
+		return result, nil
+	}
+
+	t = time.Now()
+	posted, err := e.postVerdict(ctx, req, identity, pr, parsed)
+	status, code = stepStatus(err)
+	tel.step("post_review", status, time.Since(t), code)
+	if err != nil {
+		return fail(err)
+	}
+	result.Posted = posted
+	result.OK = true
+	return result, nil
+}
+
+func validateRunRequest(req *RunRequest) error {
+	owner, name, ok := strings.Cut(req.Repository, "/")
+	if !ok || strings.Contains(name, "/") || !repoSegmentRe.MatchString(owner) || !repoSegmentRe.MatchString(name) || owner == "." || owner == ".." || name == "." || name == ".." {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("repository %q must be in OWNER/NAME form", req.Repository))
+	}
+	if req.PullRequest <= 0 {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "pull_request must be positive")
+	}
+	switch req.Post {
+	case PostReview, PostComment, PostNone:
+	default:
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("invalid post mode %q", req.Post))
+	}
+	var err error
+	if req.ExpectedBase, err = normalizeOptionalSHA40(req.ExpectedBase, "expected_base"); err != nil {
+		return err
+	}
+	if req.ExpectedHead, err = normalizeOptionalSHA40(req.ExpectedHead, "expected_head"); err != nil {
+		return err
+	}
+	if req.SinceHead, err = normalizeOptionalSHA40(req.SinceHead, "since_head"); err != nil {
+		return err
+	}
+	if len(req.Focus) > maxFocusBytes {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("focus exceeds %d bytes", maxFocusBytes))
+	}
+	return nil
+}
+
+func normalizeOptionalSHA40(raw, field string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	return normalizeSHA40(raw, field)
+}
+
+func normalizeSHA40(raw, field string) (string, error) {
+	if strings.TrimSpace(raw) != raw || !hex40Re.MatchString(raw) {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("%s must be a 40-character hex commit SHA", field))
+	}
+	return strings.ToLower(raw), nil
+}
+
+func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, result *contract.ReviewResult) (*forge.PullRequest, error) {
+	pr, err := e.forge.GetPullRequest(ctx, req.Repository, req.PullRequest)
+	if err != nil {
+		return nil, err
+	}
+	baseSHA, err := normalizeSHA40(pr.BaseSHA, "pull request base_sha")
+	if err != nil {
+		return nil, err
+	}
+	headSHA, err := normalizeSHA40(pr.HeadSHA, "pull request head_sha")
+	if err != nil {
+		return nil, err
+	}
+	prCopy := *pr
+	prCopy.BaseSHA = baseSHA
+	prCopy.HeadSHA = headSHA
+
+	result.Base = baseSHA
+	result.Head = headSHA
+	result.Author = prCopy.Author
+
+	if req.ExpectedBase != "" && baseSHA != req.ExpectedBase {
+		return nil, contract.NewRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("pull request base %s does not match expected %s", baseSHA, req.ExpectedBase))
+	}
+	if req.ExpectedHead != "" && headSHA != req.ExpectedHead {
+		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", headSHA, req.ExpectedHead))
+	}
+	if prCopy.IsFork {
+		if !e.allowFork {
+			return nil, contract.NewRefusal(contract.RefusalForkHead, "fork pull request reviews are disabled")
+		}
+		if len(e.forkAllowedReviewers) == 0 || e.reviewerName == "" || !slices.Contains(e.forkAllowedReviewers, e.reviewerName) {
+			return nil, contract.NewRefusal(contract.RefusalForkReviewerRefused, fmt.Sprintf("reviewer %q is not allowed to review fork pull requests", e.reviewerName))
+		}
+	}
+	if strings.EqualFold(identity, prCopy.Author) {
+		return nil, contract.NewRefusal(contract.RefusalIdentityIsAuthor, "reviewer identity matches pull request author")
+	}
+	return &prCopy, nil
+}
+
+func (e *Engine) fetchHistory(ctx context.Context, repo string, prNum int, includeComments bool) ([]forge.ReviewRecord, []forge.CommentRecord, error) {
+	reviews, err := e.forge.ListReviews(ctx, repo, prNum)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !includeComments {
+		return reviews, nil, nil
+	}
+	comments, err := e.forge.ListIssueComments(ctx, repo, prNum)
+	if err != nil {
+		return nil, nil, err
+	}
+	return reviews, comments, nil
+}
+
+func hasOwnDuplicateForHead(reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity, headSHA string, post PostMode, legacyPrefixes []string) bool {
+	for _, r := range reviews {
+		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, legacyPrefixes...) {
+			return true
+		}
+	}
+	if post == PostComment {
+		for _, c := range comments {
+			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, legacyPrefixes...) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type refreshCandidate struct {
+	elig         contract.CleanRefreshResult
+	reviewedBase string
+	reviewedHead string
+}
+
+func (e *Engine) evaluateRefreshCandidate(ctx context.Context, reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity string) (refreshCandidate, bool) {
+	decline := func(reason string) (refreshCandidate, bool) {
+		return refreshCandidate{
+			elig: contract.CleanRefreshResult{Approved: false, Reason: reason},
+		}, false
+	}
+
+	for _, c := range comments {
+		if !strings.EqualFold(c.Author, identity) {
+			continue
+		}
+		if commentRecordsReviewHead(c.Body, e.legacyPrefixes) {
+			return decline("delegated reviewer has an issue-comment review record")
+		}
+	}
+
+	infos := toReviewInfos(reviews)
+	initial := gitproof.CheckRefreshEligibility(gitproof.EligibilityRequest{
+		Reviews:          infos,
+		ReviewerIdentity: identity,
+	})
+	if !initial.Approved {
+		return refreshCandidate{elig: initial}, false
+	}
+
+	idx := -1
+	for i, r := range reviews {
+		if strconv.FormatInt(r.ID, 10) == initial.ReviewID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return decline("standing approval could not be matched in review history")
+	}
+	latest := reviews[idx]
+	rawBase, rawHead, ok := verdict.ExtractRecordedChange(latest.Body, e.legacyPrefixes...)
+	if !ok {
+		return decline("standing approval lacks recorded base/head markers")
+	}
+	reviewedBase, err := normalizeSHA40(rawBase, "reviewed_base")
+	if err != nil {
+		return decline("standing approval recorded invalid base SHA")
+	}
+	reviewedHead, err := normalizeSHA40(rawHead, "reviewed_head")
+	if err != nil {
+		return decline("standing approval recorded invalid head SHA")
+	}
+	if strings.TrimSpace(latest.NodeID) == "" {
+		return decline("standing approval missing node ID for evidence verification")
+	}
+
+	ev, err := e.forge.GetReviewEvidence(ctx, latest.NodeID)
+	if err != nil {
+		return decline(fmt.Sprintf("failed to inspect review evidence: %v", err))
+	}
+	if ev == nil {
+		return decline("standing approval review evidence was empty")
+	}
+	infos[idx].LastEditedAt = ev.LastEditedAt
+
+	finalElig := gitproof.CheckRefreshEligibility(gitproof.EligibilityRequest{
+		Reviews:           infos,
+		ReviewerIdentity:  identity,
+		ReviewedBase:      reviewedBase,
+		ReviewedHead:      reviewedHead,
+		BaseBranchChanged: ev.BaseRefChanged,
+	})
+	if !finalElig.Approved {
+		return refreshCandidate{elig: finalElig}, false
+	}
+	return refreshCandidate{
+		elig:         finalElig,
+		reviewedBase: reviewedBase,
+		reviewedHead: reviewedHead,
+	}, true
+}
+
+func (e *Engine) tryCleanRefresh(
+	ctx context.Context,
+	req RunRequest,
+	identity string,
+	pr *forge.PullRequest,
+	reviews []forge.ReviewRecord,
+	comments []forge.CommentRecord,
+	result *contract.ReviewResult,
+) (*contract.PostedReview, error) {
+	cand, ok := e.evaluateRefreshCandidate(ctx, reviews, comments, identity)
+	if !ok {
+		result.CleanRefresh = &cand.elig
+		return nil, nil
+	}
+
+	proof := e.runCleanRefreshProof(ctx, req.Repository, cand.reviewedBase, cand.reviewedHead, pr.BaseSHA, pr.HeadSHA)
+	if !proof.Approved {
+		if proof.ReviewID == "" {
+			proof.ReviewID = cand.elig.ReviewID
+		}
+		if proof.ReviewedBase == "" {
+			proof.ReviewedBase = cand.reviewedBase
+		}
+		if proof.ReviewedHead == "" {
+			proof.ReviewedHead = cand.reviewedHead
+		}
+		result.CleanRefresh = &proof
+		return nil, nil
+	}
+
+	result.CleanRefresh = &contract.CleanRefreshResult{
+		Approved:     false,
+		Reason:       "proven, but no approval is confirmed",
+		ReviewID:     cand.elig.ReviewID,
+		ReviewedBase: cand.reviewedBase,
+		ReviewedHead: cand.reviewedHead,
+	}
+
+	unlock, err := acquirePostLock(e.lockRoot, req.Repository, req.PullRequest, identity)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity); err != nil {
+		return nil, err
+	}
+	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, true)
+	if err != nil {
+		return nil, err
+	}
+	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, PostReview, e.legacyPrefixes) {
+		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
+	}
+	recheck, stillOK := e.evaluateRefreshCandidate(ctx, curReviews, curComments, identity)
+	if !stillOK {
+		result.CleanRefresh = &recheck.elig
+		return nil, nil
+	}
+	if recheck.reviewedBase != cand.reviewedBase || recheck.reviewedHead != cand.reviewedHead || recheck.elig.ReviewID != cand.elig.ReviewID {
+		result.CleanRefresh = &contract.CleanRefreshResult{
+			Approved:     false,
+			Reason:       "standing approval changed before posting clean refresh",
+			ReviewID:     recheck.elig.ReviewID,
+			ReviewedBase: recheck.reviewedBase,
+			ReviewedHead: recheck.reviewedHead,
+		}
+		return nil, nil
+	}
+
+	body := verdict.FrameRefreshBody(verdict.RefreshFrameOptions{
+		Base:         pr.BaseSHA,
+		Head:         pr.HeadSHA,
+		ReviewedBase: cand.reviewedBase,
+		ReviewedHead: cand.reviewedHead,
+		ReviewID:     cand.elig.ReviewID,
+	})
+	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, func() (*contract.PostedReview, error) {
+		return e.forge.PostReview(ctx, forge.PostReviewRequest{
+			Repository:  req.Repository,
+			PullRequest: req.PullRequest,
+			CommitID:    pr.HeadSHA,
+			Event:       "APPROVE",
+			Body:        body,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(posted.Event, "APPROVED") {
+		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("clean refresh review returned event %q, want APPROVED", posted.Event))
+	}
+
+	result.CleanRefresh.Approved = true
+	result.CleanRefresh.Reason = ""
+	return posted, nil
+}
+
+func (e *Engine) runCleanRefreshProof(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult {
+	if e.proveCleanRefresh != nil {
+		return e.proveCleanRefresh(ctx, repo, reviewedBase, reviewedHead, base, head)
+	}
+	if e.gitFetch == nil {
+		return contract.CleanRefreshResult{
+			Approved:     false,
+			Reason:       "git fetch provider is not configured",
+			ReviewedBase: reviewedBase,
+			ReviewedHead: reviewedHead,
+		}
+	}
+	fetchOpts, err := e.gitFetch.GitFetchOptions(ctx, repo, base, head)
+	if err != nil {
+		return contract.CleanRefreshResult{
+			Approved:     false,
+			Reason:       fmt.Sprintf("failed to prepare git fetch options: %v", err),
+			ReviewedBase: reviewedBase,
+			ReviewedHead: reviewedHead,
+		}
+	}
+	cloneDir, cleanup, err := gitproof.FetchBloblessBare(ctx, fetchOpts)
+	if err != nil {
+		return contract.CleanRefreshResult{
+			Approved:     false,
+			Reason:       fmt.Sprintf("failed to fetch repository history: %v", err),
+			ReviewedBase: reviewedBase,
+			ReviewedHead: reviewedHead,
+		}
+	}
+	defer cleanup()
+	return gitproof.IsCleanRefresh(ctx, cloneDir, reviewedBase, reviewedHead, base, head)
+}
+
+func (e *Engine) resolveSinceHead(explicit string, reviews []forge.ReviewRecord, identity string) (string, string) {
+	var best *forge.ReviewRecord
+	var bestTS time.Time
+	hasBestTS := false
+
+	for i := range reviews {
+		r := &reviews[i]
+		if !strings.EqualFold(r.Author, identity) || !strings.EqualFold(r.State, "CHANGES_REQUESTED") {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339Nano, r.SubmittedAt)
+		tsOK := err == nil
+		if best == nil {
+			best = r
+			bestTS = ts
+			hasBestTS = tsOK
+			continue
+		}
+		switch {
+		case tsOK && hasBestTS:
+			if cmp := ts.Compare(bestTS); cmp > 0 || (cmp == 0 && r.ID > best.ID) {
+				best = r
+				bestTS = ts
+			}
+		case tsOK && !hasBestTS:
+			best = r
+			bestTS = ts
+			hasBestTS = true
+		case !tsOK && !hasBestTS && r.ID > best.ID:
+			best = r
+		}
+	}
+
+	earlierBody := ""
+	sinceHead := explicit
+	if best != nil {
+		earlierBody = best.Body
+		if sinceHead == "" {
+			if _, recordedHead, ok := verdict.ExtractRecordedChange(best.Body, e.legacyPrefixes...); ok {
+				if norm, err := normalizeSHA40(recordedHead, "since_head"); err == nil {
+					sinceHead = norm
+				}
+			}
+		}
+	}
+	return sinceHead, earlierBody
+}
+
+func (e *Engine) fetchInterdiff(ctx context.Context, repo, sinceHead, headSHA string) ([]byte, snapshot.InterdiffStatus, error) {
+	if sinceHead == "" || strings.EqualFold(sinceHead, headSHA) {
+		return nil, snapshot.InterdiffEmpty, nil
+	}
+	inter, err := e.forge.CompareDiff(ctx, repo, sinceHead, headSHA, e.maxDiffBytes)
+	if err != nil {
+		if errors.Is(err, forge.ErrCompareNotAncestor) {
+			return nil, snapshot.InterdiffNotAncestor, nil
+		}
+		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
+			switch ref.Code {
+			case contract.RefusalBaseMismatch:
+				return nil, snapshot.InterdiffNotAncestor, nil
+			case contract.RefusalDiffTooLarge:
+				return nil, snapshot.InterdiffTooLarge, nil
+			}
+		}
+		return nil, "", err
+	}
+	if len(inter.Diff) == 0 {
+		return nil, snapshot.InterdiffUnchanged, nil
+	}
+	return inter.Diff, snapshot.InterdiffIncluded, nil
+}
+
+func (e *Engine) downloadTarballTemp(ctx context.Context, repo, ref string) (*os.File, string, error) {
+	f, err := os.CreateTemp(e.tempBaseDir, "review-guard-tarball-*")
+	if err != nil {
+		return nil, "", contract.WrapRefusal(contract.RefusalForgeError, "create tarball temp file", err)
+	}
+	path := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(path)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return nil, "", contract.WrapRefusal(contract.RefusalForgeError, "chmod tarball temp file", err)
+	}
+	if _, err := e.forge.DownloadTarball(ctx, repo, ref, e.tarballLimit, f); err != nil {
+		cleanup()
+		return nil, "", err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, "", contract.WrapRefusal(contract.RefusalForgeError, "seek tarball temp file", err)
+	}
+	return f, path, nil
+}
+
+func validateReviewerVerdict(revRes reviewer.Result) (*contract.Verdict, error) {
+	var raw []byte
+	if strings.TrimSpace(revRes.RawOutput) != "" {
+		raw = []byte(revRes.RawOutput)
+	} else {
+		data, err := contract.MarshalDeterministicJSON(revRes.Verdict)
+		if err != nil {
+			return nil, contract.WrapRefusal(contract.RefusalVerdictInvalid, "marshal structured verdict", err)
+		}
+		raw = data
+	}
+	parsed, err := verdict.ParseAndValidate(raw)
+	if err != nil {
+		return nil, err
+	}
+	if revRes.FilesRead != nil {
+		parsed.FilesRead = slices.Clone(revRes.FilesRead)
+	}
+	return parsed, nil
+}
+
+func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, v *contract.Verdict) (*contract.PostedReview, error) {
+	body := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base:    pr.BaseSHA,
+		Head:    pr.HeadSHA,
+		Verdict: v,
+	})
+
+	unlock, err := acquirePostLock(e.lockRoot, req.Repository, req.PullRequest, identity)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity); err != nil {
+		return nil, err
+	}
+	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment)
+	if err != nil {
+		return nil, err
+	}
+	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
+		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
+	}
+
+	if req.Post == PostComment {
+		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, func() (*contract.PostedReview, error) {
+			return e.forge.PostComment(ctx, forge.PostCommentRequest{
+				Repository:  req.Repository,
+				PullRequest: req.PullRequest,
+				Body:        body,
+			})
+		})
+	}
+
+	event := string(v.Verdict)
+	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, func() (*contract.PostedReview, error) {
+		return e.forge.PostReview(ctx, forge.PostReviewRequest{
+			Repository:  req.Repository,
+			PullRequest: req.PullRequest,
+			CommitID:    pr.HeadSHA,
+			Event:       event,
+			Body:        body,
+		})
+	})
+}
+
+func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity string) error {
+	cur, err := e.forge.GetPullRequest(ctx, repo, prNum)
+	if err != nil {
+		return err
+	}
+	baseSHA, err := normalizeSHA40(cur.BaseSHA, "pull request base_sha")
+	if err != nil {
+		return err
+	}
+	headSHA, err := normalizeSHA40(cur.HeadSHA, "pull request head_sha")
+	if err != nil {
+		return err
+	}
+	if baseSHA != orig.BaseSHA || headSHA != orig.HeadSHA {
+		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request moved from %s..%s to %s..%s before posting", orig.BaseSHA, orig.HeadSHA, baseSHA, headSHA))
+	}
+	if strings.EqualFold(identity, cur.Author) {
+		return contract.NewRefusal(contract.RefusalIdentityIsAuthor, "reviewer identity matches pull request author")
+	}
+	return nil
+}
+
+func (e *Engine) postAndRecover(
+	ctx context.Context,
+	mode PostMode,
+	repo string,
+	prNum int,
+	pr *forge.PullRequest,
+	identity string,
+	doPost func() (*contract.PostedReview, error),
+) (*contract.PostedReview, error) {
+	posted, err := doPost()
+	if err == nil {
+		return posted, nil
+	}
+	ref, ok := errors.AsType[*contract.RefusalError](err)
+	if !ok {
+		return nil, err
+	}
+	switch ref.Code {
+	case contract.RefusalForgeError, contract.RefusalForgeTimeout, contract.RefusalForgeInvalidJSON:
+	default:
+		return nil, err
+	}
+
+	recovered, found, recErr := e.findPostedForHead(ctx, mode, repo, prNum, identity, pr.HeadSHA)
+	if recErr != nil {
+		return nil, err
+	}
+	if found {
+		return recovered, nil
+	}
+	if ref.Code == contract.RefusalForgeInvalidJSON {
+		return nil, err
+	}
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity); moveErr != nil {
+		return nil, moveErr
+	}
+	return doPost()
+}
+
+func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo string, prNum int, identity, headSHA string) (*contract.PostedReview, bool, error) {
+	if mode == PostComment {
+		comments, err := e.forge.ListIssueComments(ctx, repo, prNum)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, c := range comments {
+			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, e.legacyPrefixes...) {
+				return &contract.PostedReview{
+					Kind: "comment",
+					ID:   strconv.FormatInt(c.ID, 10),
+					URL:  c.HTMLURL,
+				}, true, nil
+			}
+		}
+		return nil, false, nil
+	}
+
+	reviews, err := e.forge.ListReviews(ctx, repo, prNum)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, r := range reviews {
+		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, e.legacyPrefixes...) {
+			return &contract.PostedReview{
+				Kind:  "review",
+				ID:    strconv.FormatInt(r.ID, 10),
+				URL:   r.HTMLURL,
+				Event: r.State,
+			}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func toReviewInfos(reviews []forge.ReviewRecord) []gitproof.ReviewInfo {
+	infos := make([]gitproof.ReviewInfo, len(reviews))
+	for i, r := range reviews {
+		infos[i] = gitproof.ReviewInfo{
+			ID:          r.ID,
+			Author:      r.Author,
+			State:       r.State,
+			SubmittedAt: r.SubmittedAt,
+			Body:        r.Body,
+		}
+	}
+	return infos
+}
+
+func commentRecordsReviewHead(body string, legacyPrefixes []string) bool {
+	if _, _, ok := verdict.ExtractRecordedChange(body, legacyPrefixes...); ok {
+		return true
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) == 0 {
+		return false
+	}
+
+	first := strings.TrimRight(lines[0], " \t")
+	if strings.HasPrefix(first, verdict.DefaultMarkerPrefix) {
+		return true
+	}
+	for _, p := range legacyPrefixes {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		prefix := strings.TrimRight(p, ":") + ":"
+		if strings.HasPrefix(first, prefix) {
+			return true
+		}
+	}
+
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimRight(lines[i], " \t")
+		if strings.Trim(line, " \t") == "" {
+			continue
+		}
+		if val, ok := strings.CutPrefix(line, "Reviewed-Head: "); ok {
+			if hex40Re.MatchString(strings.TrimSpace(val)) {
+				return true
+			}
+		}
+		break
+	}
+	return false
+}

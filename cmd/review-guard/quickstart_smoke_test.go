@@ -1,0 +1,587 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json/v2"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/initapp"
+	"github.com/mikomiel/review-guard/internal/verdict"
+)
+
+func TestQuickstartLoopbackSmoke(t *testing.T) {
+	const (
+		repo           = "example-org/example-repo"
+		prNumber       = 7
+		baseSHA        = "1111111111111111111111111111111111111111"
+		headSHA        = "2222222222222222222222222222222222222222"
+		botIdentity    = "my-reviewer[bot]"
+		apiKeyEnv      = "REVIEW_GUARD_SMOKE_OPENAI_KEY"
+		secretTitle    = "SECRET-TITLE-SENTINEL"
+		secretBody     = "SECRET-BODY-SENTINEL"
+		secretDiffText = "SECRET-DIFF-SENTINEL"
+		secretVerdict  = "SECRET-VERDICT-SENTINEL"
+	)
+
+	installToken := "test-smoke-install-" + "tok-01"
+	openAIKey := "test-smoke-openai-" + "key-01"
+	t.Setenv(apiKeyEnv, openAIKey)
+
+	// 1. init-app (json and manifest formats).
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"init-app", "--name", "smoke-reviewer", "--url", "https://example.test/smoke"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init-app json exit = %d, stderr = %q", code, stderr.String())
+	}
+	var initOut initAppOutput
+	if err := json.Unmarshal(stdout.Bytes(), &initOut); err != nil {
+		t.Fatalf("unmarshal init-app json: %v", err)
+	}
+	if !initOut.OK || initOut.Schema != contract.SchemaVersion || initOut.Manifest.Name != "smoke-reviewer" || initOut.Instructions == "" {
+		t.Fatalf("unexpected init-app output: %+v", initOut)
+	}
+	if initOut.Manifest.HookAttributes.Active || len(initOut.Manifest.DefaultEvents) != 0 {
+		t.Fatalf("expected webhooks off by default: %+v", initOut.Manifest)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"init-app", "--name", "smoke-reviewer", "--format", "manifest"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init-app manifest exit = %d, stderr = %q", code, stderr.String())
+	}
+	var manifestOut initapp.Manifest
+	if err := json.Unmarshal(stdout.Bytes(), &manifestOut); err != nil {
+		t.Fatalf("unmarshal init-app manifest: %v", err)
+	}
+	if manifestOut.DefaultPermissions["contents"] != "read" || manifestOut.DefaultPermissions["pull_requests"] != "write" {
+		t.Fatalf("unexpected manifest permissions: %+v", manifestOut.DefaultPermissions)
+	}
+
+	// 2. config init --output <temp>.
+	dir := t.TempDir()
+	starterPath := filepath.Join(dir, "starter.toml")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"config", "init", "--output", starterPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("config init exit = %d, stderr = %q", code, stderr.String())
+	}
+	if _, err := os.Stat(starterPath); err != nil {
+		t.Fatalf("starter config missing: %v", err)
+	}
+
+	// Generate runtime RSA key and write it with 0600 permissions.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	keyPath := filepath.Join(dir, "app-key.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	tarballBytes := buildSmokeTarball(t, map[string]string{
+		"repo/app.go": "package app\n\nfunc Hello() string { return \"" + secretDiffText + "\" }\n",
+	})
+	sampleDiff := fmt.Sprintf("diff --git a/app.go b/app.go\n--- /dev/null\n+++ b/app.go\n@@ -0,0 +1,3 @@\n+package app\n+\n+func Hello() string { return %q }\n", secretDiffText)
+
+	type postedReviewPayload struct {
+		CommitID string `json:"commit_id"`
+		Event    string `json:"event"`
+		Body     string `json:"body"`
+	}
+	var prAuthor atomic.Pointer[string]
+	defaultAuthor := "contributor"
+	prAuthor.Store(&defaultAuthor)
+	var postedReview atomic.Pointer[postedReviewPayload]
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":   123,
+				"slug": "my-reviewer",
+				"permissions": map[string]string{
+					"checks":        "read",
+					"contents":      "read",
+					"issues":        "write",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case "/app/installations/456/access_tokens":
+			var req struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       installToken,
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": req.Permissions,
+			})
+		case "/rate_limit":
+			writeResp(http.StatusOK, map[string]any{
+				"resources": map[string]any{
+					"core":    map[string]any{"limit": 5000, "remaining": 4990, "reset": time.Now().Add(time.Hour).Unix()},
+					"graphql": map[string]any{"limit": 5000, "remaining": 4995, "reset": time.Now().Add(time.Hour).Unix()},
+				},
+			})
+		case fmt.Sprintf("/repos/%s/pulls/%d", repo, prNumber):
+			writeResp(http.StatusOK, map[string]any{
+				"number": prNumber,
+				"state":  "open",
+				"title":  secretTitle,
+				"body":   secretBody,
+				"user":   map[string]string{"login": *prAuthor.Load()},
+				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+			})
+		case fmt.Sprintf("/repos/%s/issues/%d/comments", repo, prNumber):
+			writeResp(http.StatusOK, []any{})
+		case fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, prNumber):
+			if r.Method == http.MethodGet {
+				writeResp(http.StatusOK, []any{})
+				return
+			}
+			if r.Method == http.MethodPost {
+				var payload postedReviewPayload
+				if err := json.UnmarshalRead(r.Body, &payload); err != nil {
+					t.Errorf("decode posted review: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				postedReview.Store(&payload)
+				writeResp(http.StatusOK, map[string]any{
+					"id":       901,
+					"html_url": "https://github.com/" + repo + "/pull/7#pullrequestreview-901",
+					"state":    "APPROVED",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case fmt.Sprintf("/repos/%s/compare/%s...%s", repo, baseSHA, headSHA):
+			if r.Header.Get("Accept") == "application/vnd.github.diff" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(sampleDiff))
+				return
+			}
+			writeResp(http.StatusOK, map[string]any{
+				"status":            "ahead",
+				"total_commits":     1,
+				"base_commit":       map[string]string{"sha": baseSHA},
+				"merge_base_commit": map[string]string{"sha": baseSHA},
+				"commits":           []map[string]string{{"sha": headSHA}},
+				"files":             []map[string]string{{"filename": "app.go"}},
+			})
+		case fmt.Sprintf("/repos/%s/tarball/%s", repo, headSHA):
+			w.Header().Set("Content-Type", "application/gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarballBytes)
+		default:
+			t.Errorf("unexpected github request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var llmTurn atomic.Int32
+	openAISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected openai path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer "+openAIKey {
+			t.Errorf("unexpected Authorization header")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var reqBody struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"tool_call_id"`
+				Content    string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.UnmarshalRead(r.Body, &reqBody); err != nil {
+			t.Errorf("decode openai request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch llmTurn.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-smoke-2026",
+				"choices": [{
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call_read_1",
+							"type": "function",
+							"function": {"name": "read", "arguments": "{\"path\":\"repository/app.go\"}"}
+						}]
+					}
+				}],
+				"usage": {"prompt_tokens": 80, "completion_tokens": 20}
+			}`))
+		case 2:
+			foundRead := false
+			for _, m := range reqBody.Messages {
+				if m.Role == "tool" && m.ToolCallID == "call_read_1" && strings.Contains(m.Content, "package app") {
+					foundRead = true
+				}
+			}
+			if !foundRead {
+				t.Errorf("turn 2 missing read tool result for app.go")
+			}
+			respText := fmt.Sprintf(`{"verdict":"APPROVE","verdict_basis":%q}`, secretVerdict)
+			payload, _ := json.Marshal(map[string]any{
+				"model": "gpt-smoke-2026",
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": respText,
+					},
+				}},
+				"usage": map[string]int{"prompt_tokens": 110, "completion_tokens": 25},
+			})
+			_, _ = w.Write(payload)
+		default:
+			t.Errorf("unexpected extra llm turn")
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer openAISrv.Close()
+
+	// 3. Write loopback TOML config referencing the 0600 RSA key file.
+	cfgPath := filepath.Join(dir, "review-guard.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = %q
+private_key_file = %q
+api_base_url = %q
+git_remote_base = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-smoke-2026"
+api_key_env = %q
+
+[routing]
+default_reviewer = "primary"
+`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, openAISrv.URL, apiKeyEnv)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	secrets := []string{installToken, openAIKey, string(pkcs8)}
+
+	// 4. doctor --config ... --probe.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"doctor", "--config", cfgPath, "--probe"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --probe exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+	var doc doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v", err)
+	}
+	if !doc.OK || !doc.ConfigValid || !doc.GitHubEnabled || doc.KeySource != "file" || doc.KeyEnvSet != nil {
+		t.Fatalf("unexpected doctor report: %+v", doc)
+	}
+	if !doc.GitAvailable || doc.GitVersion == "" {
+		t.Fatalf("expected git available in doctor report: %+v", doc)
+	}
+	if doc.Probe == nil || doc.Probe.Identity != botIdentity {
+		t.Fatalf("unexpected probe result: %+v", doc.Probe)
+	}
+	if !doc.Reviewers["primary"].APIKeyEnvSet || doc.Reviewers["primary"].Kind != "direct" {
+		t.Fatalf("unexpected reviewer status: %+v", doc.Reviewers)
+	}
+	for _, s := range secrets {
+		if strings.Contains(stdout.String(), s) || strings.Contains(stderr.String(), s) {
+			t.Fatalf("doctor output leaked secret material")
+		}
+	}
+
+	// 5. verify happy path and IDENTITY_IS_AUTHOR refusal.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("verify happy exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+
+	selfAuthor := botIdentity
+	prAuthor.Store(&selfAuthor)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != contract.ExitRefusal {
+		t.Fatalf("verify self-author exit = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var selfRes contract.ReviewResult
+	if err := json.Unmarshal(stdout.Bytes(), &selfRes); err != nil {
+		t.Fatalf("unmarshal self verify JSON: %v", err)
+	}
+	if selfRes.OK || selfRes.RefusalCode != contract.RefusalIdentityIsAuthor {
+		t.Fatalf("expected IDENTITY_IS_AUTHOR refusal, got %+v", selfRes)
+	}
+	prAuthor.Store(&defaultAuthor)
+
+	// 6. review --post review end-to-end.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"review", "--config", cfgPath, "--repository", repo, "--pull-request", "7", "--post", "review"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+	var revRes contract.ReviewResult
+	if err := json.Unmarshal(stdout.Bytes(), &revRes); err != nil {
+		t.Fatalf("unmarshal review JSON: %v", err)
+	}
+	reEncoded, err := contract.MarshalDeterministicJSON(revRes)
+	if err != nil {
+		t.Fatalf("re-encode review JSON: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != string(reEncoded) {
+		t.Fatalf("review stdout JSON not deterministic:\ngot:  %s\nwant: %s", stdout.String(), reEncoded)
+	}
+	if !revRes.OK || revRes.Posted == nil || revRes.Posted.Event != "APPROVED" {
+		t.Fatalf("unexpected review result: %+v", revRes)
+	}
+	if revRes.Verdict == nil || len(revRes.Verdict.FilesRead) == 0 || revRes.Verdict.FilesRead[0].Path != "repository/app.go" {
+		t.Fatalf("expected files_read to contain repository/app.go, got %+v", revRes.Verdict)
+	}
+
+	posted := postedReview.Load()
+	if posted == nil {
+		t.Fatal("expected posted review on fake GitHub")
+	}
+	if posted.CommitID != headSHA || posted.Event != "APPROVE" {
+		t.Fatalf("unexpected posted review metadata: %+v", *posted)
+	}
+	lines := strings.Split(posted.Body, "\n")
+	wantLine1 := verdict.DefaultMarkerPrefix + headSHA + " -->"
+	wantLine2 := verdict.DefaultBaseMarkerPrefix + baseSHA + " -->"
+	if len(lines) < 3 || lines[0] != wantLine1 || lines[1] != wantLine2 || lines[len(lines)-1] != "Reviewed-Head: "+headSHA {
+		t.Fatalf("posted review body framing mismatch:\n%s", posted.Body)
+	}
+
+	// Verify stderr contains only content-free review_step JSON lines.
+	stderrText := strings.TrimSpace(stderr.String())
+	if stderrText == "" {
+		t.Fatal("expected review_step telemetry lines on stderr")
+	}
+	for _, line := range strings.Split(stderrText, "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("non-JSON stderr line %q: %v", line, err)
+		}
+		if entry["event"] != "review_step" {
+			t.Fatalf("unexpected stderr event in %q", line)
+		}
+	}
+	for _, forbidden := range append([]string{secretTitle, secretBody, secretDiffText, secretVerdict}, secrets...) {
+		if strings.Contains(stderr.String(), forbidden) {
+			t.Fatalf("stderr leaked forbidden content")
+		}
+	}
+}
+
+func TestReviewForkReviewerRefused(t *testing.T) {
+	const (
+		repo        = "example-org/example-repo"
+		forkRepo    = "fork-user/example-repo"
+		prNumber    = 9
+		baseSHA     = "1111111111111111111111111111111111111111"
+		headSHA     = "2222222222222222222222222222222222222222"
+		botIdentity = "my-reviewer[bot]"
+		apiKeyEnv   = "REVIEW_GUARD_FORK_TEST_OPENAI_KEY"
+	)
+
+	installToken := "test-fork-install-" + "tok-01"
+	openAIKey := "test-fork-openai-" + "key-01"
+	t.Setenv(apiKeyEnv, openAIKey)
+
+	dir := t.TempDir()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	keyPath := filepath.Join(dir, "fork-app-key.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":   123,
+				"slug": "my-reviewer",
+				"permissions": map[string]string{
+					"checks":        "read",
+					"contents":      "read",
+					"issues":        "write",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case "/app/installations/456/access_tokens":
+			var req struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       installToken,
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": req.Permissions,
+			})
+		case fmt.Sprintf("/repos/%s/pulls/%d", repo, prNumber):
+			writeResp(http.StatusOK, map[string]any{
+				"number": prNumber,
+				"state":  "open",
+				"title":  "Fork PR",
+				"body":   "Fork PR body",
+				"user":   map[string]string{"login": "contributor"},
+				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]any{"full_name": repo, "fork": false}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]any{"full_name": forkRepo, "fork": true}},
+			})
+		default:
+			t.Errorf("unexpected github request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var llmCalls atomic.Int32
+	openAISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer openAISrv.Close()
+
+	cfgPath := filepath.Join(dir, "fork.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = %q
+private_key_file = %q
+api_base_url = %q
+git_remote_base = %q
+
+[policy]
+allow_fork_reviews = true
+fork_allowed_reviewers = ["primary"]
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-primary"
+api_key_env = %q
+
+[reviewers.secondary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-secondary"
+api_key_env = %q
+
+[routing]
+default_reviewer = "primary"
+`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, openAISrv.URL, apiKeyEnv, openAISrv.URL, apiKeyEnv)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"review",
+		"--config", cfgPath,
+		"--repository", repo,
+		"--pull-request", fmt.Sprintf("%d", prNumber),
+		"--reviewer", "secondary",
+	}, &stdout, &stderr)
+	if code != contract.ExitRefusal {
+		t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, contract.ExitRefusal, stdout.String(), stderr.String())
+	}
+	var res contract.ReviewResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal stdout JSON: %v", err)
+	}
+	if res.OK || res.RefusalCode != contract.RefusalForkReviewerRefused {
+		t.Fatalf("got OK=%v RefusalCode=%q, want false/%q", res.OK, res.RefusalCode, contract.RefusalForkReviewerRefused)
+	}
+	if got := llmCalls.Load(); got != 0 {
+		t.Fatalf("expected OpenAI backend not called, got %d calls", got)
+	}
+}
+
+func buildSmokeTarball(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		data := []byte(content)
+		if err := tw.WriteHeader(&tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(data)),
+		}); err != nil {
+			t.Fatalf("write tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("write tar body %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}

@@ -575,7 +575,11 @@ func (c *Client) prepareCommentList(ctx context.Context, repo string, number int
 	if number <= 0 {
 		return "", "", contract.NewRefusal(contract.RefusalArgumentInvalid, "pull request number must be positive")
 	}
-	token, err := c.InstallationToken(ctx, ReviewTokenPermissions())
+	perms := ReviewTokenPermissions()
+	if scope == "issues" {
+		perms = IssueCommentReadPermissions()
+	}
+	token, err := c.InstallationToken(ctx, perms)
 	if err != nil {
 		return "", "", err
 	}
@@ -686,7 +690,13 @@ func (c *Client) CompareDiff(ctx context.Context, repo, baseSHA, headSHA string,
 		return nil, err
 	}
 	if metaStatus < 200 || metaStatus >= 300 {
-		return nil, c.classifyHTTPError(metaStatus, metaHeaders, metaRaw, contract.RefusalForgeError, contract.RefusalForgeError, "compare commits")
+		err := c.classifyHTTPError(metaStatus, metaHeaders, metaRaw, contract.RefusalForgeError, contract.RefusalForgeError, "compare commits")
+		if metaStatus == http.StatusNotFound || metaStatus == http.StatusUnprocessableEntity {
+			if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
+				return nil, contract.WrapRefusal(ref.Code, ref.Detail, forge.ErrCompareNotAncestor)
+			}
+		}
+		return nil, err
 	}
 
 	var meta struct {
@@ -719,7 +729,7 @@ func (c *Client) CompareDiff(ctx context.Context, repo, baseSHA, headSHA string,
 		return nil, contract.NewRefusal(contract.RefusalBaseMismatch, "compare response missing merge_base_commit.sha")
 	}
 	if !strings.EqualFold(meta.MergeBaseCommit.SHA, baseSHA) {
-		return nil, contract.NewRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("merge base %s does not match expected base %s", meta.MergeBaseCommit.SHA, baseSHA))
+		return nil, contract.WrapRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("merge base %s does not match expected base %s", meta.MergeBaseCommit.SHA, baseSHA), forge.ErrCompareNotAncestor)
 	}
 	if meta.Status == "identical" && baseSHA != headSHA {
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, "compare reported identical for distinct base and head SHAs")
@@ -1128,7 +1138,7 @@ func (c *Client) PostComment(ctx context.Context, req forge.PostCommentRequest) 
 		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "comment body must not be empty")
 	}
 
-	token, err := c.InstallationToken(ctx, ReviewTokenPermissions())
+	token, err := c.InstallationToken(ctx, IssueCommentWritePermissions())
 	if err != nil {
 		return nil, err
 	}

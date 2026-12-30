@@ -72,6 +72,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
 	case "config":
 		return runConfig(ctx, rest[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(ctx, rest[1:], stdout, stderr)
+	case "init-app":
+		return runInitApp(ctx, rest[1:], stdout, stderr)
+	case "review":
+		return runReview(ctx, rest[1:], stdout, stderr)
 	case "verify":
 		return runVerify(ctx, rest[1:], stdout, stderr)
 	default:
@@ -99,6 +105,9 @@ func writeUsage(w io.Writer) error {
 		"Usage: %s [options] [command]\n\n"+
 			"Commands:\n"+
 			"  config init    Write a starter TOML configuration\n"+
+			"  doctor         Validate configuration, local git, and optional forge probe\n"+
+			"  init-app       Generate a least-privilege GitHub App Manifest\n"+
+			"  review         Run an exact-head pull request review\n"+
 			"  verify         Verify forge identity, pull request SHAs, and compare diff\n"+
 			"  version        Print version information as JSON\n\n"+
 			"Options:\n"+

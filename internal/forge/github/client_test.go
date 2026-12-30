@@ -318,6 +318,7 @@ func TestAppDedupIdentityAndPermissions(t *testing.T) {
 				"permissions": map[string]string{
 					"checks":        "read",
 					"contents":      "read",
+					"issues":        "write",
 					"metadata":      "read",
 					"pull_requests": "write",
 				},
@@ -478,6 +479,7 @@ func TestInstallationTokenScopingAndCache(t *testing.T) {
 				"permissions": map[string]string{
 					"checks":        "read",
 					"contents":      "read",
+					"issues":        "write",
 					"metadata":      "read",
 					"pull_requests": "write",
 				},
@@ -725,6 +727,7 @@ func setupStandardMockServer(t *testing.T, extra http.HandlerFunc) (*httptest.Se
 				"permissions": map[string]string{
 					"checks":        "read",
 					"contents":      "read",
+					"issues":        "write",
 					"metadata":      "read",
 					"pull_requests": "write",
 				},
@@ -889,6 +892,12 @@ func TestCompareDiffAncestryAndLimits(t *testing.T) {
 				"merge_base_commit": map[string]string{"sha": testBaseSHA},
 				"commits":           []map[string]string{{"sha": testOtherSHA}},
 			})
+		case "not_found":
+			writeJSONResp(t, w, http.StatusNotFound, map[string]string{"message": "not found"})
+		case "unprocessable":
+			writeJSONResp(t, w, http.StatusUnprocessableEntity, map[string]string{"message": "no common ancestor"})
+		case "server_error":
+			writeJSONResp(t, w, http.StatusInternalServerError, map[string]string{"message": "boom"})
 		}
 	})
 
@@ -919,6 +928,9 @@ func TestCompareDiffAncestryAndLimits(t *testing.T) {
 	setMode("diverged")
 	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
 	assertRefusal(t, err, contract.RefusalBaseMismatch)
+	if !errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("diverged should wrap ErrCompareNotAncestor: %v", err)
+	}
 
 	setMode("missing_merge_base")
 	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
@@ -927,6 +939,120 @@ func TestCompareDiffAncestryAndLimits(t *testing.T) {
 	setMode("wrong_head")
 	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
 	assertRefusal(t, err, contract.RefusalHeadMismatch)
+	if errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("wrong_head must not wrap ErrCompareNotAncestor: %v", err)
+	}
+
+	setMode("not_found")
+	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
+	assertRefusal(t, err, contract.RefusalForgeError)
+	if !errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("404 compare should wrap ErrCompareNotAncestor: %v", err)
+	}
+
+	setMode("unprocessable")
+	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
+	assertRefusal(t, err, contract.RefusalForgeError)
+	if !errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("422 compare should wrap ErrCompareNotAncestor: %v", err)
+	}
+
+	setMode("server_error")
+	_, err = client.CompareDiff(context.Background(), testRepo, testBaseSHA, testHeadSHA, 0)
+	assertRefusal(t, err, contract.RefusalForgeError)
+	if errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("500 compare must not wrap ErrCompareNotAncestor: %v", err)
+	}
+}
+
+func TestIssueCommentRoutePermissions(t *testing.T) {
+	t.Parallel()
+
+	_, _, pkcs8 := getTestRSAKey(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	var requested []map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app":
+			writeJSONResp(t, w, http.StatusOK, map[string]any{
+				"id":   testAppID,
+				"slug": testAppSlug,
+				"permissions": map[string]string{
+					"contents":      "read",
+					"issues":        "write",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case fmt.Sprintf("/app/installations/%d/access_tokens", testInstallID):
+			var reqBody struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &reqBody)
+			cloned := map[string]string{}
+			for k, v := range reqBody.Permissions {
+				cloned[k] = v
+			}
+			mu.Lock()
+			requested = append(requested, cloned)
+			n := len(requested)
+			mu.Unlock()
+			writeJSONResp(t, w, http.StatusCreated, map[string]any{
+				"token":       fmt.Sprintf("test-route-tok-%d", n),
+				"expires_at":  now.Add(time.Hour).Format(time.RFC3339),
+				"permissions": reqBody.Permissions,
+			})
+		case "/repos/" + testRepo + "/issues/5/comments":
+			if r.Method == http.MethodPost {
+				writeJSONResp(t, w, http.StatusCreated, map[string]any{"id": 10, "html_url": "https://example.test/c/10"})
+				return
+			}
+			writeJSONResp(t, w, http.StatusOK, []map[string]any{})
+		case "/repos/" + testRepo + "/pulls/5/comments":
+			writeJSONResp(t, w, http.StatusOK, []map[string]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestClientWithKeyFile(t, srv.URL, pkcs8, WithClock(func() time.Time { return now }))
+
+	if _, err := client.ListIssueComments(context.Background(), testRepo, 5); err != nil {
+		t.Fatalf("ListIssueComments: %v", err)
+	}
+	if _, err := client.ListReviewComments(context.Background(), testRepo, 5); err != nil {
+		t.Fatalf("ListReviewComments: %v", err)
+	}
+	if _, err := client.PostComment(context.Background(), forge.PostCommentRequest{
+		Repository: testRepo, PullRequest: 5, Body: "note",
+	}); err != nil {
+		t.Fatalf("PostComment: %v", err)
+	}
+
+	want := []map[string]string{
+		IssueCommentReadPermissions(),
+		ReviewTokenPermissions(),
+		IssueCommentWritePermissions(),
+	}
+	mu.Lock()
+	got := append([]map[string]string(nil), requested...)
+	mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("token requests = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if len(got[i]) != len(want[i]) {
+			t.Fatalf("req[%d] = %v, want %v", i, got[i], want[i])
+		}
+		for k, v := range want[i] {
+			if got[i][k] != v {
+				t.Fatalf("req[%d][%s] = %q, want %q", i, k, got[i][k], v)
+			}
+		}
+	}
 }
 
 func TestCompareDiffOver300FilesAndIncompleteCap(t *testing.T) {

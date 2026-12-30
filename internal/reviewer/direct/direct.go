@@ -2,7 +2,6 @@ package direct
 
 import (
 	"context"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 const (
@@ -149,15 +149,16 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		})
 
 		if len(comp.ToolCalls) == 0 {
-			verdict, verr := parseAndValidateVerdict(comp.Text, r.apiKey)
+			parsed, verr := verdict.ParseAndValidate([]byte(comp.Text))
 			if verr != nil {
 				return reviewer.Result{}, verr
 			}
 			filesRead := tb.FilesRead()
-			verdict.FilesRead = slices.Clone(filesRead)
+			v := *parsed
+			v.FilesRead = slices.Clone(filesRead)
 			usage.LatencyMS = time.Since(start).Milliseconds()
 			return reviewer.Result{
-				Verdict:   verdict,
+				Verdict:   v,
 				RawOutput: comp.Text,
 				Model:     modelUsed,
 				Usage:     usage,
@@ -218,115 +219,4 @@ func scrubRefusal(err error, apiKey string) error {
 		}
 	}
 	return contract.NewRefusal(contract.RefusalReviewerError, scrub(err.Error(), apiKey))
-}
-
-func parseAndValidateVerdict(raw, apiKey string) (contract.Verdict, error) {
-	candidate, err := unwrapSingleJSONFence(raw)
-	if err != nil {
-		return contract.Verdict{}, scrubRefusal(err, apiKey)
-	}
-
-	var v contract.Verdict
-	if err := jsonv2.Unmarshal([]byte(candidate), &v, jsonv2.RejectUnknownMembers(true)); err != nil {
-		return contract.Verdict{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode verdict JSON: invalid JSON or unexpected fields")
-	}
-	if err := validateVerdict(v); err != nil {
-		return contract.Verdict{}, scrubRefusal(err, apiKey)
-	}
-	return v, nil
-}
-
-func unwrapSingleJSONFence(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "empty verdict output")
-	}
-	if !strings.HasPrefix(trimmed, "```") {
-		return trimmed, nil
-	}
-	nl := strings.IndexByte(trimmed, '\n')
-	if nl < 0 {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "unterminated code fence in verdict output")
-	}
-	lang := strings.TrimSpace(strings.TrimPrefix(trimmed[:nl], "```"))
-	if lang != "" && !strings.EqualFold(lang, "json") {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "unexpected code fence language in verdict output")
-	}
-	rest := trimmed[nl+1:]
-	if !strings.HasSuffix(rest, "```") {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "verdict output must end at closing code fence")
-	}
-	body := strings.TrimSuffix(rest, "```")
-	for line := range strings.SplitSeq(body, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "verdict output contains multiple code fences")
-		}
-	}
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "empty fenced verdict output")
-	}
-	return body, nil
-}
-
-func validateVerdict(v contract.Verdict) error {
-	if !contract.IsValidVerdictDecision(v.Verdict) {
-		return contract.NewRefusal(contract.RefusalVerdictInvalid, "invalid verdict decision")
-	}
-
-	hasBlocking := false
-	for i, f := range v.Findings {
-		if !contract.IsValidSeverity(f.Severity) {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].severity is invalid", i))
-		}
-		if strings.TrimSpace(f.Summary) == "" {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].summary must not be empty", i))
-		}
-		if f.Line < 0 {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].line must not be negative", i))
-		}
-		if f.Severity == contract.SeverityBlocker || f.Severity == contract.SeverityImportant {
-			hasBlocking = true
-		}
-	}
-
-	hasStillPresent := false
-	for i, ef := range v.EarlierFindings {
-		if !contract.IsValidEarlierFindingStatus(ef.Status) {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("earlier_findings[%d].status is invalid", i))
-		}
-		if strings.TrimSpace(ef.Reference) == "" {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("earlier_findings[%d].reference must not be empty", i))
-		}
-		if ef.Status == contract.EarlierStillPresent {
-			hasStillPresent = true
-		}
-	}
-
-	for i, fr := range v.FilesRead {
-		if strings.TrimSpace(fr.Path) == "" {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("files_read[%d].path must not be empty", i))
-		}
-		if fr.StartLine < 0 || fr.EndLine < 0 || (fr.EndLine > 0 && fr.StartLine > fr.EndLine) {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("files_read[%d] has invalid line range", i))
-		}
-	}
-
-	switch v.Verdict {
-	case contract.VerdictApprove:
-		if hasBlocking {
-			return contract.NewRefusal(contract.RefusalVerdictInconsistent, "APPROVE verdict cannot include BLOCKER or IMPORTANT findings")
-		}
-		if hasStillPresent {
-			return contract.NewRefusal(contract.RefusalVerdictInconsistent, "APPROVE verdict cannot include still_present earlier findings")
-		}
-		if len(v.FilesNotReviewed) > 0 {
-			return contract.NewRefusal(contract.RefusalVerdictInconsistent, "APPROVE verdict cannot list files_not_reviewed")
-		}
-	case contract.VerdictRequestChanges:
-		if !hasBlocking && !hasStillPresent {
-			return contract.NewRefusal(contract.RefusalVerdictInconsistent, "REQUEST_CHANGES verdict requires a BLOCKER/IMPORTANT finding or still_present earlier finding")
-		}
-	}
-	return nil
 }
