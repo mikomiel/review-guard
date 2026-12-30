@@ -1,0 +1,6 @@
+.policy-engine/
+__pycache__/
+.estate-identifiers
+/review-guard
+/review-guard.exe
+/coverage.out
