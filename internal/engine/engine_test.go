@@ -18,9 +18,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/snapshot"
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
@@ -826,4 +828,220 @@ func TestEngineInterdiffErrorClassification(t *testing.T) {
 			assertRefusal(t, err, tc.want)
 		})
 	}
+}
+
+func TestEngineWithRouterTelemetryAndForkPolicy(t *testing.T) {
+	t.Parallel()
+
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	makeCfg := func() *config.Config {
+		return &config.Config{
+			Policy: config.PolicyConfig{
+				OrdinaryMaxDiffBytes:        int64Ptr(10000),
+				OrdinaryMaxFiles:            intPtr(10),
+				BudgetSeconds:               intPtr(300),
+				StepTimeoutSeconds:          intPtr(120),
+				FallbackMarginSeconds:       intPtr(30),
+				FirstProgressTimeoutSeconds: intPtr(60),
+				IdleTimeoutSeconds:          intPtr(60),
+				ProtectedPaths:              []string{"hello.go"},
+				Stage1Rejection:             "confirm",
+				AllowForkReviews:            true,
+				ForkAllowedReviewers:        []string{"primary", "secondary"},
+				ForkReviewRepositories:      []string{testRepo},
+			},
+			Reviewers: map[string]config.ReviewerConfig{
+				"primary":   {Kind: "direct", BaseURL: "https://a.example.test/v1", Model: "m-1"},
+				"secondary": {Kind: "direct", BaseURL: "https://b.example.test/v1", Model: "m-2"},
+				"stage2":    {Kind: "direct", BaseURL: "https://c.example.test/v1", Model: "m-s2"},
+			},
+			Routing: config.RoutingConfig{
+				DefaultReviewer:          "primary",
+				TierProtectedStage1Chain: []string{"primary", "secondary"},
+				TierProtectedStage2Chain: []string{"stage2"},
+			},
+		}
+	}
+
+	t.Run("fallback_and_stage1_findings_never_leak_to_telemetry", func(t *testing.T) {
+		t.Parallel()
+		const secretFallbackDetail = "FALLBACK_DETAIL_SENTINEL"
+		const secretStage1Finding = "STAGE1_FINDING_SENTINEL"
+
+		cfg := makeCfg()
+		router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+			switch name {
+			case "primary":
+				return &fakeReviewer{err: contract.NewRefusal(contract.RefusalReviewerUnavailable, secretFallbackDetail)}, nil
+			case "secondary":
+				v := contract.Verdict{
+					Verdict:      contract.VerdictRequestChanges,
+					VerdictBasis: "stage1 issue",
+					Findings:     []contract.Finding{{Severity: contract.SeverityImportant, Path: "hello.go", Line: 1, Summary: secretStage1Finding}},
+				}
+				raw, _ := contract.MarshalDeterministicJSON(v)
+				return &fakeReviewer{result: reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "m-2"}}, nil
+			case "stage2":
+				return &fakeReviewer{result: approveResult()}, nil
+			default:
+				return nil, errors.New("unexpected")
+			}
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		var logBuf bytes.Buffer
+		ff := newFakeForge(t)
+		eng, err := New(Options{
+			Forge:       ff,
+			Router:      router,
+			Policy:      &cfg.Policy,
+			LockRoot:    t.TempDir(),
+			TempBaseDir: t.TempDir(),
+			Stderr:      &logBuf,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("Review failed: res=%+v err=%v", res, err)
+		}
+		if res.Tier != string(routing.TierProtected) || res.TierReason != "protected_path" || res.Stage != "stage2" {
+			t.Fatalf("unexpected tier/stage metadata: %+v", res)
+		}
+		if res.PrimaryReviewer != "primary" || res.PrimaryRefusal != contract.RefusalReviewerUnavailable || res.Stage1Reviewer != "secondary" || res.Stage1Verdict != "REQUEST_CHANGES" {
+			t.Fatalf("unexpected fallback/stage1 metadata: %+v", res)
+		}
+		logs := logBuf.String()
+		for _, forbidden := range []string{secretFallbackDetail, secretStage1Finding, "Sensitive Title Marker", "Sensitive Verdict Text Marker"} {
+			if strings.Contains(logs, forbidden) {
+				t.Fatalf("telemetry leaked %q: %s", forbidden, logs)
+			}
+		}
+	})
+
+	t.Run("fork_policy_blocks_deleted_fork_and_unlisted_repo", func(t *testing.T) {
+		t.Parallel()
+		cfg := makeCfg()
+		router, _ := routing.NewRouter(cfg, func(string) (reviewer.Reviewer, error) {
+			t.Fatal("reviewer must not run on blocked fork")
+			return nil, nil
+		})
+
+		ffDeleted := newFakeForge(t)
+		ffDeleted.pr.IsFork = true
+		ffDeleted.pr.HeadRepoFullName = ""
+		engDeleted, _ := New(Options{Forge: ffDeleted, Router: router, Policy: &cfg.Policy, LockRoot: t.TempDir()})
+		_, err := engDeleted.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		assertRefusal(t, err, contract.RefusalForkHead)
+
+		ffRepo := newFakeForge(t)
+		ffRepo.pr.IsFork = true
+		ffRepo.pr.HeadRepoFullName = "fork-user/other-repo"
+		cfgOther := makeCfg()
+		cfgOther.Policy.ForkReviewRepositories = []string{"other-org/allowed-repo"}
+		routerOther, _ := routing.NewRouter(cfgOther, func(string) (reviewer.Reviewer, error) {
+			t.Fatal("reviewer must not run on unlisted fork repo")
+			return nil, nil
+		})
+		engRepo, _ := New(Options{Forge: ffRepo, Router: routerOther, Policy: &cfgOther.Policy, LockRoot: t.TempDir()})
+		_, err = engRepo.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		assertRefusal(t, err, contract.RefusalForkHead)
+	})
+
+	t.Run("fork_clean_refresh_blocked_when_route_disallowed", func(t *testing.T) {
+		t.Parallel()
+		standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
+			Base:    testOldBaseSHA,
+			Head:    testOldHeadSHA,
+			Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+		})
+		standingReview := forge.ReviewRecord{
+			ID:          10,
+			NodeID:      "PRR_10",
+			Author:      testIdentity,
+			State:       "APPROVED",
+			SubmittedAt: "2026-05-01T10:00:00Z",
+			Body:        standingBody,
+		}
+
+		for _, tc := range []struct {
+			name     string
+			allowed  []string
+			override string
+		}{
+			{name: "empty fork allowlist blocks clean refresh", allowed: nil},
+			{name: "disallowed override blocks clean refresh", allowed: []string{"primary"}, override: "secondary"},
+			{name: "stage2 disallowed blocks protected clean refresh", allowed: []string{"primary"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := makeCfg()
+				cfg.Policy.ForkAllowedReviewers = tc.allowed
+				router, _ := routing.NewRouter(cfg, func(string) (reviewer.Reviewer, error) {
+					t.Fatal("reviewer must not run when fork route is disallowed")
+					return nil, nil
+				})
+				ff := newFakeForge(t)
+				ff.pr.IsFork = true
+				ff.pr.HeadRepoFullName = "fork-user/example-repo"
+				ff.reviews = []forge.ReviewRecord{standingReview}
+				proofCalled := false
+				eng, _ := New(Options{
+					Forge:    ff,
+					Router:   router,
+					Policy:   &cfg.Policy,
+					LockRoot: t.TempDir(),
+					ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+						proofCalled = true
+						return contract.CleanRefreshResult{Approved: true}
+					},
+				})
+				_, err := eng.Review(context.Background(), RunRequest{
+					Repository:  testRepo,
+					PullRequest: 42,
+					Post:        PostReview,
+					Reviewer:    tc.override,
+				})
+				assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+				if ff.postReviewCalls != 0 || proofCalled {
+					t.Fatalf("expected no clean-refresh proof or post (proofCalled=%v posts=%d)", proofCalled, ff.postReviewCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("policy_only_without_router_enforces_fork_reviewer_allowlist", func(t *testing.T) {
+		t.Parallel()
+		cfg := makeCfg()
+		cfg.Policy.ForkAllowedReviewers = []string{"primary"}
+		ff := newFakeForge(t)
+		ff.pr.IsFork = true
+		ff.pr.HeadRepoFullName = "fork-user/example-repo"
+		rev := &fakeReviewer{result: approveResult()}
+		eng, _ := New(Options{
+			Forge:        ff,
+			Policy:       &cfg.Policy,
+			Router:       nil,
+			Reviewer:     rev,
+			ReviewerName: "secondary",
+			LockRoot:     t.TempDir(),
+		})
+		_, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+		})
+		assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+		if rev.calls != 0 || ff.postReviewCalls != 0 {
+			t.Fatalf("disallowed policy-only reviewer must not run or post (calls=%d posts=%d)", rev.calls, ff.postReviewCalls)
+		}
+	})
 }

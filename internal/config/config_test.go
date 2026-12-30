@@ -71,6 +71,80 @@ func TestParseValidConfigs(t *testing.T) {
 				if *cfg.Policy.MaxDiffBytes != 2<<20 {
 					t.Fatalf("MaxDiffBytes = %d, want %d", *cfg.Policy.MaxDiffBytes, 2<<20)
 				}
+				if *cfg.Policy.OrdinaryMaxFiles != 25 {
+					t.Fatalf("OrdinaryMaxFiles = %d, want 25", *cfg.Policy.OrdinaryMaxFiles)
+				}
+				if cfg.Policy.Stage1Rejection != "final" {
+					t.Fatalf("Stage1Rejection = %q, want final", cfg.Policy.Stage1Rejection)
+				}
+				if *cfg.Policy.FirstProgressTimeoutSeconds != 180 {
+					t.Fatalf("FirstProgressTimeoutSeconds = %d, want 180", *cfg.Policy.FirstProgressTimeoutSeconds)
+				}
+			},
+		},
+		{
+			name: "effort max_tokens chains ordinary_max_files stage1_rejection and fork repos",
+			toml: `
+[reviewers.fast]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5-mini"
+api_key_env = "OPENAI_API_KEY"
+effort = "xhigh"
+max_tokens = 1000000
+
+[reviewers.deep]
+kind = "direct"
+api_family = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+effort = "max"
+max_tokens = 16384
+
+[routing]
+default_reviewer = "fast"
+tier_docs_chain = ["fast"]
+tier_ordinary_chain = ["fast", "deep"]
+tier_protected_stage1_chain = ["fast"]
+tier_protected_stage2_chain = ["deep", "fast"]
+
+[policy]
+ordinary_max_files = 12
+stage1_rejection = "confirm_single_important"
+fork_review_repositories = ["example-org/example-repo"]
+docs_forbidden = ["deep"]
+`,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Reviewers["fast"].Effort != "xhigh" || cfg.Reviewers["fast"].MaxTokens != 1_000_000 {
+					t.Fatalf("fast effort/max_tokens = %+v", cfg.Reviewers["fast"])
+				}
+				if cfg.Reviewers["deep"].Effort != "max" {
+					t.Fatalf("deep effort = %q, want max", cfg.Reviewers["deep"].Effort)
+				}
+				if *cfg.Policy.OrdinaryMaxFiles != 12 {
+					t.Fatalf("OrdinaryMaxFiles = %d, want 12", *cfg.Policy.OrdinaryMaxFiles)
+				}
+				if cfg.Policy.Stage1Rejection != "confirm_single_important" {
+					t.Fatalf("Stage1Rejection = %q", cfg.Policy.Stage1Rejection)
+				}
+				ord := cfg.Routing.OrdinaryChain()
+				if len(ord) != 2 || ord[0] != "fast" || ord[1] != "deep" {
+					t.Fatalf("OrdinaryChain = %+v, want [fast deep]", ord)
+				}
+				ord[0] = "mutated"
+				if cfg.Routing.OrdinaryChain()[0] != "fast" {
+					t.Fatalf("OrdinaryChain did not return a cloned slice")
+				}
+				s2 := cfg.Routing.ProtectedStage2Chain()
+				if len(s2) != 2 || s2[0] != "deep" || s2[1] != "fast" {
+					t.Fatalf("ProtectedStage2Chain = %+v, want [deep fast]", s2)
+				}
+				empty := (RoutingConfig{}).DocsChain()
+				if empty != nil {
+					t.Fatalf("empty DocsChain = %#v, want nil", empty)
+				}
 			},
 		},
 		{
@@ -466,6 +540,99 @@ binary = "./bin/reviewer"
 		{
 			name: "oversized config rejected",
 			toml: minimalValidTOML + "\n# " + strings.Repeat("a", MaxConfigBytes),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer effort uppercase",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\neffort = \"High\"", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer effort space",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\neffort = \"very high\"", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer effort metachar",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\neffort = \"high;id\"", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid reviewer effort too long",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\neffort = \""+strings.Repeat("a", 33)+"\"", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "negative reviewer max_tokens",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\nmax_tokens = -1", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "reviewer max_tokens above cap",
+			toml: strings.Replace(minimalValidTOML, `api_key_env = "OPENAI_API_KEY"`, "api_key_env = \"OPENAI_API_KEY\"\nmax_tokens = 1000001", 1),
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "zero ordinary_max_files",
+			toml: minimalValidTOML + "\n[policy]\nordinary_max_files = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "invalid stage1_rejection",
+			toml: minimalValidTOML + "\n[policy]\nstage1_rejection = \"maybe\"\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "fork_review_repositories missing slash",
+			toml: minimalValidTOML + "\n[policy]\nfork_review_repositories = [\"example-repo\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "fork_review_repositories with dotdot",
+			toml: minimalValidTOML + "\n[policy]\nfork_review_repositories = [\"example-org/../repo\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "fork_review_repositories with space",
+			toml: minimalValidTOML + "\n[policy]\nfork_review_repositories = [\"example-org/my repo\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "both single and chain routing key set",
+			toml: minimalValidTOML + "tier_ordinary = \"primary\"\ntier_ordinary_chain = [\"primary\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "both single and empty chain routing key set",
+			toml: minimalValidTOML + "tier_docs = \"primary\"\ntier_docs_chain = []\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "empty entry in routing chain",
+			toml: minimalValidTOML + "tier_ordinary_chain = [\"\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "unknown reviewer in routing chain",
+			toml: minimalValidTOML + "tier_ordinary_chain = [\"missing\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "duplicate reviewer in routing chain",
+			toml: minimalValidTOML + "tier_ordinary_chain = [\"primary\", \"primary\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "docs_forbidden violates secondary entry in tier_docs_chain",
+			toml: minimalValidTOML + `
+tier_docs_chain = ["primary", "deep"]
+
+[reviewers.deep]
+kind = "claude"
+
+[policy]
+docs_forbidden = ["deep"]
+`,
 			want: contract.RefusalConfigInvalid,
 		},
 	}

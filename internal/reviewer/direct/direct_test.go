@@ -2,6 +2,7 @@ package direct
 
 import (
 	"context"
+	"crypto/tls"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
@@ -766,6 +767,399 @@ func TestNewValidationAndEnvKeyLookup(t *testing.T) {
 	if r.apiKey != envVal || r.client.apiKey != envVal {
 		t.Fatalf("env key not loaded")
 	}
+}
+
+func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
+	t.Run("openai-finish-reason-length", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-test",
+				"choices": [{
+					"finish_reason": "length",
+					"message": {"role": "assistant", "content": "{\"verdict\":\"APPRO"}
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		assertRefusalCode(t, err, contract.RefusalReviewerTruncated)
+	})
+
+	t.Run("anthropic-stop-reason-max-tokens", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "claude-test",
+				"stop_reason": "max_tokens",
+				"content": [{"type": "text", "text": "{truncated"}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "anthropic",
+			BaseURL:   srv.URL,
+			Model:     "claude-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		assertRefusalCode(t, err, contract.RefusalReviewerTruncated)
+	})
+
+	t.Run("http-unavailable-status-codes", func(t *testing.T) {
+		codes := []int{
+			http.StatusPaymentRequired,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout,
+		}
+		for _, status := range codes {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("temporary failure"))
+			}))
+			r, err := New(config.ReviewerConfig{
+				Kind:      "direct",
+				APIFamily: "openai",
+				BaseURL:   srv.URL,
+				Model:     "gpt-test",
+				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			}, Options{})
+			if err != nil {
+				srv.Close()
+				t.Fatalf("New(%d): %v", status, err)
+			}
+			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			srv.Close()
+			assertRefusalCode(t, err, contract.RefusalReviewerUnavailable)
+		}
+	})
+
+	t.Run("openai-effort-max-completion-tokens-and-progress", func(t *testing.T) {
+		snap := t.TempDir()
+		writeTestFile(t, snap, "a.go", []byte("package a\n"))
+
+		var turn atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				ReasoningEffort     string `json:"reasoning_effort"`
+				MaxCompletionTokens int    `json:"max_completion_tokens"`
+			}
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if body.ReasoningEffort != "high" {
+				t.Errorf("reasoning_effort = %q, want high", body.ReasoningEffort)
+			}
+			if body.MaxCompletionTokens != 2048 {
+				t.Errorf("max_completion_tokens = %d, want 2048", body.MaxCompletionTokens)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if turn.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{
+					"choices": [{
+						"finish_reason": "tool_calls",
+						"message": {
+							"role": "assistant",
+							"tool_calls": [
+								{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
+								{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.go\"}"}}
+							]
+						}
+					}]
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"choices": [{
+					"finish_reason": "stop",
+					"message": {"role": "assistant", "content": "{\"verdict\":\"APPROVE\"}"}
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			Effort:    "high",
+			MaxTokens: 2048,
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		var progress atomic.Int32
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: snap,
+			UserPrompt:  "review",
+			OnProgress: func() {
+				progress.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+		// 2 completed model turns + 2 completed tool executions = 4.
+		if got := progress.Load(); got != 4 {
+			t.Fatalf("OnProgress count = %d, want 4", got)
+		}
+	})
+
+	t.Run("req-max-tokens-overrides-cfg-and-opts", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				MaxTokens int `json:"max_tokens"`
+			}
+			if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if body.MaxTokens != 4096 {
+				t.Errorf("max_tokens = %d, want 4096", body.MaxTokens)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"verdict\":\"APPROVE\"}"}]}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "anthropic",
+			BaseURL:   srv.URL,
+			Model:     "claude-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			MaxTokens: 1024,
+		}, Options{MaxTokens: 2048})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: t.TempDir(),
+			UserPrompt:  "review",
+			MaxTokens:   4096,
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+	})
+
+	t.Run("openai-omits-max-completion-tokens-when-unset", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			if err := jsonv2.UnmarshalRead(r.Body, &raw); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if _, present := raw["max_completion_tokens"]; present {
+				t.Errorf("max_completion_tokens unexpectedly set when unconfigured: %v", raw["max_completion_tokens"])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"}); err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
+	t.Run("transport-timeout-with-live-context-returns-stalled", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{HTTPClient: &http.Client{Timeout: 25 * time.Millisecond}})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: t.TempDir(),
+			UserPrompt:  "review",
+		})
+		assertRefusalCode(t, err, contract.RefusalReviewerStalled)
+	})
+
+	t.Run("on-turn-start-called-before-each-complete", func(t *testing.T) {
+		snap := t.TempDir()
+		writeTestFile(t, snap, "a.go", []byte("package a\n"))
+
+		var turnStarts atomic.Int32
+		var httpTurns atomic.Int32
+		var progress atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cur := httpTurns.Add(1)
+			if got := turnStarts.Load(); got != cur {
+				t.Errorf("OnTurnStart count before HTTP turn %d = %d, want %d", cur, got, cur)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if cur == 1 {
+				_, _ = w.Write([]byte(`{
+					"choices": [{
+						"finish_reason": "tool_calls",
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.go\"}"}}]
+						}
+					}]
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"choices": [{
+					"finish_reason": "stop",
+					"message": {"role": "assistant", "content": "{\"verdict\":\"APPROVE\"}"}
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		r, err := New(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   srv.URL,
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = r.Review(context.Background(), reviewer.Request{
+			SnapshotDir: snap,
+			UserPrompt:  "review",
+			OnTurnStart: func() { turnStarts.Add(1) },
+			OnProgress:  func() { progress.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+		if got := turnStarts.Load(); got != 2 {
+			t.Fatalf("OnTurnStart count = %d, want 2", got)
+		}
+		if got := progress.Load(); got != 3 {
+			t.Fatalf("OnProgress count = %d, want 3", got)
+		}
+	})
+
+	t.Run("default-http-client-timeouts-and-dopost-deadline", func(t *testing.T) {
+		hc := buildHTTPClient(nil)
+		if hc.Timeout != 0 {
+			t.Fatalf("default hc.Timeout = %v, want 0", hc.Timeout)
+		}
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("default hc.Transport = %T, want *http.Transport", hc.Transport)
+		}
+		if tr.ResponseHeaderTimeout != 0 {
+			t.Fatalf("default ResponseHeaderTimeout = %v, want 0", tr.ResponseHeaderTimeout)
+		}
+		if tr.TLSHandshakeTimeout != 10*time.Second || tr.IdleConnTimeout != 90*time.Second {
+			t.Fatalf("unexpected transport timeouts: tls=%v idle=%v", tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+		}
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("unexpected TLS MinVersion: %+v", tr.TLSClientConfig)
+		}
+
+		var gotDeadline time.Time
+		var hasDeadline bool
+		c, err := NewClient(config.ReviewerConfig{
+			Kind:      "direct",
+			APIFamily: "openai",
+			BaseURL:   "https://api.example.test",
+			Model:     "gpt-test",
+			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		}, "", &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotDeadline, hasDeadline = r.Context().Deadline()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       http.NoBody,
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}, 0, 0)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		before := time.Now()
+		if _, err := c.doPost(context.Background(), nil, []byte(`{}`)); err != nil {
+			t.Fatalf("doPost without deadline: %v", err)
+		}
+		if !hasDeadline {
+			t.Fatalf("doPost did not apply fallback deadline when ctx had none")
+		}
+		rem := gotDeadline.Sub(before)
+		if rem <= 0 || rem > defaultHTTPTimeout+time.Second {
+			t.Fatalf("fallback deadline remaining = %v, want in (0, %v]", rem, defaultHTTPTimeout)
+		}
+
+		longDeadline := time.Now().Add(10 * time.Minute)
+		longCtx, cancel := context.WithDeadline(context.Background(), longDeadline)
+		defer cancel()
+		if _, err := c.doPost(longCtx, nil, []byte(`{}`)); err != nil {
+			t.Fatalf("doPost with long deadline: %v", err)
+		}
+		if !hasDeadline || !gotDeadline.Equal(longDeadline) {
+			t.Fatalf("doPost altered caller deadline: got %v, want %v", gotDeadline, longDeadline)
+		}
+	})
 }
 
 func assertRefusalCode(t *testing.T, err error, want contract.RefusalCode) {

@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Supported runtime status: M1 GitHub CLI and built-in `direct` reviewer are implemented. Multi-reviewer CLI adapters (M2), GitHub Action / poller / webhook triggers (M3), and Forgejo / classifier / stop-rule automation (M4) are **planned** and not yet implemented.
+- Supported runtime status: M1 GitHub CLI, built-in `direct` reviewer, and M2.1 tiered routing/fallback/watchdogs/fork confinement are implemented. Subprocess CLI reviewer adapters (M2.2), GitHub Action / poller / webhook triggers (M3), and Forgejo / classifier / stop-rule automation (M4) are **planned** and not yet implemented.
 
 ## Global Options and Commands
 
@@ -114,6 +114,7 @@ Usage: review-guard doctor --config PATH [--probe]
 | `git_available` | `bool` | `true` if `git --version` succeeds within 5 seconds (`WaitDelay: 2s`, no shell). |
 | `git_version` | `string` | Trimmed first line of `git --version` when available. |
 | `probe` | `object` | Present when `--probe` succeeds: `{"identity":"...","permissions":{...},"core_rate":{"limit":...,"remaining":...,"reset":...},"graphql_rate":{...}}`. |
+| `warnings` | `array` | Optional non-fatal warnings from `routing.SingleProviderWarnings` when an effective fallback chain resolves to only one distinct provider. Does not set `ok: false`. |
 | `refusal_code` | `string` | Refusal code on failure. |
 | `refusal_detail` | `string` | Refusal detail on failure. |
 
@@ -152,7 +153,7 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 | `--repository OWNER/NAME` | required | Target repository in `OWNER/NAME` form. |
 | `--pull-request N` | required | Positive pull request number. |
 | `--post MODE` | `none` | `none` (dry run; no lock or forge post), `review` (post PR review anchored to head SHA), or `comment` (post issue comment). |
-| `--reviewer NAME` | `""` | Configured reviewer name; defaults to `routing.default_reviewer`. In M1, only `kind = "direct"` is supported (`CONFIG_INVALID` otherwise). |
+| `--reviewer NAME` | `""` | Override tiered routing and run the named reviewer directly. Must exist in `cfg.Reviewers` (`CONFIG_INVALID` otherwise). Still runs under fork filtering (`FilterForkChain`), stall/idle watchdogs, and `step_timeout_seconds`. When omitted, `routing.Router` selects the tier chain automatically. |
 | `--expected-base SHA` | `""` | Optional 40-character hex commit SHA (normalized to lowercase). |
 | `--expected-head SHA` | `""` | Optional 40-character hex commit SHA (normalized to lowercase). |
 | `--since-head SHA` | `""` | Optional 40-character hex prior reviewed head SHA for `since-head.diff` interdiff. |
@@ -160,9 +161,9 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 | `--no-clean-refresh` | `false` | Disable the zero-LLM clean-refresh approval shortcut. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
-`review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
+CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
 
-> Note: CLI reviewer subprocess adapters (M2), fallback routing across multiple reviewers (M2), and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`.
+> Note: Subprocess CLI reviewer adapters (M2.2) and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`. During fallback chains, non-`direct` reviewers return `REVIEWER_UNAVAILABLE` so fallback advances to the next configured reviewer.
 
 ## `review-guard.v1` Result Schema
 
@@ -180,14 +181,17 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `head` | `string` | Verified head commit SHA. |
 | `author` | `string` | Pull request author login. |
 | `reviewer_identity` | `string` | Authenticated forge App identity (for example, `my-reviewer[bot]`). |
-| `tier` | `string` | Reserved for planned tiered routing (M4). |
-| `tier_reason` | `string` | Reserved for planned tiered routing (M4). |
-| `stage` | `string` | Reserved for planned multi-stage review (M4). |
-| `reviewer_used` | `string` | Configured reviewer name used for the run. |
+| `tier` | `string` | Assigned routing tier (`tier_docs`, `tier_ordinary`, or `tier_protected`); empty when `--reviewer` overrides routing. |
+| `tier_reason` | `string` | Short classification reason (`protected_path`, `oversized_diff`, `too_many_files`, `docs_only`, or `ordinary`). |
+| `stage` | `string` | Review stage executed (`stage1` or `stage2` for `tier_protected`). |
+| `reviewer_used` | `string` | Configured reviewer name that produced the final verdict. |
 | `reviewer_model` | `string` | Resolved model ID reported by the reviewer backend. |
-| `primary_reviewer` | `string` | Reserved for planned reviewer fallback (M2). |
-| `primary_refusal` | `string` | Reserved for planned reviewer fallback (M2). |
-| `fallback_attempts` | `array` | Reserved for planned reviewer fallback (M2): `[{reviewer, code, detail}]`. |
+| `primary_reviewer` | `string` | First reviewer attempted when fallback occurred. |
+| `primary_refusal` | `string` | Refusal code returned by the primary reviewer when fallback occurred. |
+| `fallback_attempts` | `array` | Ordered fallback history: `[{reviewer, code, detail}]`. `detail` is omitted from `review_step` stderr logs. |
+| `stage1_reviewer` | `string` | Stage 1 reviewer name when a `tier_protected` review escalated to Stage 2. |
+| `stage1_model` | `string` | Stage 1 resolved model ID when escalated to Stage 2. |
+| `stage1_verdict` | `string` | Stage 1 verdict decision (`APPROVE` or `REQUEST_CHANGES`) when escalated to Stage 2. |
 | `clean_refresh` | `object` | Clean-refresh outcome: `{approved, reason, review_id, reviewed_base, reviewed_head}`. |
 | `interdiff_status` | `string` | One of `included`, `unchanged`, `not_ancestor`, `too_large`, or `empty`. |
 | `diff_sha256` | `string` | Lowercase hex SHA-256 of the authoritative compare diff. |
@@ -216,7 +220,7 @@ Fields emitted per step:
 - `pull_request`: pull request number
 - `refusal_code`: included only when `status` is `"refusal"`
 
-## Refusal Codes (45)
+## Refusal Codes (46)
 
 All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
 
@@ -270,15 +274,16 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `FORGE_RATE_LIMITED` | Forge returned HTTP 429, rate-limit HTTP 403, or GraphQL `RATE_LIMITED`. |
 | `NOT_A_CLEAN_REFRESH` | Reserved refusal code when a clean-refresh proof fails closed. |
 
-### Reviewer Execution (7)
+### Reviewer Execution (8)
 
 | Code | Meaning |
 |---|---|
-| `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for planned M2 fallback.)* |
-| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured or reachable. *(Retryable for planned M2 fallback.)* |
-| `REVIEWER_STALLED` | Reserved for planned CLI reviewer stall detection (M2). *(Retryable for planned M2 fallback.)* |
-| `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2). *(Retryable for planned M2 fallback.)* |
-| `REVIEWER_TIMEOUT` | Reviewer exceeded its timeout or exhausted `max_turns`. |
+| `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
+| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
+| `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
+| `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
+| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
+| `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |
 
