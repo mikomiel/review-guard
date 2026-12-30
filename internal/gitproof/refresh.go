@@ -262,17 +262,57 @@ func formatCleanRefreshGitError(prefix string, res gitResult) string {
 	return prefix
 }
 
+type authorIDKey struct {
+	author string
+	id     int64
+}
+
+func recordDecisive(
+	seen map[authorIDKey]decisiveReview,
+	latest map[string]decisiveReview,
+	r ReviewInfo,
+	state string,
+	roleLabel string,
+) error {
+	ts, err := parseAwareRFC3339(r.SubmittedAt)
+	if err != nil {
+		return fmt.Errorf("%s review id=%d by %q has invalid submitted_at timestamp: %s", roleLabel, r.ID, sanitizeText(r.Author, nil), err.Error())
+	}
+	authorKey := strings.ToLower(r.Author)
+	candidate := decisiveReview{
+		id:           r.ID,
+		author:       r.Author,
+		state:        state,
+		submittedAt:  ts,
+		lastEditedAt: r.LastEditedAt,
+	}
+	idKey := authorIDKey{author: authorKey, id: r.ID}
+	if prev, dup := seen[idKey]; dup {
+		if prev.submittedAt.Compare(candidate.submittedAt) == 0 {
+			return fmt.Errorf("%s reviewer %q has unorderable reviews with identical timestamp and id=%d", roleLabel, sanitizeText(r.Author, nil), r.ID)
+		}
+		return fmt.Errorf("%s reviewer %q has duplicate reviews with conflicting timestamps and id=%d", roleLabel, sanitizeText(r.Author, nil), r.ID)
+	}
+	seen[idKey] = candidate
+
+	if prev, exists := latest[authorKey]; !exists || compareDecisive(candidate, prev) > 0 {
+		latest[authorKey] = candidate
+	}
+	return nil
+}
+
 // HasExternalChangeRequest reports whether any non-delegated reviewer blocks a
 // clean refresh. It fails closed when reviewerIdentity is empty, when any
 // review has an empty author, when any external review has a non-positive ID,
 // unknown state, or DISMISSED state, when any decisive external review has a
-// missing/naive/invalid timestamp or unorderable equal-timestamp/equal-ID tie,
-// or when an external reviewer's latest decisive review (APPROVED vs
-// CHANGES_REQUESTED) is CHANGES_REQUESTED (including stale).
+// missing/naive/invalid timestamp, duplicate ID, or unorderable
+// equal-timestamp/equal-ID tie, or when an external reviewer's latest decisive
+// review (APPROVED vs CHANGES_REQUESTED) is CHANGES_REQUESTED (including stale).
 func HasExternalChangeRequest(reviews []ReviewInfo, reviewerIdentity string) (vetoed bool, reason string) {
 	if strings.TrimSpace(reviewerIdentity) == "" {
 		return true, "reviewer identity is empty"
 	}
+	seen := make(map[authorIDKey]decisiveReview)
 	latest := make(map[string]decisiveReview)
 	for _, r := range reviews {
 		if strings.TrimSpace(r.Author) == "" {
@@ -291,28 +331,9 @@ func HasExternalChangeRequest(reviews []ReviewInfo, reviewerIdentity string) (ve
 		case "PENDING", "COMMENTED":
 			continue
 		case "APPROVED", "CHANGES_REQUESTED":
-			ts, err := parseAwareRFC3339(r.SubmittedAt)
-			if err != nil {
-				return true, fmt.Sprintf("external review id=%d by %q has invalid submitted_at timestamp: %s", r.ID, sanitizeText(r.Author, nil), err.Error())
+			if err := recordDecisive(seen, latest, r, state, "external"); err != nil {
+				return true, err.Error()
 			}
-			key := strings.ToLower(r.Author)
-			candidate := decisiveReview{
-				id:           r.ID,
-				author:       r.Author,
-				state:        state,
-				submittedAt:  ts,
-				lastEditedAt: r.LastEditedAt,
-			}
-			if prev, exists := latest[key]; exists {
-				cmp := compareDecisive(candidate, prev)
-				if cmp == 0 {
-					return true, fmt.Sprintf("external reviewer %q has unorderable reviews with identical timestamp and id=%d", sanitizeText(r.Author, nil), r.ID)
-				}
-				if cmp < 0 {
-					continue
-				}
-			}
-			latest[key] = candidate
 		default:
 			return true, fmt.Sprintf("external review id=%d by %q has unknown state %q", r.ID, sanitizeText(r.Author, nil), sanitizeText(r.State, nil))
 		}
@@ -354,8 +375,8 @@ func CheckRefreshEligibility(req EligibilityRequest) contract.CleanRefreshResult
 		return decline(0, reason)
 	}
 
-	var latestOwn decisiveReview
-	hasOwn := false
+	seen := make(map[authorIDKey]decisiveReview)
+	latest := make(map[string]decisiveReview)
 	for _, r := range req.Reviews {
 		if !strings.EqualFold(r.Author, req.ReviewerIdentity) {
 			continue
@@ -372,33 +393,15 @@ func CheckRefreshEligibility(req EligibilityRequest) contract.CleanRefreshResult
 		case "PENDING":
 			continue
 		case "APPROVED", "CHANGES_REQUESTED":
-			ts, err := parseAwareRFC3339(r.SubmittedAt)
-			if err != nil {
-				return decline(r.ID, fmt.Sprintf("delegated reviewer review id=%d has invalid submitted_at timestamp: %s", r.ID, err.Error()))
+			if err := recordDecisive(seen, latest, r, state, "delegated"); err != nil {
+				return decline(r.ID, err.Error())
 			}
-			candidate := decisiveReview{
-				id:           r.ID,
-				author:       r.Author,
-				state:        state,
-				submittedAt:  ts,
-				lastEditedAt: r.LastEditedAt,
-			}
-			if hasOwn {
-				cmp := compareDecisive(candidate, latestOwn)
-				if cmp == 0 {
-					return decline(r.ID, fmt.Sprintf("delegated reviewer has unorderable reviews with identical timestamp and id=%d", r.ID))
-				}
-				if cmp < 0 {
-					continue
-				}
-			}
-			latestOwn = candidate
-			hasOwn = true
 		default:
 			return decline(r.ID, fmt.Sprintf("delegated reviewer review id=%d has unknown state %q", r.ID, sanitizeText(r.State, nil)))
 		}
 	}
 
+	latestOwn, hasOwn := latest[strings.ToLower(req.ReviewerIdentity)]
 	if !hasOwn {
 		return decline(0, "no decisive review found from delegated reviewer")
 	}

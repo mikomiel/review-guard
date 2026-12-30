@@ -568,6 +568,17 @@ func TestHasExternalChangeRequest(t *testing.T) {
 			wantSub:  "unorderable",
 		},
 		{
+			name:     "duplicate id with conflicting timestamps fails closed",
+			identity: bot,
+			reviews: []ReviewInfo{
+				{ID: 10, Author: "alice", State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T10:00:00Z"},
+				{ID: 20, Author: "alice", State: "APPROVED", SubmittedAt: "2026-01-01T12:00:00Z"},
+				{ID: 10, Author: "alice", State: "APPROVED", SubmittedAt: "2026-01-01T11:00:00Z"},
+			},
+			wantVeto: true,
+			wantSub:  "duplicate",
+		},
+		{
 			name:     "naive timestamp fails closed",
 			identity: bot,
 			reviews: []ReviewInfo{
@@ -821,4 +832,84 @@ func TestCheckRefreshEligibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestThreeReviewTieAllPermutations(t *testing.T) {
+	const (
+		bot          = "my-reviewer[bot]"
+		reviewedBase = "1111111111111111111111111111111111111111"
+		reviewedHead = "2222222222222222222222222222222222222222"
+	)
+
+	makeTriple := func(author string) []ReviewInfo {
+		return []ReviewInfo{
+			{ID: 10, Author: author, State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T10:00:00Z"},
+			{ID: 20, Author: author, State: "APPROVED", SubmittedAt: "2026-01-01T10:00:00Z"},
+			{ID: 10, Author: strings.ToUpper(author), State: "APPROVED", SubmittedAt: "2026-01-01T12:00:00+02:00"},
+		}
+	}
+
+	perms := [][3]int{
+		{0, 1, 2},
+		{0, 2, 1},
+		{1, 0, 2},
+		{1, 2, 0},
+		{2, 0, 1},
+		{2, 1, 0},
+	}
+
+	t.Run("external reviewer", func(t *testing.T) {
+		base := makeTriple("alice")
+		for _, p := range perms {
+			reviews := []ReviewInfo{base[p[0]], base[p[1]], base[p[2]]}
+			vetoed, reason := HasExternalChangeRequest(reviews, bot)
+			if !vetoed || !strings.Contains(reason, "unorderable") {
+				t.Errorf("perm %v: got vetoed=%v reason=%q, want vetoed=true containing %q", p, vetoed, reason, "unorderable")
+			}
+			got := CheckRefreshEligibility(EligibilityRequest{
+				ReviewerIdentity: bot,
+				ReviewedBase:     reviewedBase,
+				ReviewedHead:     reviewedHead,
+				Reviews: append([]ReviewInfo{
+					{ID: 99, Author: bot, State: "APPROVED", SubmittedAt: "2026-01-01T11:00:00Z"},
+				}, reviews...),
+			})
+			if got.Approved || !strings.Contains(got.Reason, "unorderable") {
+				t.Errorf("perm %v eligibility: got %+v, want declined containing %q", p, got, "unorderable")
+			}
+		}
+	})
+
+	t.Run("delegated reviewer", func(t *testing.T) {
+		base := makeTriple(bot)
+		for _, p := range perms {
+			reviews := []ReviewInfo{base[p[0]], base[p[1]], base[p[2]]}
+			got := CheckRefreshEligibility(EligibilityRequest{
+				ReviewerIdentity: bot,
+				ReviewedBase:     reviewedBase,
+				ReviewedHead:     reviewedHead,
+				Reviews:          reviews,
+			})
+			if got.Approved || !strings.Contains(got.Reason, "unorderable") {
+				t.Errorf("perm %v: got %+v, want declined containing %q", p, got, "unorderable")
+			}
+		}
+	})
+
+	t.Run("delegated reviewer duplicate id conflicting timestamps", func(t *testing.T) {
+		reviews := []ReviewInfo{
+			{ID: 10, Author: bot, State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T10:00:00Z"},
+			{ID: 20, Author: bot, State: "APPROVED", SubmittedAt: "2026-01-01T12:00:00Z"},
+			{ID: 10, Author: bot, State: "APPROVED", SubmittedAt: "2026-01-01T11:00:00Z"},
+		}
+		got := CheckRefreshEligibility(EligibilityRequest{
+			ReviewerIdentity: bot,
+			ReviewedBase:     reviewedBase,
+			ReviewedHead:     reviewedHead,
+			Reviews:          reviews,
+		})
+		if got.Approved || !strings.Contains(got.Reason, "duplicate") {
+			t.Errorf("got %+v, want declined containing %q", got, "duplicate")
+		}
+	})
 }
