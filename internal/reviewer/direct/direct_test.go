@@ -576,6 +576,75 @@ func TestAPIKeyAndANSIRedaction(t *testing.T) {
 	}
 }
 
+func TestVerdictErrorDoesNotLeakAPIKey(t *testing.T) {
+	const testKey = "example-echo-secret-9001"
+	cases := []struct {
+		name     string
+		content  string
+		wantCode contract.RefusalCode
+	}{
+		{
+			name:     "verdict-field",
+			content:  `{"verdict":"\u001b[31m` + testKey + `\u001b[0m"}`,
+			wantCode: contract.RefusalVerdictInvalid,
+		},
+		{
+			name:     "fence-language",
+			content:  "```\x1b[31m" + testKey + "\n{\"verdict\":\"APPROVE\"}\n```",
+			wantCode: contract.RefusalReviewerMalformed,
+		},
+		{
+			name:     "finding-severity",
+			content:  `{"verdict":"APPROVE","findings":[{"severity":"` + testKey + `","summary":"x"}]}`,
+			wantCode: contract.RefusalVerdictInvalid,
+		},
+		{
+			name:     "earlier-finding-status",
+			content:  `{"verdict":"APPROVE","earlier_findings":[{"status":"` + testKey + `","reference":"r1"}]}`,
+			wantCode: contract.RefusalVerdictInvalid,
+		},
+		{
+			name:     "unknown-json-member",
+			content:  `{"verdict":"APPROVE","` + testKey + `":true}`,
+			wantCode: contract.RefusalReviewerMalformed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encodedContent, err := jsonv2.Marshal(tc.content)
+			if err != nil {
+				t.Fatalf("marshal content: %v", err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` + string(encodedContent) + `}}]}`))
+			}))
+			defer srv.Close()
+
+			r, err := New(config.ReviewerConfig{
+				Kind:      "direct",
+				APIFamily: "openai",
+				BaseURL:   srv.URL,
+				Model:     "test-model",
+				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			}, Options{APIKey: testKey})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			assertRefusalCode(t, err, tc.wantCode)
+
+			msg := err.Error()
+			for _, forbidden := range []string{testKey, "\x1b"} {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("error %q leaked forbidden substring %q", msg, forbidden)
+				}
+			}
+		})
+	}
+}
+
 func TestParseAndValidateVerdict(t *testing.T) {
 	cases := []struct {
 		name     string

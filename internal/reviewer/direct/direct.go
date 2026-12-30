@@ -3,6 +3,7 @@ package direct
 import (
 	"context"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -66,7 +67,10 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 
 // Review runs the direct tool loop inside an os.Root-confined snapshot and
 // returns a validated structured verdict with accumulated usage and files read.
-func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (reviewer.Result, error) {
+func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
+	defer func() {
+		err = scrubRefusal(err, r.apiKey)
+	}()
 	if err := ctx.Err(); err != nil {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 	}
@@ -198,18 +202,36 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (reviewer.R
 	return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerTimeout, fmt.Sprintf("direct reviewer exhausted max_turns (%d)", maxTurns))
 }
 
+func scrubRefusal(err error, apiKey string) error {
+	if err == nil {
+		return nil
+	}
+	if refErr, ok := errors.AsType[*contract.RefusalError](err); ok {
+		var cause error
+		if refErr.Err != nil {
+			cause = errors.New(scrub(refErr.Err.Error(), apiKey))
+		}
+		return &contract.RefusalError{
+			Code:   refErr.Code,
+			Detail: scrub(refErr.Detail, apiKey),
+			Err:    cause,
+		}
+	}
+	return contract.NewRefusal(contract.RefusalReviewerError, scrub(err.Error(), apiKey))
+}
+
 func parseAndValidateVerdict(raw, apiKey string) (contract.Verdict, error) {
 	candidate, err := unwrapSingleJSONFence(raw)
 	if err != nil {
-		return contract.Verdict{}, err
+		return contract.Verdict{}, scrubRefusal(err, apiKey)
 	}
 
 	var v contract.Verdict
 	if err := jsonv2.Unmarshal([]byte(candidate), &v, jsonv2.RejectUnknownMembers(true)); err != nil {
-		return contract.Verdict{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode verdict JSON: "+scrub(err.Error(), apiKey))
+		return contract.Verdict{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode verdict JSON: invalid JSON or unexpected fields")
 	}
 	if err := validateVerdict(v); err != nil {
-		return contract.Verdict{}, err
+		return contract.Verdict{}, scrubRefusal(err, apiKey)
 	}
 	return v, nil
 }
@@ -228,7 +250,7 @@ func unwrapSingleJSONFence(raw string) (string, error) {
 	}
 	lang := strings.TrimSpace(strings.TrimPrefix(trimmed[:nl], "```"))
 	if lang != "" && !strings.EqualFold(lang, "json") {
-		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, fmt.Sprintf("unexpected code fence language %q", lang))
+		return "", contract.NewRefusal(contract.RefusalReviewerMalformed, "unexpected code fence language in verdict output")
 	}
 	rest := trimmed[nl+1:]
 	if !strings.HasSuffix(rest, "```") {
@@ -249,13 +271,13 @@ func unwrapSingleJSONFence(raw string) (string, error) {
 
 func validateVerdict(v contract.Verdict) error {
 	if !contract.IsValidVerdictDecision(v.Verdict) {
-		return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("invalid verdict decision %q", v.Verdict))
+		return contract.NewRefusal(contract.RefusalVerdictInvalid, "invalid verdict decision")
 	}
 
 	hasBlocking := false
 	for i, f := range v.Findings {
 		if !contract.IsValidSeverity(f.Severity) {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].severity %q is invalid", i, f.Severity))
+			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].severity is invalid", i))
 		}
 		if strings.TrimSpace(f.Summary) == "" {
 			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("findings[%d].summary must not be empty", i))
@@ -271,7 +293,7 @@ func validateVerdict(v contract.Verdict) error {
 	hasStillPresent := false
 	for i, ef := range v.EarlierFindings {
 		if !contract.IsValidEarlierFindingStatus(ef.Status) {
-			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("earlier_findings[%d].status %q is invalid", i, ef.Status))
+			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("earlier_findings[%d].status is invalid", i))
 		}
 		if strings.TrimSpace(ef.Reference) == "" {
 			return contract.NewRefusal(contract.RefusalVerdictInvalid, fmt.Sprintf("earlier_findings[%d].reference must not be empty", i))

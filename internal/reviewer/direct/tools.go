@@ -519,9 +519,9 @@ func (t *Toolbox) grepOneFile(
 		if err := ctx.Err(); err != nil {
 			return matches, false, err
 		}
-		line, _, rerr := readBoundedLine(ctx, reader, maxReadLineBytes)
+		line, lineTrunc, rerr := readBoundedLine(ctx, reader, maxGrepFileBytes)
 		bytesSeen += int64(len(line))
-		if bytesSeen > maxGrepFileBytes {
+		if lineTrunc || bytesSeen > maxGrepFileBytes {
 			return matches, false, nil
 		}
 		if rerr != nil && rerr != io.EOF {

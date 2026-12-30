@@ -522,6 +522,31 @@ func TestToolboxGrepCaps(t *testing.T) {
 	}
 }
 
+func TestToolboxGrepMatchPast64KiB(t *testing.T) {
+	dir := t.TempDir()
+	longMatch := strings.Repeat("a", 70000) + "needle70k\n"
+	writeTestFile(t, dir, "longmatch.txt", []byte(longMatch))
+
+	tb, err := NewToolbox(dir)
+	if err != nil {
+		t.Fatalf("NewToolbox: %v", err)
+	}
+	defer func() { _ = tb.Close() }()
+
+	out, err := tb.Execute(context.Background(), "grep", []byte(`{"pattern":"needle70k","path":"longmatch.txt"}`))
+	if err != nil {
+		t.Fatalf("grep longmatch: %v", err)
+	}
+	const prefix = "longmatch.txt:1: "
+	if !strings.HasPrefix(out, prefix) {
+		t.Fatalf("grep longmatch = %q, want prefix %q", out, prefix)
+	}
+	snippet := strings.TrimSuffix(strings.TrimPrefix(out, prefix), "\n")
+	if len(snippet) > maxGrepSnippetBytes {
+		t.Fatalf("grep longmatch snippet len = %d > %d", len(snippet), maxGrepSnippetBytes)
+	}
+}
+
 func TestToolboxFindAndLSCaps(t *testing.T) {
 	dir := t.TempDir()
 	for i := range 5 {
