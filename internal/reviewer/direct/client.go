@@ -22,7 +22,7 @@ import (
 
 const (
 	defaultMaxResponseBytes = int64(4 << 20)
-	defaultAnthropicTokens  = 4096
+	defaultAnthropicTokens  = 8192
 	anthropicVersion        = "2023-06-01"
 	defaultHTTPTimeout      = 5 * time.Minute
 	maxErrorSnippetBytes    = 256
@@ -65,12 +65,13 @@ type Completion struct {
 // Client calls OpenAI-compatible or Anthropic Messages HTTP APIs without
 // following redirects and with strict response-size and redaction guards.
 type Client struct {
-	cfg          config.ReviewerConfig
-	endpoint     string
-	apiKey       string
-	maxRespBytes int64
-	maxTokens    int
-	http         *http.Client
+	cfg               config.ReviewerConfig
+	endpoint          string
+	apiKey            string
+	maxRespBytes      int64
+	maxTokens         int
+	explicitMaxTokens bool
+	http              *http.Client
 }
 
 // NewClient validates cfg.BaseURL and constructs a hardened HTTP wire client.
@@ -97,17 +98,22 @@ func NewClient(cfg config.ReviewerConfig, apiKey string, base *http.Client, maxR
 		maxRespBytes = defaultMaxResponseBytes
 	}
 	if maxTokens <= 0 {
+		maxTokens = cfg.MaxTokens
+	}
+	explicitMaxTokens := maxTokens > 0
+	if maxTokens <= 0 {
 		maxTokens = defaultAnthropicTokens
 	}
 
 	hc := buildHTTPClient(base)
 	return &Client{
-		cfg:          cfg,
-		endpoint:     endpoint,
-		apiKey:       apiKey,
-		maxRespBytes: maxRespBytes,
-		maxTokens:    maxTokens,
-		http:         hc,
+		cfg:               cfg,
+		endpoint:          endpoint,
+		apiKey:            apiKey,
+		maxRespBytes:      maxRespBytes,
+		maxTokens:         maxTokens,
+		explicitMaxTokens: explicitMaxTokens,
+		http:              hc,
 	}, nil
 }
 
@@ -120,22 +126,18 @@ func buildHTTPClient(base *http.Client) *http.Client {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := dt.Clone()
 			cloned.TLSHandshakeTimeout = 10 * time.Second
-			cloned.ResponseHeaderTimeout = 60 * time.Second
+			cloned.ResponseHeaderTimeout = 0
 			cloned.IdleConnTimeout = 90 * time.Second
 			cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 			transport = cloned
 		} else {
 			transport = &http.Transport{
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 60 * time.Second,
-				IdleConnTimeout:       90 * time.Second,
-				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+				TLSHandshakeTimeout: 10 * time.Second,
+				IdleConnTimeout:     90 * time.Second,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 			}
 		}
 		hc.Transport = transport
-	}
-	if hc.Timeout <= 0 {
-		hc.Timeout = defaultHTTPTimeout
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -216,22 +218,31 @@ func resolveAnthropicEndpoint(base *url.URL) string {
 }
 
 // Complete sends one turn to the configured API family.
-func (c *Client) Complete(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string) (Completion, error) {
+func (c *Client) Complete(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
 	if err := ctx.Err(); err != nil {
 		return Completion{}, mapContextErr(ctx, err)
 	}
+	if strings.TrimSpace(effort) == "" {
+		effort = c.cfg.Effort
+	}
 	switch c.cfg.APIFamily {
 	case "openai":
-		return c.completeOpenAI(ctx, systemPrompt, messages, specs, effort)
+		return c.completeOpenAI(ctx, systemPrompt, messages, specs, effort, maxTokens)
 	case "anthropic":
-		return c.completeAnthropic(ctx, systemPrompt, messages, specs, effort)
+		return c.completeAnthropic(ctx, systemPrompt, messages, specs, effort, maxTokens)
 	default:
 		return Completion{}, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("unsupported api_family %q", c.cfg.APIFamily))
 	}
 }
 
 func (c *Client) doPost(ctx context.Context, headers map[string]string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	reqCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, contract.NewRefusal(contract.RefusalReviewerError, "build request: "+scrub(err.Error(), c.apiKey))
 	}
@@ -260,7 +271,16 @@ func (c *Client) doPost(ctx context.Context, headers map[string]string, body []b
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := scrub(strings.TrimSpace(string(data)), c.apiKey)
 		snippet := capToolUTF8(msg, maxErrorSnippetBytes)
-		return nil, contract.NewRefusal(contract.RefusalReviewerError, fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet))
+		code := contract.RefusalReviewerError
+		switch resp.StatusCode {
+		case http.StatusPaymentRequired,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			code = contract.RefusalReviewerUnavailable
+		}
+		return nil, contract.NewRefusal(code, fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet))
 	}
 	return data, nil
 }
@@ -273,7 +293,7 @@ func (c *Client) mapTransportErr(ctx context.Context, action string, err error) 
 		error
 		Timeout() bool
 	}](err); ok && netErr.Timeout() {
-		return contract.NewRefusal(contract.RefusalReviewerTimeout, action+": "+scrub(err.Error(), c.apiKey))
+		return contract.NewRefusal(contract.RefusalReviewerStalled, action+": "+scrub(err.Error(), c.apiKey))
 	}
 	return contract.NewRefusal(contract.RefusalReviewerError, action+": "+scrub(err.Error(), c.apiKey))
 }
@@ -288,7 +308,7 @@ func mapContextErr(ctx context.Context, err error) error {
 	return contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 }
 
-func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string) (Completion, error) {
+func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
 	type oaFuncCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
@@ -309,10 +329,11 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 		Function map[string]any `json:"function"`
 	}
 	type oaReq struct {
-		Model           string      `json:"model"`
-		Messages        []oaMsg     `json:"messages"`
-		Tools           []oaToolDef `json:"tools,omitzero"`
-		ReasoningEffort string      `json:"reasoning_effort,omitzero"`
+		Model               string      `json:"model"`
+		Messages            []oaMsg     `json:"messages"`
+		Tools               []oaToolDef `json:"tools,omitzero"`
+		ReasoningEffort     string      `json:"reasoning_effort,omitzero"`
+		MaxCompletionTokens int         `json:"max_completion_tokens,omitzero"`
 	}
 
 	oaMsgs := make([]oaMsg, 0, len(messages)+1)
@@ -360,11 +381,18 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 		}
 	}
 
+	oaMaxTokens := 0
+	if maxTokens > 0 {
+		oaMaxTokens = maxTokens
+	} else if c.explicitMaxTokens {
+		oaMaxTokens = c.maxTokens
+	}
 	payload, err := jsonv2.Marshal(oaReq{
-		Model:           c.cfg.Model,
-		Messages:        oaMsgs,
-		Tools:           tools,
-		ReasoningEffort: strings.TrimSpace(effort),
+		Model:               c.cfg.Model,
+		Messages:            oaMsgs,
+		Tools:               tools,
+		ReasoningEffort:     strings.TrimSpace(effort),
+		MaxCompletionTokens: oaMaxTokens,
 	})
 	if err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerError, "encode openai request: "+scrub(err.Error(), c.apiKey))
@@ -382,7 +410,8 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	var parsed struct {
 		Model   string `json:"model"`
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content   string       `json:"content"`
 				ToolCalls []oaToolCall `json:"tool_calls"`
 			} `json:"message"`
@@ -400,6 +429,9 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	}
 	if len(parsed.Choices) == 0 {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai response contained no choices")
+	}
+	if parsed.Choices[0].FinishReason == "length" {
+		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "openai completion truncated at token limit")
 	}
 
 	msg := parsed.Choices[0].Message
@@ -430,7 +462,7 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	}, nil
 }
 
-func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string) (Completion, error) {
+func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
 	type anBlock struct {
 		Type      string         `json:"type"`
 		Text      string         `json:"text,omitzero"`
@@ -525,9 +557,13 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 		outCfg = &anOutputConfig{Effort: trimmedEffort}
 	}
 
+	anMaxTokens := c.maxTokens
+	if maxTokens > 0 {
+		anMaxTokens = maxTokens
+	}
 	payload, err := jsonv2.Marshal(anReq{
 		Model:        c.cfg.Model,
-		MaxTokens:    c.maxTokens,
+		MaxTokens:    anMaxTokens,
 		System:       systemPrompt,
 		Messages:     anMsgs,
 		Tools:        tools,
@@ -549,9 +585,10 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 	}
 
 	var parsed struct {
-		Model   string    `json:"model"`
-		Content []anBlock `json:"content"`
-		Usage   struct {
+		Model      string    `json:"model"`
+		StopReason string    `json:"stop_reason"`
+		Content    []anBlock `json:"content"`
+		Usage      struct {
 			InputTokens              int64 `json:"input_tokens"`
 			OutputTokens             int64 `json:"output_tokens"`
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
@@ -560,6 +597,9 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 	}
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode anthropic response: "+scrub(err.Error(), c.apiKey))
+	}
+	if parsed.StopReason == "max_tokens" {
+		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "anthropic completion truncated at max_tokens")
 	}
 
 	textParts := make([]string, 0)

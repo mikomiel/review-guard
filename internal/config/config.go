@@ -28,13 +28,16 @@ const (
 	defaultGitHubRemoteBase  = "https://github.com"
 	defaultDirectMaxTurns    = 20
 	maxDirectTurns           = 100
+	maxReviewerTokens        = 1_000_000
 	defaultMaxDiffBytes      = int64(2 << 20)
 	defaultOrdinaryDiffBytes = int64(512 << 10)
+	defaultOrdinaryMaxFiles  = 25
+	defaultStage1Rejection   = "final"
 	defaultBudgetSeconds     = 600
 	defaultStepTimeoutSec    = 300
 	defaultFallbackMarginSec = 60
 	defaultTimeoutSeconds    = 300
-	defaultFirstProgressSec  = 60
+	defaultFirstProgressSec  = 180
 	defaultIdleTimeoutSec    = 120
 	defaultClassifierThresh  = 0.5
 	defaultClassifierChars   = 16384
@@ -46,6 +49,8 @@ var (
 	envNameRe      = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,127}$`)
 	identityRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(\[bot\])?$`)
 	bareBinaryRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	repoSlugRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
+	effortRe       = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 )
 
 // Config is the validated top-level configuration for review-guard.
@@ -124,6 +129,8 @@ type ReviewerConfig struct {
 	Model     string   `toml:"model"`
 	APIKeyEnv string   `toml:"api_key_env"`
 	MaxTurns  int      `toml:"max_turns"`
+	Effort    string   `toml:"effort"`
+	MaxTokens int      `toml:"max_tokens"`
 	Binary    string   `toml:"binary"`
 	Args      []string `toml:"args"`
 }
@@ -132,6 +139,7 @@ type ReviewerConfig struct {
 type PolicyConfig struct {
 	MaxDiffBytes                *int64   `toml:"max_diff_bytes"`
 	OrdinaryMaxDiffBytes        *int64   `toml:"ordinary_max_diff_bytes"`
+	OrdinaryMaxFiles            *int     `toml:"ordinary_max_files"`
 	BudgetSeconds               *int     `toml:"budget_seconds"`
 	StepTimeoutSeconds          *int     `toml:"step_timeout_seconds"`
 	FallbackMarginSeconds       *int     `toml:"fallback_margin_seconds"`
@@ -142,16 +150,55 @@ type PolicyConfig struct {
 	ProtectedPaths              []string `toml:"protected_paths"`
 	AllowForkReviews            bool     `toml:"allow_fork_reviews"`
 	ForkAllowedReviewers        []string `toml:"fork_allowed_reviewers"`
+	ForkReviewRepositories      []string `toml:"fork_review_repositories"`
+	Stage1Rejection             string   `toml:"stage1_rejection"`
 	DocsForbidden               []string `toml:"docs_forbidden"`
 }
 
-// RoutingConfig maps review tiers and stages to named reviewers.
+// RoutingConfig maps review tiers and stages to named reviewers or fallback chains.
 type RoutingConfig struct {
-	DefaultReviewer     string `toml:"default_reviewer"`
-	TierDocs            string `toml:"tier_docs"`
-	TierOrdinary        string `toml:"tier_ordinary"`
-	TierProtectedStage1 string `toml:"tier_protected_stage1"`
-	TierProtectedStage2 string `toml:"tier_protected_stage2"`
+	DefaultReviewer          string   `toml:"default_reviewer"`
+	TierDocs                 string   `toml:"tier_docs"`
+	TierDocsChain            []string `toml:"tier_docs_chain"`
+	TierOrdinary             string   `toml:"tier_ordinary"`
+	TierOrdinaryChain        []string `toml:"tier_ordinary_chain"`
+	TierProtectedStage1      string   `toml:"tier_protected_stage1"`
+	TierProtectedStage1Chain []string `toml:"tier_protected_stage1_chain"`
+	TierProtectedStage2      string   `toml:"tier_protected_stage2"`
+	TierProtectedStage2Chain []string `toml:"tier_protected_stage2_chain"`
+}
+
+// DocsChain returns a cloned ordered reviewer chain for the docs tier.
+func (rc RoutingConfig) DocsChain() []string {
+	return resolveChain(rc.TierDocsChain, rc.TierDocs, rc.DefaultReviewer)
+}
+
+// OrdinaryChain returns a cloned ordered reviewer chain for the ordinary tier.
+func (rc RoutingConfig) OrdinaryChain() []string {
+	return resolveChain(rc.TierOrdinaryChain, rc.TierOrdinary, rc.DefaultReviewer)
+}
+
+// ProtectedStage1Chain returns a cloned ordered reviewer chain for protected stage 1.
+func (rc RoutingConfig) ProtectedStage1Chain() []string {
+	return resolveChain(rc.TierProtectedStage1Chain, rc.TierProtectedStage1, rc.DefaultReviewer)
+}
+
+// ProtectedStage2Chain returns a cloned ordered reviewer chain for protected stage 2.
+func (rc RoutingConfig) ProtectedStage2Chain() []string {
+	return resolveChain(rc.TierProtectedStage2Chain, rc.TierProtectedStage2, rc.DefaultReviewer)
+}
+
+func resolveChain(chain []string, single, fallback string) []string {
+	if len(chain) > 0 {
+		return slices.Clone(chain)
+	}
+	if single != "" {
+		return []string{single}
+	}
+	if fallback != "" {
+		return []string{fallback}
+	}
+	return nil
 }
 
 // ClassifierConfig configures optional escalation classification.
@@ -455,6 +502,12 @@ func (c *Config) validateReviewers() error {
 
 func (r *ReviewerConfig) validate(name string) error {
 	prefix := "reviewers." + name
+	if r.Effort != "" && !effortRe.MatchString(r.Effort) {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.effort %q must match %s", prefix, r.Effort, effortRe.String()))
+	}
+	if r.MaxTokens < 0 || r.MaxTokens > maxReviewerTokens {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.max_tokens must be between 0 and %d", prefix, maxReviewerTokens))
+	}
 	switch r.Kind {
 	case "direct":
 		if r.APIFamily != "openai" && r.APIFamily != "anthropic" {
@@ -506,6 +559,9 @@ func (p *PolicyConfig) validate() error {
 	if err := requirePositiveInt64IfSet(p.OrdinaryMaxDiffBytes, "policy.ordinary_max_diff_bytes"); err != nil {
 		return err
 	}
+	if err := requirePositiveIntIfSet(p.OrdinaryMaxFiles, "policy.ordinary_max_files"); err != nil {
+		return err
+	}
 	if err := requirePositiveIntIfSet(p.BudgetSeconds, "policy.budget_seconds"); err != nil {
 		return err
 	}
@@ -532,6 +588,22 @@ func (p *PolicyConfig) validate() error {
 	if p.OrdinaryMaxDiffBytes == nil {
 		v := min(defaultOrdinaryDiffBytes, *p.MaxDiffBytes)
 		p.OrdinaryMaxDiffBytes = &v
+	}
+	if p.OrdinaryMaxFiles == nil {
+		v := defaultOrdinaryMaxFiles
+		p.OrdinaryMaxFiles = &v
+	}
+	switch p.Stage1Rejection {
+	case "":
+		p.Stage1Rejection = defaultStage1Rejection
+	case "final", "confirm", "confirm_single_important":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("policy.stage1_rejection %q is invalid", p.Stage1Rejection))
+	}
+	for i, repo := range p.ForkReviewRepositories {
+		if err := validateRepoSlug(repo, fmt.Sprintf("policy.fork_review_repositories[%d]", i)); err != nil {
+			return err
+		}
 	}
 	if p.BudgetSeconds == nil {
 		v := defaultBudgetSeconds
@@ -580,24 +652,47 @@ func (p *PolicyConfig) validate() error {
 }
 
 func (c *Config) validateRoutingAndPolicyRefs() error {
-	routeRefs := []struct {
-		field string
-		name  string
+	if c.Routing.DefaultReviewer != "" {
+		if _, ok := c.Reviewers[c.Routing.DefaultReviewer]; !ok {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("routing.default_reviewer references unknown reviewer %q", c.Routing.DefaultReviewer))
+		}
+	}
+
+	tiers := []struct {
+		field      string
+		single     string
+		chainField string
+		chain      []string
 	}{
-		{"routing.default_reviewer", c.Routing.DefaultReviewer},
-		{"routing.tier_docs", c.Routing.TierDocs},
-		{"routing.tier_ordinary", c.Routing.TierOrdinary},
-		{"routing.tier_protected_stage1", c.Routing.TierProtectedStage1},
-		{"routing.tier_protected_stage2", c.Routing.TierProtectedStage2},
+		{"routing.tier_docs", c.Routing.TierDocs, "routing.tier_docs_chain", c.Routing.TierDocsChain},
+		{"routing.tier_ordinary", c.Routing.TierOrdinary, "routing.tier_ordinary_chain", c.Routing.TierOrdinaryChain},
+		{"routing.tier_protected_stage1", c.Routing.TierProtectedStage1, "routing.tier_protected_stage1_chain", c.Routing.TierProtectedStage1Chain},
+		{"routing.tier_protected_stage2", c.Routing.TierProtectedStage2, "routing.tier_protected_stage2_chain", c.Routing.TierProtectedStage2Chain},
 	}
-	for _, ref := range routeRefs {
-		if ref.name == "" {
-			continue
+	for _, tier := range tiers {
+		if tier.single != "" && tier.chain != nil {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s and %s cannot both be set", tier.field, tier.chainField))
 		}
-		if _, ok := c.Reviewers[ref.name]; !ok {
-			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s references unknown reviewer %q", ref.field, ref.name))
+		if tier.single != "" {
+			if _, ok := c.Reviewers[tier.single]; !ok {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s references unknown reviewer %q", tier.field, tier.single))
+			}
+		}
+		seen := make(map[string]bool, len(tier.chain))
+		for i, name := range tier.chain {
+			if strings.TrimSpace(name) == "" {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s[%d] must not be empty", tier.chainField, i))
+			}
+			if _, ok := c.Reviewers[name]; !ok {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s[%d] references unknown reviewer %q", tier.chainField, i, name))
+			}
+			if seen[name] {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s[%d] duplicates reviewer %q", tier.chainField, i, name))
+			}
+			seen[name] = true
 		}
 	}
+
 	for i, name := range c.Policy.ForkAllowedReviewers {
 		if _, ok := c.Reviewers[name]; !ok {
 			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("policy.fork_allowed_reviewers[%d] references unknown reviewer %q", i, name))
@@ -609,12 +704,21 @@ func (c *Config) validateRoutingAndPolicyRefs() error {
 		}
 	}
 
-	effectiveDocs := c.Routing.TierDocs
-	if effectiveDocs == "" {
-		effectiveDocs = c.Routing.DefaultReviewer
+	for _, name := range c.Routing.DocsChain() {
+		if slices.Contains(c.Policy.DocsForbidden, name) {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("docs tier reviewer %q is listed in policy.docs_forbidden", name))
+		}
 	}
-	if effectiveDocs != "" && slices.Contains(c.Policy.DocsForbidden, effectiveDocs) {
-		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("docs tier reviewer %q is listed in policy.docs_forbidden", effectiveDocs))
+	return nil
+}
+
+func validateRepoSlug(repo, field string) error {
+	if repo == "" || strings.Contains(repo, "..") || !repoSlugRe.MatchString(repo) {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s %q must be owner/name without spaces, control characters, or '..'", field, repo))
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	if name == "." {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s %q must be owner/name", field, repo))
 	}
 	return nil
 }

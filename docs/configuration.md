@@ -39,12 +39,10 @@
 | --- | --- |
 | `[forge.github]` | **Implemented (M1)** |
 | `[forge.forgejo]` | Schema validated now; Forgejo adapter **planned for M4** |
-| `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`) |
-| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | Schema validated now; CLI adapters **planned for M2** |
-| `[routing]` (`default_reviewer`) | **Implemented (M1)** |
-| `[routing]` (`tier_*`) | Schema validated now; multi-tier routing **planned for M4** |
-| `[policy]` (diff limits, timeouts, `allow_fork_reviews`, `fork_allowed_reviewers`) | **Implemented (M1)** |
-| `[policy]` (`docs_paths`, `protected_paths`, `docs_forbidden`) | `docs_forbidden` validated at parse time; tier enforcement **planned for M4** |
+| `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
+| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | Schema validated now; CLI adapters **planned for M2.2** |
+| `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
+| `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
 | `[stop_rule]` | Schema validated now; stop-rule enforcement **planned for M4** |
 | `[triggers]` | Schema validated now; webhook/poller listeners **planned for M3** |
@@ -84,7 +82,7 @@ Schema validation runs when enabled (or when any Forgejo field is set with
 At least one reviewer is required. Names must match `^[a-z0-9][a-z0-9_-]{0,63}$`
 and be unique case-insensitively.
 
-### `kind = "direct"` *(implemented in M1)*
+### `kind = "direct"` *(implemented in M1; `effort` and `max_tokens` added in M2.1)*
 
 | Key | Default | Rules |
 | --- | --- | --- |
@@ -94,12 +92,14 @@ and be unique case-insensitively.
 | `model` | required | Non-empty model identifier. |
 | `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. |
 | `max_turns` | `20` | Integer in `1..100`. |
+| `effort` | `""` | Optional provider-specific lowercase effort token matching `^[a-z0-9_-]{1,32}$` (for example `low`, `medium`, `high`, `xhigh`, or `max`). Passed through to the provider without assuming cost differences between aliased levels. |
+| `max_tokens` | `0` | Optional token cap: `0` (use backend default; Anthropic defaults to `8192`) or `1..1000000`. Sent as `max_completion_tokens` on OpenAI requests only when explicitly configured. |
 
 `binary` is rejected for `kind = "direct"`.
 
-### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(planned for M2)*
+### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(planned for M2.2)*
 
-Validated statically now, rejected by `review-guard review` in M1:
+Validated statically now; rejected by `review-guard review` (skipped as `REVIEWER_UNAVAILABLE` during fallback chains) until M2.2:
 
 | Key | Rules |
 | --- | --- |
@@ -109,33 +109,39 @@ Validated statically now, rejected by `review-guard review` in M1:
 ## `[routing]`
 
 Every non-empty reviewer name referenced in `[routing]` must exist in
-`[reviewers]`.
+`[reviewers]`. Setting both a single tier key and its corresponding `*_chain`
+key simultaneously returns `CONFIG_INVALID`. Chains reject empty, unknown, or
+duplicate entries. When resolving an effective chain, `review-guard` checks
+`tier_*_chain`, then the single `tier_*` key, then `[default_reviewer]`.
 
 | Key | Status |
 | --- | --- |
-| `default_reviewer` | **Implemented (M1)** — used by `review-guard review` when `--reviewer` is omitted. |
-| `tier_docs` | Validated now; tier routing **planned for M4**. |
-| `tier_ordinary` | Validated now; tier routing **planned for M4**. |
-| `tier_protected_stage1` | Validated now; tier routing **planned for M4**. |
-| `tier_protected_stage2` | Validated now; tier routing **planned for M4**. |
+| `default_reviewer` | **Implemented (M1)** — fallback reviewer when a tier key/chain is unset. |
+| `tier_docs` / `tier_docs_chain` | **Implemented (M2.1)** — docs-only PRs. Every reviewer in the effective chain is checked against `policy.docs_forbidden`. |
+| `tier_ordinary` / `tier_ordinary_chain` | **Implemented (M2.1)** — standard PRs within ordinary diff/file limits. |
+| `tier_protected_stage1` / `tier_protected_stage1_chain` | **Implemented (M2.1)** — first stage for protected, oversized, or high-file-count PRs. |
+| `tier_protected_stage2` / `tier_protected_stage2_chain` | **Implemented (M2.1)** — second stage for escalated protected PRs. |
 
 ## `[policy]`
 
 | Key | Default | Constraints |
 | --- | --- | --- |
 | `max_diff_bytes` | `2097152` (`2 MiB`) | Positive integer. Enforced by `verify` and `review`. |
-| `ordinary_max_diff_bytes` | `min(524288, max_diff_bytes)` | Positive integer, `<= max_diff_bytes`. |
-| `budget_seconds` | `600` | Positive integer (`>= 2` when `fallback_margin_seconds` is omitted). |
-| `step_timeout_seconds` | `min(300, budget_seconds)` | Positive integer, `<= budget_seconds`. |
-| `fallback_margin_seconds` | `min(60, budget_seconds - 1)` | Positive integer, `< budget_seconds`. |
-| `timeout_seconds` | `300` | Positive integer. Wired into `review` reviewer timeout. |
-| `first_progress_timeout_seconds` | `min(60, timeout_seconds)` | Positive integer, `<= timeout_seconds`. |
-| `idle_timeout_seconds` | `min(120, timeout_seconds)` | Positive integer, `<= timeout_seconds`. |
-| `allow_fork_reviews` | `false` | When `false`, fork PRs fail closed with `FORK_HEAD`. |
-| `fork_allowed_reviewers` | `[]` | Every entry must exist in `[reviewers]`. Even when `allow_fork_reviews = true`, fork PRs fail closed with `FORK_REVIEWER_REFUSED` if this list is empty or does not include the active reviewer. |
-| `docs_paths` | `[]` | Path globs *(multi-tier routing planned for M4)*. |
-| `protected_paths` | `[]` | Path globs *(multi-tier routing planned for M4)*. |
-| `docs_forbidden` | `[]` | Every entry must exist in `[reviewers]`. Parse fails with `CONFIG_INVALID` if the effective docs reviewer (`routing.tier_docs`, or `routing.default_reviewer` when `tier_docs` is empty) appears in this list. |
+| `ordinary_max_diff_bytes` | `min(524288, max_diff_bytes)` | Positive integer, `<= max_diff_bytes`. Exceeding this classifies the PR as `tier_protected` (`oversized_diff`). |
+| `ordinary_max_files` | `25` | Positive integer when set. Exceeding this classifies the PR as `tier_protected` (`too_many_files`). |
+| `budget_seconds` | `600` | Positive integer (`>= 2` when `fallback_margin_seconds` is omitted). Shared monotonic budget across routing attempts and stages. |
+| `step_timeout_seconds` | `min(300, budget_seconds)` | Positive integer, `<= budget_seconds`. Hard per-step timeout (`REVIEWER_TIMEOUT`). |
+| `fallback_margin_seconds` | `min(60, budget_seconds - 1)` | Positive integer, `< budget_seconds`. Minimum remaining budget required before starting a fallback attempt or Stage 2 step. |
+| `timeout_seconds` | `300` | Positive integer. Clamps default `first_progress_timeout_seconds` and `idle_timeout_seconds`. |
+| `first_progress_timeout_seconds` | `min(180, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if no forward progress arrives before deadline. *(Note: `examples/review-guard.toml` explicitly sets `60` while the schema default is `180`.)* |
+| `idle_timeout_seconds` | `min(120, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if silent past deadline after first progress. |
+| `allow_fork_reviews` | `false` | When `false`, fork PRs fail closed with `FORK_HEAD`. Deleted/unavailable fork source repos also fail closed with `FORK_HEAD`. |
+| `fork_review_repositories` | `[]` | Optional list of allowed `owner/name` repositories for fork PRs (no spaces, control chars, or `..`). When non-empty, unlisted repos fail closed with `FORK_HEAD`. |
+| `fork_allowed_reviewers` | `[]` | Every entry must exist in `[reviewers]`. Even when `allow_fork_reviews = true`, fork PRs fail closed with `FORK_REVIEWER_REFUSED` if this list is empty or leaves no allowed reviewer in the active chain. |
+| `stage1_rejection` | `"final"` | `""`, `"final"`, `"confirm"`, or `"confirm_single_important"`. Controls whether a Stage 1 `REQUEST_CHANGES` verdict short-circuits or escalates to Stage 2 with fenced `stage1-findings`. When pairing a faster Stage 1 model with a stronger Stage 2 model, `"confirm"` is recommended to catch false-positive rejections; `"final"` and single-stage setups remain supported. |
+| `docs_paths` | `[]` | Pure-Go slash-path globs (`*`, `?`, `**`). When all changed paths match and no protected/size/file-count rule triggers, classifies as `tier_docs` (`docs_only`). |
+| `protected_paths` | `[]` | Pure-Go slash-path globs (`*`, `?`, `**`). Any match classifies as `tier_protected` (`protected_path`). |
+| `docs_forbidden` | `[]` | Every entry must exist in `[reviewers]`. Parse fails with `CONFIG_INVALID` (and runtime routing refuses) if any reviewer in the effective `tier_docs` chain appears in this list. |
 
 ## `[classifier]` *(planned for M4)*
 

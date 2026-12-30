@@ -501,6 +501,11 @@ func TestReviewForkReviewerRefused(t *testing.T) {
 		t.Fatalf("write key file: %v", err)
 	}
 
+	tarballBytes := buildSmokeTarball(t, map[string]string{
+		"repo/app.go": "package app\n\nfunc Fork() int { return 1 }\n",
+	})
+	sampleDiff := "diff --git a/app.go b/app.go\n--- /dev/null\n+++ b/app.go\n@@ -0,0 +1,3 @@\n+package app\n+\n+func Fork() int { return 1 }\n"
+
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeResp := func(status int, v any) {
 			data, _ := json.Marshal(v, json.Deterministic(true))
@@ -541,6 +546,26 @@ func TestReviewForkReviewerRefused(t *testing.T) {
 				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]any{"full_name": repo, "fork": false}},
 				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]any{"full_name": forkRepo, "fork": true}},
 			})
+		case fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, prNumber):
+			writeResp(http.StatusOK, []any{})
+		case fmt.Sprintf("/repos/%s/compare/%s...%s", repo, baseSHA, headSHA):
+			if r.Header.Get("Accept") == "application/vnd.github.diff" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(sampleDiff))
+				return
+			}
+			writeResp(http.StatusOK, map[string]any{
+				"status":            "ahead",
+				"total_commits":     1,
+				"base_commit":       map[string]string{"sha": baseSHA},
+				"merge_base_commit": map[string]string{"sha": baseSHA},
+				"commits":           []map[string]string{{"sha": headSHA}},
+				"files":             []map[string]string{{"filename": "app.go"}},
+			})
+		case fmt.Sprintf("/repos/%s/tarball/%s", repo, headSHA):
+			w.Header().Set("Content-Type", "application/gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarballBytes)
 		default:
 			t.Errorf("unexpected github request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -611,6 +636,255 @@ default_reviewer = "primary"
 	}
 	if got := llmCalls.Load(); got != 0 {
 		t.Fatalf("expected OpenAI backend not called, got %d calls", got)
+	}
+}
+
+func TestReviewTieredFallback(t *testing.T) {
+	smokeBin := resolveSmokeBinary(t)
+	const (
+		repo        = "example-org/example-repo"
+		prNumber    = 11
+		baseSHA     = "1111111111111111111111111111111111111111"
+		headSHA     = "2222222222222222222222222222222222222222"
+		botIdentity = "my-reviewer[bot]"
+		primaryEnv  = "REVIEW_GUARD_TIER_PRIMARY_KEY"
+		secondEnv   = "REVIEW_GUARD_TIER_SECOND_KEY"
+	)
+
+	installToken := "test-tier-install-" + "tok-01"
+	primaryKey := "test-tier-primary-" + "key-01"
+	secondKey := "test-tier-second-" + "key-02"
+	t.Setenv(primaryEnv, primaryKey)
+	t.Setenv(secondEnv, secondKey)
+
+	dir := t.TempDir()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	keyPath := filepath.Join(dir, "tier-app-key.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	tarballBytes := buildSmokeTarball(t, map[string]string{
+		"repo/app.go": "package app\n\nfunc Value() int { return 42 }\n",
+	})
+	sampleDiff := "diff --git a/app.go b/app.go\n--- /dev/null\n+++ b/app.go\n@@ -0,0 +1,3 @@\n+package app\n+\n+func Value() int { return 42 }\n"
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":   123,
+				"slug": "my-reviewer",
+				"permissions": map[string]string{
+					"checks":        "read",
+					"contents":      "read",
+					"issues":        "write",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case "/app/installations/456/access_tokens":
+			var req struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       installToken,
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": req.Permissions,
+			})
+		case fmt.Sprintf("/repos/%s/pulls/%d", repo, prNumber):
+			writeResp(http.StatusOK, map[string]any{
+				"number": prNumber,
+				"state":  "open",
+				"title":  "Fallback test PR",
+				"body":   "Exercises primary to secondary fallback",
+				"user":   map[string]string{"login": "contributor"},
+				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+			})
+		case fmt.Sprintf("/repos/%s/issues/%d/comments", repo, prNumber):
+			writeResp(http.StatusOK, []any{})
+		case fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, prNumber):
+			if r.Method == http.MethodGet {
+				writeResp(http.StatusOK, []any{})
+				return
+			}
+			if r.Method == http.MethodPost {
+				writeResp(http.StatusOK, map[string]any{
+					"id":       902,
+					"html_url": "https://github.com/" + repo + "/pull/11#pullrequestreview-902",
+					"state":    "APPROVED",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case fmt.Sprintf("/repos/%s/compare/%s...%s", repo, baseSHA, headSHA):
+			if r.Header.Get("Accept") == "application/vnd.github.diff" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(sampleDiff))
+				return
+			}
+			writeResp(http.StatusOK, map[string]any{
+				"status":            "ahead",
+				"total_commits":     1,
+				"base_commit":       map[string]string{"sha": baseSHA},
+				"merge_base_commit": map[string]string{"sha": baseSHA},
+				"commits":           []map[string]string{{"sha": headSHA}},
+				"files":             []map[string]string{{"filename": "app.go"}},
+			})
+		case fmt.Sprintf("/repos/%s/tarball/%s", repo, headSHA):
+			w.Header().Set("Content-Type", "application/gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarballBytes)
+		default:
+			t.Errorf("unexpected github request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var primaryCalls atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"message":"quota exhausted"}}`))
+	}))
+	defer primarySrv.Close()
+
+	var secondaryTurn atomic.Int32
+	secondarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected secondary path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+secondKey {
+			t.Errorf("unexpected secondary Authorization header")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch secondaryTurn.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-secondary-2026",
+				"choices": [{
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call_read_1",
+							"type": "function",
+							"function": {"name": "read", "arguments": "{\"path\":\"repository/app.go\"}"}
+						}]
+					}
+				}],
+				"usage": {"prompt_tokens": 50, "completion_tokens": 15}
+			}`))
+		case 2:
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-secondary-2026",
+				"choices": [{
+					"message": {
+						"role": "assistant",
+						"content": "{\"verdict\":\"APPROVE\",\"verdict_basis\":\"looks good\"}"
+					}
+				}],
+				"usage": {"prompt_tokens": 70, "completion_tokens": 20}
+			}`))
+		default:
+			t.Errorf("unexpected extra secondary turn")
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer secondarySrv.Close()
+
+	cfgPath := filepath.Join(dir, "tiered.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = %q
+private_key_file = %q
+api_base_url = %q
+git_remote_base = %q
+
+[policy]
+budget_seconds = 120
+step_timeout_seconds = 60
+fallback_margin_seconds = 5
+first_progress_timeout_seconds = 30
+idle_timeout_seconds = 30
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-primary-2026"
+api_key_env = %q
+
+[reviewers.secondary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-secondary-2026"
+api_key_env = %q
+
+[routing]
+default_reviewer = "primary"
+tier_ordinary_chain = ["primary", "secondary"]
+`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, primarySrv.URL, primaryEnv, secondarySrv.URL, secondEnv)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runSmokeCLI(t, smokeBin, []string{
+		"review",
+		"--config", cfgPath,
+		"--repository", repo,
+		"--pull-request", fmt.Sprintf("%d", prNumber),
+		"--post", "review",
+	}, &stdout, &stderr)
+	if code != contract.ExitOK {
+		t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var res contract.ReviewResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal review JSON: %v", err)
+	}
+	if !res.OK || res.Posted == nil || res.Posted.Event != "APPROVED" {
+		t.Fatalf("unexpected review result: %+v", res)
+	}
+	if res.PrimaryReviewer != "primary" || res.PrimaryRefusal != contract.RefusalReviewerUnavailable {
+		t.Fatalf("unexpected primary fallback fields: primary=%q refusal=%q", res.PrimaryReviewer, res.PrimaryRefusal)
+	}
+	if res.ReviewerUsed != "secondary" || res.ReviewerModel != "gpt-secondary-2026" {
+		t.Fatalf("unexpected reviewer used/model: %q / %q", res.ReviewerUsed, res.ReviewerModel)
+	}
+	if len(res.FallbackAttempts) != 1 || res.FallbackAttempts[0].Reviewer != "primary" || res.FallbackAttempts[0].Code != contract.RefusalReviewerUnavailable {
+		t.Fatalf("unexpected fallback_attempts: %+v", res.FallbackAttempts)
+	}
+	if primaryCalls.Load() != 1 || secondaryTurn.Load() != 2 {
+		t.Fatalf("unexpected call counts: primary=%d secondary=%d", primaryCalls.Load(), secondaryTurn.Load())
+	}
+	if res.Verdict == nil || len(res.Verdict.FilesRead) == 0 || res.Verdict.FilesRead[0].Path != "repository/app.go" {
+		t.Fatalf("expected files_read to contain repository/app.go, got %+v", res.Verdict)
 	}
 }
 

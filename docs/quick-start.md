@@ -182,7 +182,7 @@ Other supported flags on `review`:
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Unexpected error (for example I/O failure or canceled context). |
-| `2` | Deterministic refusal (invalid flags, config error, `IDENTITY_IS_AUTHOR`, `REVIEW_EXISTS`, `HEAD_MOVED`, `VERDICT_INCOMPLETE`, missing `git` in `doctor`, etc.). |
+| `1` | Unexpected error (for example I/O failure or context canceled before command start). |
+| `2` | Deterministic refusal (invalid flags, config error, `IDENTITY_IS_AUTHOR`, `REVIEW_EXISTS`, `HEAD_MOVED`, `VERDICT_INCOMPLETE`, `CANCELLED` during command execution, missing `git` in `doctor`, etc.). |
 
-See the [CLI reference](cli.md) for all flags and all 45 refusal codes.
+See the [CLI reference](cli.md) for all flags and all 46 refusal codes.

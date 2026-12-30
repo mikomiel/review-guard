@@ -15,6 +15,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/routing"
 )
 
 const (
@@ -38,6 +39,7 @@ type doctorReport struct {
 	GitAvailable  bool                            `json:"git_available"`
 	GitVersion    string                          `json:"git_version,omitzero"`
 	Probe         *github.ProbeResult             `json:"probe,omitzero"`
+	Warnings      []string                        `json:"warnings,omitzero"`
 	RefusalCode   contract.RefusalCode            `json:"refusal_code,omitzero"`
 	RefusalDetail string                          `json:"refusal_detail,omitzero"`
 }
@@ -130,6 +132,7 @@ func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *do
 		return err
 	}
 	report.ConfigValid = true
+	report.Warnings = routing.SingleProviderWarnings(cfg)
 
 	ghCfg := cfg.Forge.GitHub
 	report.GitHubEnabled = (ghCfg.Enabled == nil || *ghCfg.Enabled) && ghCfg.AppID > 0

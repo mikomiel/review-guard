@@ -31,7 +31,7 @@ type Options struct {
 	HTTPClient *http.Client
 	// MaxResponseBytes overrides the default 4 MiB upstream response cap when positive.
 	MaxResponseBytes int64
-	// MaxTokens overrides the default Anthropic max_tokens (4096) when positive.
+	// MaxTokens overrides cfg.MaxTokens and default Anthropic max_tokens (8192) when positive.
 	MaxTokens int
 }
 
@@ -83,6 +83,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 	if req.MaxTurns < 0 {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalArgumentInvalid, "max_turns must not be negative")
 	}
+	if req.MaxTokens < 0 {
+		return reviewer.Result{}, contract.NewRefusal(contract.RefusalArgumentInvalid, "max_tokens must not be negative")
+	}
 	if req.Timeout < 0 {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalArgumentInvalid, "timeout must not be negative")
 	}
@@ -113,6 +116,11 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		systemPrompt = defaultSystemPrompt
 	}
 
+	effort := req.Effort
+	if effort == "" {
+		effort = r.cfg.Effort
+	}
+
 	specs := tb.Specs()
 	messages := []Message{{Role: "user", Text: req.UserPrompt}}
 	var usage contract.Usage
@@ -127,12 +135,18 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "reviewer timed out")
 		}
 
-		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, req.Effort)
+		if req.OnTurnStart != nil {
+			req.OnTurnStart()
+		}
+		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
 		if cerr != nil {
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
 			return reviewer.Result{}, cerr
+		}
+		if req.OnProgress != nil {
+			req.OnProgress()
 		}
 		if comp.Model != "" {
 			modelUsed = comp.Model
@@ -182,6 +196,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 				if runCtx.Err() != nil {
 					return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "reviewer timed out")
 				}
+				if req.OnProgress != nil {
+					req.OnProgress()
+				}
 				messages = append(messages, Message{
 					Role:       "tool",
 					ToolCallID: tc.ID,
@@ -190,6 +207,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 					IsError:    true,
 				})
 				continue
+			}
+			if req.OnProgress != nil {
+				req.OnProgress()
 			}
 			messages = append(messages, Message{
 				Role:       "tool",

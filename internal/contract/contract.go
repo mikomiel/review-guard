@@ -59,6 +59,7 @@ const (
 	RefusalReviewerTimeout        RefusalCode = "REVIEWER_TIMEOUT"
 	RefusalReviewerMalformed      RefusalCode = "REVIEWER_MALFORMED"
 	RefusalReviewerOutputOverflow RefusalCode = "REVIEWER_OUTPUT_OVERFLOW"
+	RefusalReviewerTruncated      RefusalCode = "REVIEWER_TRUNCATED"
 	RefusalVerdictMissing         RefusalCode = "VERDICT_MISSING"
 	RefusalVerdictAmbiguous       RefusalCode = "VERDICT_AMBIGUOUS"
 	RefusalVerdictNotTerminal     RefusalCode = "VERDICT_NOT_TERMINAL"
@@ -109,6 +110,7 @@ func IsValidRefusalCode(code RefusalCode) bool {
 		RefusalReviewerTimeout,
 		RefusalReviewerMalformed,
 		RefusalReviewerOutputOverflow,
+		RefusalReviewerTruncated,
 		RefusalVerdictMissing,
 		RefusalVerdictAmbiguous,
 		RefusalVerdictNotTerminal,
@@ -130,7 +132,8 @@ func IsRetryableReviewerRefusal(code RefusalCode) bool {
 	case RefusalReviewerError,
 		RefusalReviewerUnavailable,
 		RefusalReviewerStalled,
-		RefusalReviewerNotStarted:
+		RefusalReviewerNotStarted,
+		RefusalReviewerTruncated:
 		return true
 	default:
 		return false
@@ -344,6 +347,9 @@ type ReviewResult struct {
 	Tier             string              `json:"tier,omitzero"`
 	TierReason       string              `json:"tier_reason,omitzero"`
 	Stage            string              `json:"stage,omitzero"`
+	Stage1Reviewer   string              `json:"stage1_reviewer,omitzero"`
+	Stage1Model      string              `json:"stage1_model,omitzero"`
+	Stage1Verdict    string              `json:"stage1_verdict,omitzero"`
 	ReviewerUsed     string              `json:"reviewer_used,omitzero"`
 	ReviewerModel    string              `json:"reviewer_model,omitzero"`
 	PrimaryReviewer  string              `json:"primary_reviewer,omitzero"`
