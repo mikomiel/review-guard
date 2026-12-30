@@ -47,17 +47,24 @@ jobs:
             echo "invalid fuzztime: $FUZZTIME" >&2
             exit 1
           fi
+          pkgs=$(go list ./...)
           found=0
           status=0
           while IFS= read -r pkg; do
-            targets=$(go test -list '^Fuzz' "$pkg" | grep -E '^Fuzz[A-Za-z0-9_]*$' || true)
+            [ -n "$pkg" ] || continue
+            listing=$(go test -list '^Fuzz' "$pkg")
+            grep_rc=0
+            targets=$(grep -E '^Fuzz[A-Za-z0-9_]*$' <<< "$listing") || grep_rc=$?
+            if [ "$grep_rc" -gt 1 ]; then
+              exit "$grep_rc"
+            fi
             while IFS= read -r target; do
               [ -n "$target" ] || continue
               found=1
               echo "Fuzzing $pkg $target for $FUZZTIME"
               go test -run '^$' -fuzz "^${target}$" -fuzztime "$FUZZTIME" "$pkg" || status=1
             done <<< "$targets"
-          done < <(go list ./...)
+          done <<< "$pkgs"
           if [ "$found" -eq 0 ]; then
             echo "No Fuzz* targets found."
           fi
