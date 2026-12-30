@@ -646,7 +646,18 @@ func extractTarGz(
 		if single == "" || single == "." || single == ".." || strings.ContainsAny(single, "/\\\x00") || hasWindowsDrivePrefix(single) {
 			return contract.NewRefusal(contract.RefusalArgumentInvalid, "unsafe top-level tarball directory name")
 		}
-		singlePath := filepath.Join(stageDir, filepath.FromSlash(single))
+		absStage, err := filepath.Abs(stageDir)
+		if err != nil {
+			return fmt.Errorf("resolve repository staging dir: %w", err)
+		}
+		singlePath := filepath.Join(absStage, filepath.FromSlash(single))
+		prefix := absStage
+		if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+			prefix += string(os.PathSeparator)
+		}
+		if !strings.HasPrefix(singlePath, prefix) {
+			return contract.NewRefusal(contract.RefusalArgumentInvalid, "unsafe top-level tarball directory name")
+		}
 		if err := os.Rename(singlePath, repoDir); err != nil {
 			return fmt.Errorf("promote stripped repository root: %w", err)
 		}
@@ -672,6 +683,18 @@ func copyTarFile(
 	maxRemaining int64,
 ) (written int64, retErr error) {
 	rel := filepath.FromSlash(norm)
+	absBase, err := filepath.Abs(root.Name())
+	if err != nil {
+		return 0, fmt.Errorf("resolve snapshot root dir: %w", err)
+	}
+	target := filepath.Join(absBase, rel)
+	prefix := absBase
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	if !strings.HasPrefix(target, prefix) {
+		return 0, contract.NewRefusal(contract.RefusalArgumentInvalid, "unsafe tarball file path")
+	}
 	f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return 0, contract.WrapRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("create tarball file %q", norm), err)
@@ -732,6 +755,14 @@ func ensureDirPath(
 	seenExplicitDirs map[string]struct{},
 	implicitDirs map[string]struct{},
 ) error {
+	absBase, err := filepath.Abs(root.Name())
+	if err != nil {
+		return fmt.Errorf("resolve snapshot root dir: %w", err)
+	}
+	prefix := absBase
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
 	parts := strings.Split(norm, "/")
 	cur := ""
 	for _, part := range parts {
@@ -749,7 +780,12 @@ func ensureDirPath(
 		if _, exists := implicitDirs[cur]; exists {
 			continue
 		}
-		if err := root.Mkdir(filepath.FromSlash(cur), 0o700); err != nil {
+		rel := filepath.FromSlash(cur)
+		target := filepath.Join(absBase, rel)
+		if !strings.HasPrefix(target, prefix) {
+			return contract.NewRefusal(contract.RefusalArgumentInvalid, "unsafe tarball directory path")
+		}
+		if err := root.Mkdir(rel, 0o700); err != nil {
 			return contract.WrapRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("create tarball directory %q", cur), err)
 		}
 		implicitDirs[cur] = struct{}{}

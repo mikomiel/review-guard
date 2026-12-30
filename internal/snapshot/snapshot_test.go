@@ -756,6 +756,30 @@ func TestBuildTarballEmptyArchiveAndDotPrefix(t *testing.T) {
 	}
 }
 
+func TestBuildTarballAllowsDoubleDotsInsideSegment(t *testing.T) {
+	t.Parallel()
+
+	raw := makeTarGz(t, []tarEntry{
+		{name: "repo/dir..name/foo..bar.txt", body: "dots"},
+	})
+	snap, err := Build(context.Background(), BuildOptions{
+		TarballBytes: raw,
+		TempBaseDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Build(foo..bar.txt) error = %v", err)
+	}
+	t.Cleanup(func() { _ = snap.Cleanup() })
+
+	data, err := os.ReadFile(filepath.Join(snap.RepositoryDir, "dir..name", "foo..bar.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(dir..name/foo..bar.txt): %v", err)
+	}
+	if string(data) != "dots" {
+		t.Fatalf("foo..bar.txt = %q, want dots", data)
+	}
+}
+
 func TestBuildRejectsBothTarballSourcesAndCancelledCtx(t *testing.T) {
 	t.Parallel()
 
