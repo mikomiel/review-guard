@@ -86,6 +86,11 @@ jobs:
           tar --extract --gzip --file "$RUNNER_TEMP/archives/review-guard_0.0.1_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
           "$RUNNER_TEMP/review-guard_0.0.1_linux_amd64/review-guard" --version | tee /dev/stderr |
             jq --exit-status '.name == "review-guard" and .version == "0.0.1"'
+      - name: Run quickstart loopback smoke test from archive
+        env:
+          GOTOOLCHAIN: local
+          REVIEW_GUARD_SMOKE_BIN: ${{ runner.temp }}/review-guard_0.0.1_linux_amd64/review-guard
+        run: go test -v -count=1 -run '^TestQuickstartLoopbackSmoke$' ./cmd/review-guard
       - name: Save Go caches
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         continue-on-error: true

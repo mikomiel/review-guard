@@ -1,0 +1,158 @@
+# Architecture
+
+`review-guard` is designed as an **evidence-only** reviewer. It reads pull-request metadata, SHA-addressed diffs, and a confined repository snapshot, runs a read-only reviewer, validates the structured verdict, and optionally posts a framed review or comment. It never merges pull requests, pushes commits, modifies branch rules, or edits existing reviews.
+
+## Component Status
+
+| Area | Status | Notes |
+|---|---|---|
+| Core contracts, strict TOML config, CLI (`version`, `config init`, `init-app`, `doctor`, `verify`, `review`) | Implemented (M1) | Zero external Go dependencies (`go.mod` stdlib only). |
+| GitHub App forge client (pure-Go RS256 JWT, cached `GET /app`, downscoped tokens, REST + GraphQL, `Probe`, `GitFetchOptions`) | Implemented (M1) | Pure stdlib; `http.ErrUseLastResponse` on all API calls. |
+| Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `merge-guard`-equivalent invariants, external veto ordering. |
+| Snapshot, prompt, verdict (`internal/snapshot`, `internal/prompt`, `internal/verdict`) | Implemented (M1) | `os.Root` extraction, random-hex fences, strict `encoding/json/v2`, canonical framing. |
+| Built-in `direct` reviewer (`internal/reviewer/direct`) | Implemented (M1) | OpenAI-compatible and Anthropic Messages wire loops + `os.Root` read-only tools. |
+| Engine orchestration & posting lock (`internal/engine`) | Implemented (M1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery. |
+| Subprocess CLI reviewer adapters (`claude`, `codex`, `opencode`), `bwrap`, fallback routing, PyPI wheels | **Planned (M2)** | Not yet implemented. |
+| Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
+| Forgejo adapter, classifier, stop-rule engine, multi-stage routing | **Planned (M4)** | Not yet implemented. |
+
+## 10-Step Exact-Head Review Lifecycle
+
+`(*engine.Engine).Review` (`internal/engine/engine.go`) executes these steps in order. Request validation (`owner/name`, positive PR number, valid `--post` mode, optional 40-character lowercase-normalized hex SHAs, `len(focus) <= 2000`) runs before Step 1. Every step records a content-free `review_step` JSON log entry on `stderr`.
+
+```text
+validateRunRequest
+  1. verify_identity         -> GET /app cached identity (<slug>[bot])
+  2. verify_pr               -> 40-hex base/head, expected SHAs, fork allowlist, IDENTITY_IS_AUTHOR
+  3. check_existing_reviews  -> framed body via verdict.NamesHead (incl. DISMISSED + comments)
+  4. compare_diff            -> SHA-addressed compare/base...head (never mutable pulls/N diff)
+  5. clean_refresh           -> zero-LLM proof & lock-protected APPROVE (PostReview only)
+  6. since_head_interdiff    -> optional interdiff (ErrCompareNotAncestor -> not_ancestor)
+  7. download_tarball &
+     build_snapshot          -> 0600 temp file + os.Root confined extraction + pr.json
+  8. build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
+  9. run_reviewer &
+     validate_verdict        -> direct os.Root toolbox + verdict.ParseAndValidate
+ 10. post_review             -> 0700 flock lock + HEAD_MOVED/author/dup checks + postAndRecover
+```
+
+### 1. `verify_identity`
+
+Calls `forge.GetIdentity(ctx)`. In the GitHub client, a mutex-guarded cached `GET /app` call populates both the authenticated `<slug>[bot]` identity and the App permission map once per client.
+
+### 2. `verify_pr`
+
+Fetches the pull request and validates:
+
+- `BaseSHA` and `HeadSHA` are valid 40-character hex commit SHAs (normalized to lowercase).
+- Optional `--expected-base` (`BASE_MISMATCH`) and `--expected-head` (`HEAD_MISMATCH`).
+- Fork policy (fail-closed): when `pr.IsFork` is `true`, `!allowFork` refuses with `FORK_HEAD`; if `allowFork` is `true` and `fork_allowed_reviewers` is empty, `reviewerName` is empty, or `reviewerName` is not in `fork_allowed_reviewers`, refuses with `FORK_REVIEWER_REFUSED`.
+- Author separation: case-insensitive match between `identity` and `pr.Author` refuses with `IDENTITY_IS_AUTHOR`.
+
+### 3. `check_existing_reviews`
+
+Fetches paginated review history (and issue comments when `--post comment` or when clean refresh is eligible). When `--post != none`, checks whether the authenticated identity already has a review—including `DISMISSED` reviews—or an issue comment (for `--post comment`) whose body records `pr.HeadSHA` via `verdict.NamesHead`. Matching uses the framed body markers or final `Reviewed-Head:` line, **never** the mutable GitHub `commit_id` field, so a duplicate review cannot be hidden or fabricated by commit-pointer changes. A match refuses with `REVIEW_EXISTS`.
+
+By default, `legacyPrefixes` includes `<!-- github-review:` so existing reviews written with that legacy marker are recognized on read.
+
+### 4. `compare_diff`
+
+Fetches the authoritative unified diff from `GET /repos/{owner}/{repo}/compare/{base}...{head}` (never the mutable `pulls/N` diff endpoint). Computes `diff_sha256`, `diff_bytes`, and `changed_paths` (merged with hunk-aware diff header parsing so GitHub's 300-file metadata cap cannot silently truncate `changed_paths`; fails closed with `HISTORY_UNREADABLE` if metadata hits 300 files and parsing cannot prove completeness).
+
+### 5. `clean_refresh` (Zero-LLM Shortcut)
+
+Runs only when `--post review`, `--focus` is empty, and `--no-clean-refresh` is `false`. Otherwise the step logs `skipped` and falls through to full review.
+
+Eligibility and proof fail closed and fall through to a normal model review whenever any check declines:
+
+1. No issue-comment review record exists from the delegated reviewer identity.
+2. `gitproof.CheckRefreshEligibility` confirms a single unambiguous latest decisive review from the delegated identity that is `APPROVED`, not edited (`LastEditedAt == ""`), with no `BaseRefChanged` timeline event (checked via GraphQL `GetReviewEvidence`), and no external veto (`DISMISSED` review or latest decisive `CHANGES_REQUESTED` review from any non-delegated author). Timestamps require timezone-aware RFC3339 ordering with `int64` review ID tie-break; all seen `(lowercased author, id)` keys are checked order-independently so equal-timestamp/equal-ID ties fail closed.
+3. The standing approval records valid 40-hex base and head SHAs via `verdict.ExtractRecordedChange`.
+4. `gitproof.FetchBloblessBare` fetches a `0700` bare SHA-1 repo (`--filter=blob:none`, stripped caller `GIT_*` env vars, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_GRAFT_FILE=<devnull>`, `GIT_NO_LAZY_FETCH=1`, `http.followRedirects=false`, origin-scoped `GIT_CONFIG_COUNT` auth header) using a minimal `contents: read` + `metadata: read` token.
+5. `gitproof.IsCleanRefresh` verifies: non-shallow clone, exact single `merge-base --all`, `base` is an ancestor of `head`, `1..64` strict 2-parent merge commits with first-parent walk ending at `reviewedHead` and all second parents contained in `base`, and non-empty byte-identical raw `diff-tree -r --raw --no-abbrev --ignore-submodules=none` (`-c diff.renames=false`).
+6. Under the posting lock (see Step 10), re-verifies unmoved refs, absence of duplicate reviews, and unchanged standing approval before framing via `verdict.FrameRefreshBody` and posting with `postAndRecover`. Requires the returned `posted.Event` to equal `APPROVED` (else `REVIEW_EXISTS`).
+
+### 6. `since_head_interdiff`
+
+Determines the effective `sinceHead` from `--since-head` or (when unset) the recorded head of the delegated identity's latest `CHANGES_REQUESTED` review (whose body is also saved as `earlier-review.md`). If `sinceHead` is set and differs from `pr.HeadSHA`, calls `CompareDiff`:
+
+- Errors wrapping `forge.ErrCompareNotAncestor` (HTTP `404`/`422` or mismatched `merge_base_commit.sha`) or `RefusalBaseMismatch` map non-fatally to `interdiff_status: "not_ancestor"`.
+- `RefusalDiffTooLarge` maps non-fatally to `interdiff_status: "too_large"`.
+- Empty diff maps to `interdiff_status: "unchanged"`; non-empty maps to `interdiff_status: "included"`.
+- All other errors (5xx, transport, rate-limit, 401/403, `HEAD_MISMATCH`) propagate and abort the run.
+
+### 7. `download_tarball` & `build_snapshot`
+
+Downloads the head repository `.tar.gz` into a `0600` temp file (removed via `defer`), bounded by `TarballLimit` (`64 MiB` compressed; allows at most one validated redirect and strips `Authorization` cross-origin).
+
+`snapshot.Build` creates an isolated `0700` temp directory (cleaned up via `defer snap.Cleanup()`) containing:
+
+- `candidate.diff`: authoritative compare diff (bounded by `MaxDiffBytes`, default `4 MiB`).
+- `since-head.diff`: optional interdiff when `interdiff_status == "included"`.
+- `earlier-review.md`: optional body of the latest open change request (written to file, never placed in argv).
+- `pr.json`: deterministic JSON (`contract.MarshalDeterministicJSON`) with distinct unambiguous keys `pr_author` and `reviewer_identity`.
+- `repository/`: extracted strictly through `os.Root` (`64 MiB` compressed, `128 MiB` extracted, `20,000` entries, bounded decompressed stream covering PAX/GNU headers and tar framing, drained gzip CRC32/ISIZE check, trailing-data refusal, single top-level directory strip). Rejects symlinks, hardlinks, device/FIFO/special entries, `..`, absolute paths, backslashes, Windows drive prefixes, NUL bytes, duplicate/conflicting paths, and case-insensitive `.git` segments including trailing dots/spaces (`.git`, `.GIT`, `.git.`, `.git `).
+
+### 8. `build_prompt`
+
+`prompt.BuildReviewPrompt` composes:
+
+- Security notice explaining that fenced content is untrusted data.
+- Snapshot file guide (`pr.json`, `candidate.diff`, optional `since-head.diff`, `earlier-review.md`, `./repository`).
+- Prior-review limitation notice when earlier heads or reviews are absent.
+- Random-hex untrusted quotation fences (`prompt.Fence`, 8-byte `crypto/rand` hex nonce with collision re-roll) wrapping PR metadata, title, body, optional focus, and optional earlier review.
+- 4-step procedure (**Map**, **Trace**, **Refute**, **Classify**), closed severity rubric (`BLOCKER`, `IMPORTANT`, `OPTIONAL`, `PRE_EXISTING`, `RUNTIME_ONLY_GAP`), and strict raw-JSON output instructions matching `contract.Verdict`.
+
+### 9. `run_reviewer` & `validate_verdict`
+
+Invokes the configured `reviewer.Reviewer` with `SnapshotDir: snap.Dir` and the composed prompt.
+
+The M1 built-in `direct` reviewer (`internal/reviewer/direct`):
+
+- Runs pure-Go `net/http` wire loops for OpenAI-compatible (`/v1/chat/completions`, `reasoning_effort`, Bearer auth) and Anthropic Messages (`/v1/messages`, grouped `tool_use`/`tool_result`, `anthropic-version: 2023-06-01`, `x-api-key`, `output_config.effort`, default `max_tokens: 4096`).
+- Enforces `https://` except loopback (`127.0.0.1`, `localhost`, `::1`), rejects userinfo/fragments, refuses redirects (`http.ErrUseLastResponse`), caps responses at `limit + 1` (`4 MiB` default -> `REVIEWER_OUTPUT_OVERFLOW`), enforces `max_turns` (`20` default -> `REVIEWER_TIMEOUT`), maps caller cancellation to `CANCELLED`, and scrubs API keys, bearer/header tokens, ANSI escapes, and control characters from all error details and causes.
+- Exposes a pure-Go `os.Root`-confined read-only toolbox (`read`, `grep`, `find`, `ls`) rejecting `..`, absolute paths (Unix and Windows drive/UNC), backslashes, NUL bytes, symlinks (checked per component via `root.Lstat`), non-regular files, binary files (NUL probe in first `8,192` bytes), and case-insensitive `.git` variants. `read` caps at `500` lines (default `200`), `64 KiB` line length, and `32 KiB` output; `grep` caps RE2 patterns at `512` bytes, files at `2 MiB`, snippets at `300` bytes, and results at `100` (default `50`); `find` and `ls` hide `.git*` and cap at `200` entries (default `100`).
+- Tracks every file and line range actually inspected in `FilesRead()` (never `nil`, sorted, deduplicated, adjacent ranges merged). Model-supplied `files_read` entries are **overridden** by the toolbox-verified `FilesRead()` slice in both `direct.Reviewer.Review` and `validateReviewerVerdict`.
+
+`verdict.ParseAndValidate` (`internal/verdict/parse.go`) is the single canonical verdict validator used by both `direct` and `engine`. It enforces:
+
+- `MaxVerdictBytes = 1 MiB`
+- Rejects fenced JSON (`VERDICT_FENCED`), empty/missing verdict (`VERDICT_MISSING`), non-object JSON, trailing tokens, unknown members, case-mismatched names, duplicate keys, and invalid UTF-8 (`VERDICT_INVALID`) via `encoding/json/v2`
+- Preserves multiline `verdict_basis` including blank lines
+- Closed enums for `verdict`, `findings[].severity`, and `earlier_findings[].status`
+- Consistency: `APPROVE` with non-empty `files_not_reviewed` -> `VERDICT_INCOMPLETE`; `APPROVE` with `BLOCKER`/`IMPORTANT`/`still_present` -> `VERDICT_INCONSISTENT`; `REQUEST_CHANGES` without any `BLOCKER`/`IMPORTANT`/`still_present` -> `VERDICT_INCONSISTENT`
+
+The engine also refuses `REVIEW_INCOMPLETE` with `VERDICT_INCOMPLETE` before posting when `parsed.Verdict == contract.VerdictIncomplete`.
+
+### 10. `post_review`
+
+Skipped when `--post none`. Otherwise frames the body using `verdict.FrameReviewBody` (or `verdict.FrameRefreshBody` in Step 5):
+
+```markdown
+<!-- review-guard:<head-sha> -->
+<!-- review-guard-base:<base-sha> -->
+
+...neutralized and UTF-8-safely capped reviewer output (60,000 bytes)...
+
+Reviewed-Head: <head-sha>
+```
+
+Before capping at `60,000` bytes (UTF-8 rune-safe boundary), line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
+
+#### Posting Lock
+
+- **Unix (`//go:build unix`, `internal/engine/lock_unix.go`):** creates a host-local directory `<lockRoot>/review-guard-locks-<uid>` (default `lockRoot = "/tmp"`, deliberately ignoring `TMPDIR`) with mode `0700`; verifies via `Lstat` that it is a non-symlink directory owned by the current UID with `mode & 0o077 == 0`; opens `<sha256(repo#pr#identity)[:32]>.lock` with `O_CREAT|O_RDWR|O_NOFOLLOW` and mode `0600`; verifies via `f.Stat()` that it is a regular file owned by the current UID with `mode & 0o077 == 0`; acquires an exclusive `syscall.Flock(fd, LOCK_EX)`. Any check failure returns `LOCK_UNSAFE`.
+- **Non-Unix (`//go:build !unix`, `internal/engine/lock_other.go`):** Windows and other `!unix` targets do **not** implement cross-process OS file locking. They coordinate via a process-local `sync.Mutex` map plus a `0600` lock file under `lockRoot` (or `os.TempDir()`), backed by the forge review/comment history re-check inside the lock.
+
+#### In-Lock Checks and Failed-POST Recovery
+
+Inside the lock:
+
+1. `verifyUnmoved`: re-fetches the PR and refuses with `HEAD_MOVED` if either `BaseSHA` or `HeadSHA` changed, or `IDENTITY_IS_AUTHOR` if authorship now matches.
+2. `fetchHistory` + `hasOwnDuplicateForHead`: refuses with `REVIEW_EXISTS` if a matching review (including `DISMISSED`) or issue comment (for `--post comment`) appeared.
+3. `postAndRecover`: sends the POST once. On `FORGE_ERROR`, `FORGE_TIMEOUT`, or `FORGE_INVALID_JSON`:
+   - Reads the same history listing (`ListReviews` for `review`, `ListIssueComments` for `comment`) matching `identity` and `verdict.NamesHead(entry.Body, pr.HeadSHA, legacyPrefixes...)`.
+   - If found: returns the recovered `PostedReview` without retrying.
+   - If not found and the error was `FORGE_INVALID_JSON`: **never retries**; returns the original `FORGE_INVALID_JSON`.
+   - If not found and the error was `FORGE_ERROR` or `FORGE_TIMEOUT`: calls `verifyUnmoved` (`HEAD_MOVED` check), then retries POST **at most once**.
+   - If recovery history reads fail: returns the original POST error.

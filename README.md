@@ -1,14 +1,16 @@
 # review-guard
 
 `review-guard` is a single Apache-2.0 Go 1.27.5 binary for confined, exact-head
-code review evidence across GitHub, Forgejo, and local worktrees. It is designed
-to run as a CLI, stdio MCP server, GitHub Action, poller, and webhook server,
-completing the AI SDLC triad alongside `mikomiel/pr-guard` and
-`mikomiel/merge-guard`.
+code review evidence. It produces structured review verdicts and framed GitHub
+reviews without merge authority, completing the AI SDLC triad alongside
+`mikomiel/pr-guard` and `mikomiel/merge-guard`.
 
-> **Status:** Under active development. Nothing is released until a tagged
-> release says so. Only the bootstrap CLI (`--version`, `version`, and
-> `--help`) is implemented at this stage.
+> **Status:** Core M1 GitHub CLI (`init-app`, `config init`, `doctor`,
+> `verify`, and `review`) and the built-in `direct` HTTP reviewer
+> (OpenAI-compatible and Anthropic Messages APIs) are implemented on `main`.
+> Nothing is released until a tagged release says so. CLI reviewer adapters
+> (M2), poller/webhook/action/MCP modes (M3), and Forgejo, multi-tier routing,
+> classifier, and stop-rule execution (M4) are planned and not yet implemented.
 
 ## Install
 
@@ -26,30 +28,55 @@ go build ./cmd/review-guard
 
 ## Quickstart
 
-Print version metadata as single-line JSON on `stdout`:
+Generate a least-privilege GitHub App manifest and a starter configuration:
 
 ```sh
-review-guard --version
+./review-guard init-app --name my-reviewer --url https://example.test/my-reviewer
+./review-guard config init --output review-guard.toml
 ```
 
-Print CLI usage:
+After creating the GitHub App, storing its private key in a `0600` file (or
+environment variable), editing `review-guard.toml`, and exporting your reviewer
+API key variable, run health checks, verify the pull request, and run a review:
 
 ```sh
-review-guard --help
+./review-guard doctor --config review-guard.toml --probe
+./review-guard verify --config review-guard.toml --repository example-org/example-repo --pull-request 42
+./review-guard review --config review-guard.toml --repository example-org/example-repo --pull-request 42 --post none
+./review-guard review --config review-guard.toml --repository example-org/example-repo --pull-request 42 --post review
 ```
+
+See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 
 ## Security boundaries
 
-- **Evidence only:** `review-guard` produces review evidence and never merges
-  pull requests or edits existing reviews.
-- **No self-approval:** refuses to approve a pull request authored by its own
-  reviewer identity.
-- **Downscoped tokens:** GitHub App installation tokens are capped at
-  `contents: read`.
-- **Snapshot confinement:** repository snapshots are accessed through pure-Go
-  `os.Root` read-only confinement.
-- **No inline secrets:** credentials are loaded from environment variables,
-  `0600` files, or configured commands—never inline in config, logs, or output.
+- **Evidence only:** produces structured review evidence and never merges pull
+  requests or edits existing reviews.
+- **No self-approval:** refuses pull requests authored by the reviewer App
+  identity with `IDENTITY_IS_AUTHOR` (both in `verify` and before/after
+  locking in `review`).
+- **Route-specific downscoped tokens:** GitHub App installation tokens are
+  capped at `contents: read`, validated before sending and after receiving, and
+  discarded uncached on `APP_TOKEN_OVERSCOPED`.
+- **Snapshot confinement:** repository snapshots and tool calls (`read`,
+  `grep`, `find`, `ls`) are confined through pure-Go `os.Root` read-only
+  access, rejecting symlinks, path traversal, and `.git` variants.
+- **Fail-closed fork policy:** fork pull requests are refused by default
+  (`FORK_HEAD`); enabling `allow_fork_reviews` still refuses unless the active
+  reviewer is explicitly listed in `fork_allowed_reviewers`
+  (`FORK_REVIEWER_REFUSED`).
+- **No inline secrets & content-free telemetry:** credentials load only from
+  `0600` files, environment variables, or commands. `stderr` emits content-free
+  `review_step` JSON events without diffs, PR text, verdicts, keys, or tokens.
+
+## Documentation
+
+- [Quick start](docs/quick-start.md) — fresh-user flow from build to first exact-head review.
+- [GitHub App setup](docs/github-app-setup.md) — least-privilege manifest, tokens, keys, and `--probe`.
+- [Configuration reference](docs/configuration.md) — strict TOML schema, defaults, and planned sections.
+- [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
+- [Architecture](docs/architecture.md) — 10-step exact-head lifecycle, confinement, framing, and locking.
+- [Releases](docs/releases.md) — release channels, checksums, provenance attestations, and roadmap.
 
 ## Policies and links
 

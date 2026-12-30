@@ -10,10 +10,12 @@ import (
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -25,7 +27,59 @@ import (
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
+const smokeBinaryTimeout = 30 * time.Second
+
+func resolveSmokeBinary(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv("REVIEW_GUARD_SMOKE_BIN")
+	if bin == "" {
+		return ""
+	}
+	info, err := os.Lstat(bin)
+	if err != nil {
+		t.Fatalf("lstat REVIEW_GUARD_SMOKE_BIN %q: %v", bin, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("REVIEW_GUARD_SMOKE_BIN %q must not be a symlink", bin)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("REVIEW_GUARD_SMOKE_BIN %q must be a regular file", bin)
+	}
+	abs, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatalf("resolve REVIEW_GUARD_SMOKE_BIN %q: %v", bin, err)
+	}
+	return abs
+}
+
+func runSmokeCLI(t *testing.T, smokeBin string, args []string, stdout, stderr *bytes.Buffer) int {
+	t.Helper()
+	if smokeBin == "" {
+		return run(context.Background(), args, stdout, stderr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), smokeBinaryTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, smokeBin, args...)
+	cmd.Env = os.Environ()
+	cmd.Stdin = nil
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode()
+	}
+	t.Fatalf("exec REVIEW_GUARD_SMOKE_BIN %q %v failed: %v (stderr=%q)", smokeBin, args, err, stderr.String())
+	return -1
+}
+
 func TestQuickstartLoopbackSmoke(t *testing.T) {
+	smokeBin := resolveSmokeBinary(t)
 	const (
 		repo           = "example-org/example-repo"
 		prNumber       = 7
@@ -45,7 +99,7 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 
 	// 1. init-app (json and manifest formats).
 	var stdout, stderr bytes.Buffer
-	if code := run(context.Background(), []string{"init-app", "--name", "smoke-reviewer", "--url", "https://example.test/smoke"}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"init-app", "--name", "smoke-reviewer", "--url", "https://example.test/smoke"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("init-app json exit = %d, stderr = %q", code, stderr.String())
 	}
 	var initOut initAppOutput
@@ -61,7 +115,7 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"init-app", "--name", "smoke-reviewer", "--format", "manifest"}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"init-app", "--name", "smoke-reviewer", "--format", "manifest"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("init-app manifest exit = %d, stderr = %q", code, stderr.String())
 	}
 	var manifestOut initapp.Manifest
@@ -77,7 +131,7 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 	starterPath := filepath.Join(dir, "starter.toml")
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"config", "init", "--output", starterPath}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"config", "init", "--output", starterPath}, &stdout, &stderr); code != 0 {
 		t.Fatalf("config init exit = %d, stderr = %q", code, stderr.String())
 	}
 	if _, err := os.Stat(starterPath); err != nil {
@@ -310,7 +364,7 @@ default_reviewer = "primary"
 	// 4. doctor --config ... --probe.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"doctor", "--config", cfgPath, "--probe"}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"doctor", "--config", cfgPath, "--probe"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("doctor --probe exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
 	var doc doctorReport
@@ -338,7 +392,7 @@ default_reviewer = "primary"
 	// 5. verify happy path and IDENTITY_IS_AUTHOR refusal.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("verify happy exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
 
@@ -346,7 +400,7 @@ default_reviewer = "primary"
 	prAuthor.Store(&selfAuthor)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != contract.ExitRefusal {
+	if code := runSmokeCLI(t, smokeBin, []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "7"}, &stdout, &stderr); code != contract.ExitRefusal {
 		t.Fatalf("verify self-author exit = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 	}
 	var selfRes contract.ReviewResult
@@ -361,7 +415,7 @@ default_reviewer = "primary"
 	// 6. review --post review end-to-end.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"review", "--config", cfgPath, "--repository", repo, "--pull-request", "7", "--post", "review"}, &stdout, &stderr); code != 0 {
+	if code := runSmokeCLI(t, smokeBin, []string{"review", "--config", cfgPath, "--repository", repo, "--pull-request", "7", "--post", "review"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("review exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
 	var revRes contract.ReviewResult
@@ -418,6 +472,7 @@ default_reviewer = "primary"
 }
 
 func TestReviewForkReviewerRefused(t *testing.T) {
+	smokeBin := resolveSmokeBinary(t)
 	const (
 		repo        = "example-org/example-repo"
 		forkRepo    = "fork-user/example-repo"
@@ -537,7 +592,7 @@ default_reviewer = "primary"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{
+	code := runSmokeCLI(t, smokeBin, []string{
 		"review",
 		"--config", cfgPath,
 		"--repository", repo,

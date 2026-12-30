@@ -1,0 +1,296 @@
+# CLI Reference
+
+`review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
+
+- Schema version: `review-guard.v1`
+- Supported runtime status: M1 GitHub CLI and built-in `direct` reviewer are implemented. Multi-reviewer CLI adapters (M2), GitHub Action / poller / webhook triggers (M3), and Forgejo / classifier / stop-rule automation (M4) are **planned** and not yet implemented.
+
+## Global Options and Commands
+
+```text
+Usage: review-guard [options] [command]
+
+Commands:
+  config init    Write a starter TOML configuration
+  doctor         Validate configuration, local git, and optional forge probe
+  init-app       Generate a least-privilege GitHub App Manifest
+  review         Run an exact-head pull request review
+  verify         Verify forge identity, pull request SHAs, and compare diff
+  version        Print version information as JSON
+
+Options:
+  -version, --version    Print version information as JSON
+  -h, --help             Print this usage message
+```
+
+Running `review-guard` with no arguments writes usage to `stderr` and exits `2`. Passing unknown flags, unknown commands, or unexpected positional arguments writes an error to `stderr` and exits `2`. Passing `-h` or `--help` writes usage to `stdout` and exits `0`.
+
+## Exit Codes
+
+| Code | Constant | Meaning |
+|---:|---|---|
+| `0` | `ExitOK` | Command succeeded (`--help`, `version`, valid `doctor`, passing `verify`, completed `review`, or written starter/manifest output). |
+| `1` | `ExitUnexpected` | Unexpected non-refusal failure (canceled context before start, I/O error writing output, or internal error not wrapped in `RefusalError`). |
+| `2` | `ExitRefusal` | Structured fail-closed refusal (`RefusalError`), invalid CLI arguments/flags, unavailable `git` in `doctor`, or refusing to overwrite an existing file in `config init` without `--force`. |
+
+## Commands
+
+### `version`, `--version`, `-version`
+
+Prints the binary name and build version as a single-line deterministic JSON object on `stdout`:
+
+```json
+{"name":"review-guard","version":"dev"}
+```
+
+Leading `v` prefixes are stripped from tagged build versions; empty or `(devel)` build info maps to `"dev"`. Extra positional arguments exit `2`.
+
+### `config init`
+
+Writes a starter TOML configuration file atomically (or to `stdout` when `--output -`).
+
+```text
+Usage: review-guard config init [--output PATH] [--tiered] [--force]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--output PATH` | `review-guard.toml` | Destination file path, or `-` to print raw TOML to `stdout`. Must not be empty. |
+| `--tiered` | `false` | Emit the tiered multi-reviewer starter configuration. |
+| `--force` | `false` | Overwrite an existing destination file via temp-file rename. When `false`, refuses existing files via hard-link creation and exits `2`. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+When writing to a file, `stdout` receives:
+
+```json
+{"ok":true,"path":"review-guard.toml","tiered":false}
+```
+
+### `init-app`
+
+Generates a least-privilege GitHub App Manifest and optional setup instructions.
+
+```text
+Usage: review-guard init-app [--name NAME] [--url URL] [--redirect-url URL] [--webhook-url URL] [--public] [--format json|manifest]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--name NAME` | `""` (`"review-guard"` in manifest) | GitHub App name (1–34 printable runes, no surrounding whitespace or control characters). |
+| `--url URL` | `""` (`"https://example.test/review-guard"` in manifest) | GitHub App homepage URL (`https://` only, no userinfo, fragment, or control characters). |
+| `--redirect-url URL` | `""` | Optional manifest creation redirect URL (`https://` or loopback `http://`, no userinfo, fragment, or control characters). |
+| `--webhook-url URL` | `""` | Optional `https://` webhook URL. Setting this enables `hook_attributes.active: true` and `default_events: ["pull_request", "issue_comment"]`; omitting it keeps webhooks disabled. |
+| `--public` | `false` | Mark the GitHub App as public. |
+| `--format FORMAT` | `json` | `json` emits `{"schema":"review-guard.v1","ok":true,"manifest":{...},"instructions":"..."}`; `manifest` emits the raw GitHub App Manifest JSON alone. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+Default permissions in the generated manifest are `contents: read`, `pull_requests: write`, `issues: write`, `metadata: read`, and `checks: read`.
+
+### `doctor`
+
+Validates the TOML configuration, private-key file permissions, local `git` availability, and (with `--probe`) GitHub App identity, downscoped installation token minting, and REST/GraphQL rate-limit headroom.
+
+```text
+Usage: review-guard doctor --config PATH [--probe]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | required | Path to the TOML configuration file. |
+| `--probe` | `false` | Call GitHub `GET /app`, mint `ReviewTokenPermissions` and `IssueCommentWritePermissions` installation tokens, and query `GET /rate_limit`. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+`stdout` JSON report fields (zero-valued fields tagged `omitzero` are omitted):
+
+| Field | Type | Description |
+|---|---|---|
+| `schema` | `string` | Always `"review-guard.v1"`. |
+| `ok` | `bool` | `true` only when config validation succeeds, `git` is available, and `--probe` (if enabled) passes. |
+| `config_valid` | `bool` | `true` after `config.LoadFile` succeeds. |
+| `github_enabled` | `bool` | `true` when `forge.github` is enabled and `app_id > 0`. |
+| `key_source` | `string` | `"file"`, `"env"`, `"cmd"`, or `"none"`. |
+| `key_env_set` | `bool` | Present only when `key_source == "env"`. Boolean only; never prints the key value. |
+| `reviewers` | `object` | Map of configured reviewer name to `{"kind":"...","api_key_env_set":bool}`. Booleans only; never prints secret values. |
+| `git_available` | `bool` | `true` if `git --version` succeeds within 5 seconds (`WaitDelay: 2s`, no shell). |
+| `git_version` | `string` | Trimmed first line of `git --version` when available. |
+| `probe` | `object` | Present when `--probe` succeeds: `{"identity":"...","permissions":{...},"core_rate":{"limit":...,"remaining":...,"reset":...},"graphql_rate":{...}}`. |
+| `refusal_code` | `string` | Refusal code on failure. |
+| `refusal_detail` | `string` | Refusal detail on failure. |
+
+If `git` is unavailable after config/probe checks succeed, `doctor` writes the report with `ok: false`, logs `git binary is unavailable` to `stderr`, and exits `2`.
+
+### `verify`
+
+Verifies GitHub App identity, pull-request author separation (`IDENTITY_IS_AUTHOR`), optional expected base/head SHAs, and the SHA-addressed compare diff without running a reviewer or posting anything.
+
+```text
+Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request N [--expected-base SHA] [--expected-head SHA]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | required | Path to the TOML configuration file. |
+| `--repository OWNER/NAME` | required | Target repository in `OWNER/NAME` form. |
+| `--pull-request N` | required | Positive pull request number. |
+| `--expected-base SHA` | `""` | Optional full 40- or 64-character hex commit SHA; fails with `BASE_MISMATCH` on mismatch. |
+| `--expected-head SHA` | `""` | Optional full 40- or 64-character hex commit SHA; fails with `HEAD_MISMATCH` on mismatch. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+Emits a `review-guard.v1` `ReviewResult` JSON object on `stdout` on both success and refusal.
+
+### `review`
+
+Runs the full exact-head review lifecycle and optionally posts a framed review or comment.
+
+```text
+Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request N [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | required | Path to the TOML configuration file. |
+| `--repository OWNER/NAME` | required | Target repository in `OWNER/NAME` form. |
+| `--pull-request N` | required | Positive pull request number. |
+| `--post MODE` | `none` | `none` (dry run; no lock or forge post), `review` (post PR review anchored to head SHA), or `comment` (post issue comment). |
+| `--reviewer NAME` | `""` | Configured reviewer name; defaults to `routing.default_reviewer`. In M1, only `kind = "direct"` is supported (`CONFIG_INVALID` otherwise). |
+| `--expected-base SHA` | `""` | Optional 40-character hex commit SHA (normalized to lowercase). |
+| `--expected-head SHA` | `""` | Optional 40-character hex commit SHA (normalized to lowercase). |
+| `--since-head SHA` | `""` | Optional 40-character hex prior reviewed head SHA for `since-head.diff` interdiff. |
+| `--focus TEXT` | `""` | Optional narrow focus note (max 2,000 bytes). Setting this disables clean-refresh short-circuiting. |
+| `--no-clean-refresh` | `false` | Disable the zero-LLM clean-refresh approval shortcut. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+`review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
+
+> Note: CLI reviewer subprocess adapters (M2), fallback routing across multiple reviewers (M2), and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`.
+
+## `review-guard.v1` Result Schema
+
+Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
+
+| Field | Type | Description |
+|---|---|---|
+| `schema` | `string` | Always `"review-guard.v1"`. |
+| `ok` | `bool` | `true` on success, `false` on refusal or error. |
+| `refusal_code` | `string` | Closed `RefusalCode` when `ok` is `false`. |
+| `refusal_detail` | `string` | Diagnostic refusal detail (scrubbed of secrets and ANSI sequences). |
+| `repository` | `string` | Target `OWNER/NAME`. |
+| `pull_request` | `int` | Pull request number. |
+| `base` | `string` | Verified base commit SHA. |
+| `head` | `string` | Verified head commit SHA. |
+| `author` | `string` | Pull request author login. |
+| `reviewer_identity` | `string` | Authenticated forge App identity (for example, `my-reviewer[bot]`). |
+| `tier` | `string` | Reserved for planned tiered routing (M4). |
+| `tier_reason` | `string` | Reserved for planned tiered routing (M4). |
+| `stage` | `string` | Reserved for planned multi-stage review (M4). |
+| `reviewer_used` | `string` | Configured reviewer name used for the run. |
+| `reviewer_model` | `string` | Resolved model ID reported by the reviewer backend. |
+| `primary_reviewer` | `string` | Reserved for planned reviewer fallback (M2). |
+| `primary_refusal` | `string` | Reserved for planned reviewer fallback (M2). |
+| `fallback_attempts` | `array` | Reserved for planned reviewer fallback (M2): `[{reviewer, code, detail}]`. |
+| `clean_refresh` | `object` | Clean-refresh outcome: `{approved, reason, review_id, reviewed_base, reviewed_head}`. |
+| `interdiff_status` | `string` | One of `included`, `unchanged`, `not_ancestor`, `too_large`, or `empty`. |
+| `diff_sha256` | `string` | Lowercase hex SHA-256 of the authoritative compare diff. |
+| `diff_bytes` | `int64` | Byte length of the authoritative compare diff. |
+| `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
+| `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
+| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
+| `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
+| `seconds` | `float64` | Wall-clock duration in seconds. |
+
+## Content-Free `review_step` Telemetry (`stderr`)
+
+During `review`, the engine writes newline-delimited JSON objects to `stderr` via Go's `slog.NewJSONHandler`. Each record carries only metadata and timing—never diffs, titles, PR bodies, prompts, review text, API keys, or tokens:
+
+```json
+{"time":"2026-01-01T00:00:00Z","level":"INFO","msg":"review_step","event":"review_step","step":"verify_pr","status":"ok","duration_ms":14,"repository":"example-org/example-repo","pull_request":42}
+```
+
+Fields emitted per step:
+
+- `event`: always `"review_step"`
+- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `post_review`)
+- `status`: `"ok"`, `"refusal"`, `"skipped"`, or `"error"`
+- `duration_ms`: step duration in milliseconds
+- `repository`: target `OWNER/NAME`
+- `pull_request`: pull request number
+- `refusal_code`: included only when `status` is `"refusal"`
+
+## Refusal Codes (45)
+
+All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
+
+### Arguments and Configuration (4)
+
+| Code | Meaning |
+|---|---|
+| `ARGUMENT_INVALID` | Invalid CLI input, repository format, post mode, focus length, tarball entry, or diff header path. |
+| `CONFIG_INVALID` | Invalid TOML syntax, unknown/duplicate/case-colliding config field, inline secret, invalid endpoint URL, missing reviewer, or unsupported reviewer kind. |
+| `APP_CONFIG_MISSING` | `forge.github` is disabled or `app_id` is unset. |
+| `APP_CONFIG_UNSAFE` | Private-key file path is unsafe (relative, `..`, symlink, directory, or group/world-readable on Unix). |
+
+### App Key, Identity, and Downscoped Tokens (10)
+
+| Code | Meaning |
+|---|---|
+| `APP_KEY_INVALID` | Private key is unreadable, malformed, encrypted, multi-block, non-RSA, or under 2048 bits. |
+| `APP_KEY_MISSING` | Configured key source (`private_key_file`, `private_key_env`, or `private_key_cmd`) is missing or empty. |
+| `APP_IDENTITY_MISMATCH` | Authenticated App `<slug>[bot]` does not match the configured `identity`. |
+| `APP_IDENTITY_INVALID` | Forge returned an empty or malformed App identity/slug. |
+| `APP_IDENTITY_UNAVAILABLE` | App identity could not be fetched from the forge. |
+| `APP_PERMISSION_MISSING` | App or installation token lacks a required permission or returned an under-scoped level. |
+| `APP_TOKEN_OVERSCOPED` | Token request asked for `contents != "read"`, or forge granted any unrequested, unknown, or elevated permission (discarded uncached). |
+| `APP_TOKEN_REFUSED` | Forge refused to mint an installation token. |
+| `APP_TOKEN_INVALID` | Forge returned a malformed or empty installation token response. |
+| `APP_TOKEN_UNAVAILABLE` | Installation token could not be obtained. |
+
+### Refs, Authorization, History, and Snapshot Limits (11)
+
+| Code | Meaning |
+|---|---|
+| `REF_INVALID` | Commit SHA is missing, has surrounding whitespace, or fails hex-length validation. |
+| `BASE_MISMATCH` | Pull request base SHA does not match `--expected-base`, or compare merge base does not match. |
+| `HEAD_MISMATCH` | Pull request head SHA does not match `--expected-head`, or compare head does not match. |
+| `HEAD_MOVED` | Base or head SHA changed before posting (detected under the posting lock or prior to retry). |
+| `IDENTITY_IS_AUTHOR` | Authenticated reviewer identity matches the pull request author (checked in `verify`, initial `verify_pr`, and inside the posting lock). |
+| `FORK_HEAD` | Pull request comes from a fork while `allow_fork_reviews` is `false`. |
+| `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |
+| `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this head SHA, or clean refresh did not return `APPROVED`. |
+| `HISTORY_UNREADABLE` | Review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
+| `DIFF_TOO_LARGE` | Candidate diff, earlier review, compressed tarball, or decompressed tarball stream exceeds configured limits. |
+| `LOCK_UNSAFE` | Posting lock directory or lock file failed symlink, ownership, regular-file, permission (`0o077`), or `flock` checks. |
+
+### Forge and Clean Refresh (5)
+
+| Code | Meaning |
+|---|---|
+| `FORGE_ERROR` | Non-rate-limit forge API, redirect-refusal, or transport failure. |
+| `FORGE_TIMEOUT` | Forge HTTP request or response read timed out. |
+| `FORGE_INVALID_JSON` | Forge returned malformed JSON. Never triggers a POST retry. |
+| `FORGE_RATE_LIMITED` | Forge returned HTTP 429, rate-limit HTTP 403, or GraphQL `RATE_LIMITED`. |
+| `NOT_A_CLEAN_REFRESH` | Reserved refusal code when a clean-refresh proof fails closed. |
+
+### Reviewer Execution (7)
+
+| Code | Meaning |
+|---|---|
+| `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for planned M2 fallback.)* |
+| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured or reachable. *(Retryable for planned M2 fallback.)* |
+| `REVIEWER_STALLED` | Reserved for planned CLI reviewer stall detection (M2). *(Retryable for planned M2 fallback.)* |
+| `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2). *(Retryable for planned M2 fallback.)* |
+| `REVIEWER_TIMEOUT` | Reviewer exceeded its timeout or exhausted `max_turns`. |
+| `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
+| `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |
+
+### Verdict Validation and Cancellation (8)
+
+| Code | Meaning |
+|---|---|
+| `VERDICT_MISSING` | Verdict input or `verdict` field is empty/missing. |
+| `VERDICT_AMBIGUOUS` | Reserved refusal code for ambiguous multi-verdict output. |
+| `VERDICT_NOT_TERMINAL` | Reserved refusal code for non-terminal verdict output. |
+| `VERDICT_FENCED` | Reviewer wrapped verdict JSON in Markdown code fences. |
+| `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). |
+| `VERDICT_INCONSISTENT` | `APPROVE` included `BLOCKER`/`IMPORTANT` findings or `still_present` earlier findings, or `REQUEST_CHANGES` lacked any blocking/`still_present` finding. |
+| `VERDICT_INVALID` | Verdict exceeds `1 MiB`, is not a JSON object, has unknown/duplicate/case-mismatched/trailing tokens, contains invalid UTF-8, or fails closed enum/field checks. |
+| `CANCELLED` | Caller context was canceled (or caller deadline expired) during the run. |
