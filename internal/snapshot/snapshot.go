@@ -5,6 +5,7 @@ package snapshot
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -13,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -345,13 +347,18 @@ type limitCountingReader struct {
 	limit int64
 	read  int64
 	over  bool
+	label string
 }
 
 func (l *limitCountingReader) Read(p []byte) (int, error) {
+	label := l.label
+	if label == "" {
+		label = "tarball stream"
+	}
 	if l.over {
 		return 0, contract.NewRefusal(
 			contract.RefusalDiffTooLarge,
-			fmt.Sprintf("tarball compressed stream exceeds %d bytes", l.limit),
+			fmt.Sprintf("%s exceeds %d bytes", label, l.limit),
 		)
 	}
 	if len(p) == 0 {
@@ -368,7 +375,7 @@ func (l *limitCountingReader) Read(p []byte) (int, error) {
 		l.over = true
 		return n, contract.NewRefusal(
 			contract.RefusalDiffTooLarge,
-			fmt.Sprintf("tarball compressed stream exceeds %d bytes", l.limit),
+			fmt.Sprintf("%s exceeds %d bytes", label, l.limit),
 		)
 	}
 	return n, err
@@ -383,6 +390,17 @@ func extractTarGz(
 	maxExtracted int64,
 	maxEntries int,
 ) (retErr error) {
+	const headerOverhead = int64(1 << 20)
+	const maxSafeEntries = (math.MaxInt64 - headerOverhead) / 4096
+	if int64(maxEntries) > maxSafeEntries {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "tarball entry limit overflows")
+	}
+	headerAllowance := int64(maxEntries)*4096 + headerOverhead
+	if maxExtracted > math.MaxInt64-headerAllowance {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "tarball extraction limit overflows")
+	}
+	maxDecompressed := maxExtracted + headerAllowance
+
 	stageDir := filepath.Join(snapDir, "repository-stage")
 	if err := os.Mkdir(stageDir, 0o700); err != nil {
 		return fmt.Errorf("create repository staging dir: %w", err)
@@ -404,8 +422,15 @@ func extractTarGz(
 		}
 	}()
 
-	counted := &limitCountingReader{r: src, limit: maxCompressed}
-	gz, err := gzip.NewReader(counted)
+	counted := &limitCountingReader{
+		r:     src,
+		limit: maxCompressed,
+		label: "tarball compressed stream",
+	}
+	// Supply our own bufio.Reader so gzip.Reader does not hide trailing bytes
+	// inside an inaccessible internal buffer after EOF.
+	br := bufio.NewReader(counted)
+	gz, err := gzip.NewReader(br)
 	if err != nil {
 		var ref *contract.RefusalError
 		if errors.As(err, &ref) {
@@ -421,7 +446,14 @@ func extractTarGz(
 		}
 	}()
 
-	tr := tar.NewReader(gz)
+	// Bound ALL decompressed bytes (PAX/GNU extended headers, tar framing, and
+	// file bodies) before archive/tar parses headers.
+	decompressed := &limitCountingReader{
+		r:     gz,
+		limit: maxDecompressed,
+		label: "tarball decompressed stream",
+	}
+	tr := tar.NewReader(decompressed)
 	seenFiles := make(map[string]struct{})
 	seenExplicitDirs := make(map[string]struct{})
 	implicitDirs := make(map[string]struct{})
@@ -442,6 +474,18 @@ func extractTarGz(
 			break
 		}
 		if err != nil {
+			if decompressed.over {
+				return contract.NewRefusal(
+					contract.RefusalDiffTooLarge,
+					fmt.Sprintf("tarball decompressed stream exceeds %d bytes", maxDecompressed),
+				)
+			}
+			if counted.over {
+				return contract.NewRefusal(
+					contract.RefusalDiffTooLarge,
+					fmt.Sprintf("tarball compressed stream exceeds %d bytes", maxCompressed),
+				)
+			}
 			var ref *contract.RefusalError
 			if errors.As(err, &ref) {
 				return ref
@@ -542,6 +586,19 @@ func extractTarGz(
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return contract.WrapRefusal(contract.RefusalCancelled, "tarball extraction cancelled", err)
+	}
+	// Drain remaining gzip bytes through the decompressed bound so gzip CRC32/ISIZE
+	// are verified and post-tar padding inside the member counts toward the cap.
+	if _, err := io.Copy(io.Discard, decompressed); err != nil {
+		var ref *contract.RefusalError
+		if errors.As(err, &ref) {
+			return ref
+		}
+		return contract.WrapRefusal(contract.RefusalArgumentInvalid, "verify gzip tarball stream", err)
+	}
+
 	if err := gz.Close(); err != nil {
 		var ref *contract.RefusalError
 		if errors.As(err, &ref) {
@@ -550,6 +607,30 @@ func extractTarGz(
 		return contract.WrapRefusal(contract.RefusalArgumentInvalid, "close gzip stream", err)
 	}
 	gzClosed = true
+
+	// Refuse any trailing bytes after the single gzip member (including buffered
+	// bytes, concatenated streams, or over-cap suffixes).
+	if counted.over {
+		return contract.NewRefusal(
+			contract.RefusalDiffTooLarge,
+			fmt.Sprintf("tarball compressed stream exceeds %d bytes", maxCompressed),
+		)
+	}
+	if br.Buffered() > 0 {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "tarball contains trailing data after gzip stream")
+	}
+	var trailing [1]byte
+	tn, terr := br.Read(trailing[:])
+	if tn > 0 {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "tarball contains trailing data after gzip stream")
+	}
+	if terr != nil && !errors.Is(terr, io.EOF) {
+		var ref *contract.RefusalError
+		if errors.As(terr, &ref) {
+			return ref
+		}
+		return contract.WrapRefusal(contract.RefusalArgumentInvalid, "read trailing tarball data", terr)
+	}
 
 	// Close stageRoot before renaming directories (required on Windows).
 	if err := stageRoot.Close(); err != nil {
@@ -561,6 +642,9 @@ func extractTarGz(
 		var single string
 		for name := range topLevel {
 			single = name
+		}
+		if single == "" || single == "." || single == ".." || strings.ContainsAny(single, "/\\\x00") || hasWindowsDrivePrefix(single) {
+			return contract.NewRefusal(contract.RefusalArgumentInvalid, "unsafe top-level tarball directory name")
 		}
 		singlePath := filepath.Join(stageDir, filepath.FromSlash(single))
 		if err := os.Rename(singlePath, repoDir); err != nil {
@@ -598,17 +682,13 @@ func copyTarFile(
 		}
 	}()
 
+	limited := io.LimitReader(tr, maxRemaining+1)
 	buf := make([]byte, 32<<10)
 	for {
 		if err := ctx.Err(); err != nil {
 			return written, contract.WrapRefusal(contract.RefusalCancelled, "tarball extraction cancelled", err)
 		}
-		readCap := len(buf)
-		limitLeft := maxRemaining - written
-		if limitLeft < int64(readCap)-1 {
-			readCap = int(limitLeft + 1)
-		}
-		n, rerr := tr.Read(buf[:readCap])
+		n, rerr := limited.Read(buf)
 		if n > 0 {
 			if int64(n) > maxRemaining-written {
 				return written, contract.NewRefusal(

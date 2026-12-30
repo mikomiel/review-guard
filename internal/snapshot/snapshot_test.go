@@ -915,6 +915,51 @@ func TestDiffHeaderPaths(t *testing.T) {
 			diff:      `diff --git "a/\777.txt" "b/\777.txt"`,
 			wantError: contract.RefusalArgumentInvalid,
 		},
+		{
+			name:      "diff git absolute path rejected",
+			diff:      "diff --git /etc/passwd /etc/passwd\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "diff git double slash absolute path rejected",
+			diff:      "diff --git a//etc/passwd b//etc/passwd\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "diff git parent traversal rejected",
+			diff:      "diff --git a/sub/../../escape.txt b/sub/../../escape.txt\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "unified header absolute path rejected",
+			diff:      "--- /etc/passwd\n+++ /etc/passwd\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "unified header parent traversal rejected",
+			diff:      "--- a/../secret.txt\n+++ b/../secret.txt\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "rename parent traversal rejected",
+			diff:      "rename from ../old.txt\nrename to new.txt\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "quoted diff absolute path rejected",
+			diff:      "--- \"a//abs/path.txt\"\n+++ /dev/null\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name:      "windows drive prefix in diff rejected",
+			diff:      "+++ b/C:/Windows/file.txt\n",
+			wantError: contract.RefusalArgumentInvalid,
+		},
+		{
+			name: "double dots inside segment name allowed",
+			diff: "diff --git a/dir..name/file.go b/dir..name/file.go\n",
+			want: []string{"dir..name/file.go"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -933,6 +978,145 @@ func TestDiffHeaderPaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildTarballRejectsDecompressionBombsAndTrailingData(t *testing.T) {
+	t.Parallel()
+
+	makeHeader := func(name string, size int64, typeflag byte) [512]byte {
+		var hdr [512]byte
+		copy(hdr[0:100], name)
+		copy(hdr[100:108], "0000644\x00")
+		copy(hdr[108:116], "0000000\x00")
+		copy(hdr[116:124], "0000000\x00")
+		copy(hdr[124:136], octalField(size, 12))
+		copy(hdr[136:148], "00000000000\x00")
+		copy(hdr[148:156], "        ")
+		hdr[156] = typeflag
+		copy(hdr[257:263], "ustar\x00")
+		copy(hdr[263:265], "00")
+		var sum int64
+		for _, b := range hdr {
+			sum += int64(b)
+		}
+		copy(hdr[148:156], []byte(octalChecksum(sum)))
+		return hdr
+	}
+
+	compress := func(t *testing.T, data []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if _, err := gz.Write(data); err != nil {
+			t.Fatalf("gz.Write: %v", err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatalf("gz.Close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("oversized PAX header rejected by decompressed bound", func(t *testing.T) {
+		t.Parallel()
+		// With maxExtracted=1024 and maxEntries=2, maxDecompressed is ~1 MiB + 9 KiB.
+		// Emit two 600 KiB PAX headers (each under archive/tar's per-header cap,
+		// combined > maxDecompressed) so our decompressed stream cap triggers.
+		var tarBuf bytes.Buffer
+		for range 2 {
+			paxBody := "comment=" + strings.Repeat("a", 600<<10) + "\n"
+			paxRec := []byte(paxRecordLine(paxBody))
+			paxHdr := makeHeader("PaxHeaders.0/file", int64(len(paxRec)), tar.TypeXHeader)
+			tarBuf.Write(paxHdr[:])
+			tarBuf.Write(paxRec)
+			if pad := 512 - (len(paxRec) % 512); pad < 512 {
+				tarBuf.Write(make([]byte, pad))
+			}
+		}
+		fileHdr := makeHeader("repo/file.txt", 0, tar.TypeReg)
+		tarBuf.Write(fileHdr[:])
+		tarBuf.Write(make([]byte, 1024))
+
+		raw := compress(t, tarBuf.Bytes())
+		baseDir := t.TempDir()
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader:        bytes.NewReader(raw),
+			MaxTarExtractedBytes: 1024,
+			MaxTarEntries:        2,
+			TempBaseDir:          baseDir,
+		})
+		assertRefusalCode(t, err, contract.RefusalDiffTooLarge)
+		left, readErr := os.ReadDir(baseDir)
+		if readErr != nil || len(left) != 0 {
+			t.Fatalf("leaked temp dirs: left=%v err=%v", left, readErr)
+		}
+	})
+
+	t.Run("post-tar padding inside gzip member rejected by decompressed bound", func(t *testing.T) {
+		t.Parallel()
+		var tarBuf bytes.Buffer
+		fileHdr := makeHeader("repo/a.txt", 0, tar.TypeReg)
+		tarBuf.Write(fileHdr[:])
+		tarBuf.Write(make([]byte, 1024))
+		// Append 2 MiB of zeros after tar EOF blocks inside the same gzip member.
+		tarBuf.Write(make([]byte, 2<<20))
+
+		raw := compress(t, tarBuf.Bytes())
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader:        bytes.NewReader(raw),
+			MaxTarExtractedBytes: 1024,
+			MaxTarEntries:        2,
+			TempBaseDir:          t.TempDir(),
+		})
+		assertRefusalCode(t, err, contract.RefusalDiffTooLarge)
+	})
+
+	t.Run("trailing garbage bytes after gzip EOF rejected", func(t *testing.T) {
+		t.Parallel()
+		valid := makeTarGz(t, []tarEntry{{name: "repo/a.txt", body: "ok"}})
+		withTrailing := append(append([]byte(nil), valid...), []byte("trailing")...)
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader: bytes.NewReader(withTrailing),
+			TempBaseDir:   t.TempDir(),
+		})
+		assertRefusalCode(t, err, contract.RefusalArgumentInvalid)
+	})
+
+	t.Run("concatenated second gzip stream rejected", func(t *testing.T) {
+		t.Parallel()
+		first := makeTarGz(t, []tarEntry{{name: "repo/a.txt", body: "ok"}})
+		second := makeTarGz(t, []tarEntry{{name: "repo/b.txt", body: "extra"}})
+		combined := append(append([]byte(nil), first...), second...)
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader: bytes.NewReader(combined),
+			TempBaseDir:   t.TempDir(),
+		})
+		assertRefusalCode(t, err, contract.RefusalArgumentInvalid)
+	})
+
+	t.Run("over-cap trailing suffix after valid gzip EOF rejected", func(t *testing.T) {
+		t.Parallel()
+		valid := makeTarGz(t, []tarEntry{{name: "repo/a.txt", body: "ok"}})
+		withSuffix := append(append([]byte(nil), valid...), bytes.Repeat([]byte("z"), 64)...)
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader:         bytes.NewReader(withSuffix),
+			MaxTarCompressedBytes: int64(len(valid)),
+			TempBaseDir:           t.TempDir(),
+		})
+		assertRefusalCode(t, err, contract.RefusalDiffTooLarge)
+	})
+
+	t.Run("corrupt gzip CRC rejected", func(t *testing.T) {
+		t.Parallel()
+		valid := makeTarGz(t, []tarEntry{{name: "repo/a.txt", body: "ok"}})
+		corrupt := append([]byte(nil), valid...)
+		// Flip a byte in the CRC32 trailer (last 8 bytes are CRC32 + ISIZE).
+		corrupt[len(corrupt)-6] ^= 0xff
+		_, err := Build(context.Background(), BuildOptions{
+			TarballReader: bytes.NewReader(corrupt),
+			TempBaseDir:   t.TempDir(),
+		})
+		assertRefusalCode(t, err, contract.RefusalArgumentInvalid)
+	})
 }
 
 func TestExtractTarGzRejectsZeroReadCorruption(t *testing.T) {
@@ -968,6 +1152,12 @@ func FuzzDiffHeaderPaths(f *testing.F) {
 			}
 			if strings.ContainsRune(p, 0) {
 				t.Fatalf("NUL byte in path %q", p)
+			}
+			if strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || hasWindowsDrivePrefix(p) {
+				t.Fatalf("unsafe non-relative path %q", p)
+			}
+			if slices.Contains(strings.Split(p, "/"), "..") {
+				t.Fatalf("parent traversal in path %q", p)
 			}
 			if i > 0 && paths[i-1] >= p {
 				t.Fatalf("paths not strictly sorted/unique: %v", paths)

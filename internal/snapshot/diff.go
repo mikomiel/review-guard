@@ -267,11 +267,14 @@ func findQuotedSecondPath(rest string) int {
 }
 
 func normalizeDiffGitPair(aPath, bPath string) ([]string, error) {
-	if strings.ContainsRune(aPath, 0) || strings.ContainsRune(bPath, 0) {
-		return nil, fmt.Errorf("NUL byte in diff path")
-	}
 	aPath = strings.TrimPrefix(aPath, "a/")
 	bPath = strings.TrimPrefix(bPath, "b/")
+	if err := validateDiffRelPath(aPath); err != nil {
+		return nil, err
+	}
+	if err := validateDiffRelPath(bPath); err != nil {
+		return nil, err
+	}
 	if aPath == "" && bPath == "" {
 		return nil, fmt.Errorf("empty diff paths")
 	}
@@ -303,31 +306,67 @@ func parseUnifiedFileHeader(rest, prefix string) (string, error) {
 		if p == "/dev/null" {
 			return "", nil
 		}
-		return strings.TrimPrefix(p, prefix), nil
+		p = strings.TrimPrefix(p, prefix)
+		if err := validateDiffRelPath(p); err != nil {
+			return "", err
+		}
+		return p, nil
 	}
 	if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
 		rest = rest[:tab]
 	}
-	if strings.ContainsRune(rest, 0) {
-		return "", fmt.Errorf("NUL byte in unified header")
-	}
 	if rest == "/dev/null" {
 		return "", nil
 	}
-	return strings.TrimPrefix(rest, prefix), nil
+	rest = strings.TrimPrefix(rest, prefix)
+	if err := validateDiffRelPath(rest); err != nil {
+		return "", err
+	}
+	return rest, nil
 }
 
 func parsePlainOrQuotedPath(rest string) (string, error) {
 	if rest == "" {
 		return "", fmt.Errorf("empty path")
 	}
+	var p string
 	if strings.HasPrefix(rest, `"`) {
-		return unquoteGitPath(rest)
+		var err error
+		p, err = unquoteGitPath(rest)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		p = rest
 	}
-	if strings.ContainsRune(rest, 0) {
-		return "", fmt.Errorf("NUL byte in path")
+	if err := validateDiffRelPath(p); err != nil {
+		return "", err
 	}
-	return rest, nil
+	return p, nil
+}
+
+func validateDiffRelPath(p string) error {
+	if p == "" {
+		return nil
+	}
+	if strings.IndexByte(p, 0) >= 0 {
+		return fmt.Errorf("NUL byte in diff path")
+	}
+	if strings.IndexByte(p, '\\') >= 0 {
+		return fmt.Errorf("backslash in diff path")
+	}
+	if strings.HasPrefix(p, "/") {
+		return fmt.Errorf("absolute path in diff header")
+	}
+	if hasWindowsDrivePrefix(p) {
+		return fmt.Errorf("Windows drive prefix in diff header")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("parent directory traversal in diff header")
+		}
+	}
+	return nil
 }
 
 func unquoteGitPath(s string) (string, error) {
