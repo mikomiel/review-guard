@@ -5,6 +5,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -12,6 +13,10 @@ import (
 
 // TarballLimit caps compressed repository tarball downloads (64 MiB).
 const TarballLimit int64 = 64 << 20
+
+// ErrCompareNotAncestor marks compare failures caused by non-ancestor or
+// diverged commit pairs rather than transient forge faults.
+var ErrCompareNotAncestor = errors.New("compare commits not ancestor")
 
 // PullRequest holds forge-neutral metadata for a single pull request.
 type PullRequest struct {

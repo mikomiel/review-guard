@@ -18,6 +18,9 @@ var (
 	otherLocks   = make(map[string]*sync.Mutex)
 )
 
+// acquirePostLock on !unix platforms (including Windows) provides
+// process-local mutex coordination backed by forge review/comment history.
+// Cross-process OS file locking is not implemented on !unix.
 func acquirePostLock(lockRoot, repo string, pr int, identity string) (func(), error) {
 	if lockRoot == "" {
 		lockRoot = os.TempDir()

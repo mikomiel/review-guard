@@ -30,6 +30,26 @@ func CIReadTokenPermissions() map[string]string {
 	}
 }
 
+// IssueCommentReadPermissions returns a fresh copy of the downscoped
+// installation token permission set used to read issue comments.
+func IssueCommentReadPermissions() map[string]string {
+	return map[string]string{
+		"contents": "read",
+		"issues":   "read",
+		"metadata": "read",
+	}
+}
+
+// IssueCommentWritePermissions returns a fresh copy of the downscoped
+// installation token permission set used to post issue comments.
+func IssueCommentWritePermissions() map[string]string {
+	return map[string]string{
+		"contents": "read",
+		"issues":   "write",
+		"metadata": "read",
+	}
+}
+
 func permissionRank(level string) (int, bool) {
 	switch level {
 	case "read":

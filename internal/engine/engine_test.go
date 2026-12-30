@@ -78,6 +78,7 @@ type fakeForge struct {
 	evidence      *forge.ReviewEvidence
 	evidenceErr   error
 	diff          string
+	compareDiffFn func(baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error)
 	tarball       []byte
 
 	postReviewErrs   []error
@@ -155,6 +156,9 @@ func (f *fakeForge) ListReviewComments(context.Context, string, int) ([]forge.Co
 func (f *fakeForge) CompareDiff(_ context.Context, _, baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.compareDiffFn != nil {
+		return f.compareDiffFn(baseSHA, headSHA, maxBytes)
+	}
 	data := []byte(f.diff)
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return nil, contract.NewRefusal(contract.RefusalDiffTooLarge, "diff too large")
@@ -658,5 +662,168 @@ func TestValidateReviewerVerdictOverridesFilesRead(t *testing.T) {
 	}
 	if len(cleared.FilesRead) != 0 {
 		t.Fatalf("FilesRead = %+v, want empty slice", cleared.FilesRead)
+	}
+}
+
+func TestEngineForkReviewerAllowlist(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		allowFork            bool
+		forkAllowedReviewers []string
+		reviewerName         string
+		wantRefusal          contract.RefusalCode
+		wantRevCalls         int
+	}{
+		{
+			name:        "fork disabled returns FORK_HEAD",
+			allowFork:   false,
+			wantRefusal: contract.RefusalForkHead,
+		},
+		{
+			name:                 "fork enabled with empty allowlist returns FORK_REVIEWER_REFUSED",
+			allowFork:            true,
+			forkAllowedReviewers: nil,
+			reviewerName:         "primary",
+			wantRefusal:          contract.RefusalForkReviewerRefused,
+		},
+		{
+			name:                 "disallowed reviewer returns FORK_REVIEWER_REFUSED without calling reviewer",
+			allowFork:            true,
+			forkAllowedReviewers: []string{"primary"},
+			reviewerName:         "secondary",
+			wantRefusal:          contract.RefusalForkReviewerRefused,
+		},
+		{
+			name:                 "allowed reviewer succeeds",
+			allowFork:            true,
+			forkAllowedReviewers: []string{"primary"},
+			reviewerName:         "primary",
+			wantRevCalls:         1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.pr.IsFork = true
+			rev := &fakeReviewer{result: approveResult()}
+			eng, err := New(Options{
+				Forge:                ff,
+				Reviewer:             rev,
+				ReviewerName:         tc.reviewerName,
+				AllowFork:            tc.allowFork,
+				ForkAllowedReviewers: tc.forkAllowedReviewers,
+				LockRoot:             t.TempDir(),
+				TempBaseDir:          t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			res, err := eng.Review(context.Background(), RunRequest{
+				Repository:  testRepo,
+				PullRequest: 42,
+				Post:        PostReview,
+			})
+			if tc.wantRefusal != "" {
+				assertRefusal(t, err, tc.wantRefusal)
+				if res.OK || res.RefusalCode != tc.wantRefusal {
+					t.Fatalf("unexpected result: %+v", res)
+				}
+			} else if err != nil || !res.OK {
+				t.Fatalf("expected success, got res=%+v err=%v", res, err)
+			}
+			if rev.calls != tc.wantRevCalls {
+				t.Fatalf("reviewer calls = %d, want %d", rev.calls, tc.wantRevCalls)
+			}
+		})
+	}
+}
+
+func TestEngineInterdiffErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ErrCompareNotAncestor becomes non-fatal interdiff status", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.compareDiffFn = func(baseSHA, headSHA string, _ int64) (*forge.CompareResult, error) {
+			if baseSHA == testOldHeadSHA {
+				return nil, contract.WrapRefusal(contract.RefusalForgeError, "not found", forge.ErrCompareNotAncestor)
+			}
+			data := []byte(testSampleDiff)
+			sum := sha256.Sum256(data)
+			return &forge.CompareResult{
+				Status: "ahead", MergeBaseSHA: baseSHA, BaseSHA: baseSHA, HeadSHA: headSHA,
+				Diff: data, DiffSHA256: hex.EncodeToString(sum[:]), DiffBytes: int64(len(data)),
+				ChangedPaths: []string{"hello.go"},
+			}, nil
+		}
+		eng, _ := New(Options{
+			Forge:       ff,
+			Reviewer:    &fakeReviewer{result: approveResult()},
+			LockRoot:    t.TempDir(),
+			TempBaseDir: t.TempDir(),
+		})
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+			SinceHead:   testOldHeadSHA,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("expected non-fatal interdiff fallback, got res=%+v err=%v", res, err)
+		}
+		if res.InterdiffStatus != string(snapshot.InterdiffNotAncestor) {
+			t.Fatalf("InterdiffStatus = %q, want %q", res.InterdiffStatus, snapshot.InterdiffNotAncestor)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want contract.RefusalCode
+	}{
+		{
+			name: "plain FORGE_ERROR 500 propagates",
+			err:  contract.NewRefusal(contract.RefusalForgeError, "compare commits: HTTP 500"),
+			want: contract.RefusalForgeError,
+		},
+		{
+			name: "HEAD_MISMATCH propagates",
+			err:  contract.NewRefusal(contract.RefusalHeadMismatch, "head mismatch"),
+			want: contract.RefusalHeadMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.compareDiffFn = func(baseSHA, headSHA string, _ int64) (*forge.CompareResult, error) {
+				if baseSHA == testOldHeadSHA {
+					return nil, tc.err
+				}
+				data := []byte(testSampleDiff)
+				sum := sha256.Sum256(data)
+				return &forge.CompareResult{
+					Status: "ahead", MergeBaseSHA: baseSHA, BaseSHA: baseSHA, HeadSHA: headSHA,
+					Diff: data, DiffSHA256: hex.EncodeToString(sum[:]), DiffBytes: int64(len(data)),
+					ChangedPaths: []string{"hello.go"},
+				}, nil
+			}
+			eng, _ := New(Options{
+				Forge:       ff,
+				Reviewer:    &fakeReviewer{result: approveResult()},
+				LockRoot:    t.TempDir(),
+				TempBaseDir: t.TempDir(),
+			})
+			_, err := eng.Review(context.Background(), RunRequest{
+				Repository:  testRepo,
+				PullRequest: 42,
+				Post:        PostReview,
+				SinceHead:   testOldHeadSHA,
+			})
+			assertRefusal(t, err, tc.want)
+		})
 	}
 }

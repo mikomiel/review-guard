@@ -417,6 +417,148 @@ default_reviewer = "primary"
 	}
 }
 
+func TestReviewForkReviewerRefused(t *testing.T) {
+	const (
+		repo        = "example-org/example-repo"
+		forkRepo    = "fork-user/example-repo"
+		prNumber    = 9
+		baseSHA     = "1111111111111111111111111111111111111111"
+		headSHA     = "2222222222222222222222222222222222222222"
+		botIdentity = "my-reviewer[bot]"
+		apiKeyEnv   = "REVIEW_GUARD_FORK_TEST_OPENAI_KEY"
+	)
+
+	installToken := "test-fork-install-" + "tok-01"
+	openAIKey := "test-fork-openai-" + "key-01"
+	t.Setenv(apiKeyEnv, openAIKey)
+
+	dir := t.TempDir()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	keyPath := filepath.Join(dir, "fork-app-key.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":   123,
+				"slug": "my-reviewer",
+				"permissions": map[string]string{
+					"checks":        "read",
+					"contents":      "read",
+					"issues":        "write",
+					"metadata":      "read",
+					"pull_requests": "write",
+				},
+			})
+		case "/app/installations/456/access_tokens":
+			var req struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       installToken,
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": req.Permissions,
+			})
+		case fmt.Sprintf("/repos/%s/pulls/%d", repo, prNumber):
+			writeResp(http.StatusOK, map[string]any{
+				"number": prNumber,
+				"state":  "open",
+				"title":  "Fork PR",
+				"body":   "Fork PR body",
+				"user":   map[string]string{"login": "contributor"},
+				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]any{"full_name": repo, "fork": false}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]any{"full_name": forkRepo, "fork": true}},
+			})
+		default:
+			t.Errorf("unexpected github request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var llmCalls atomic.Int32
+	openAISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer openAISrv.Close()
+
+	cfgPath := filepath.Join(dir, "fork.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = %q
+private_key_file = %q
+api_base_url = %q
+git_remote_base = %q
+
+[policy]
+allow_fork_reviews = true
+fork_allowed_reviewers = ["primary"]
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-primary"
+api_key_env = %q
+
+[reviewers.secondary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-secondary"
+api_key_env = %q
+
+[routing]
+default_reviewer = "primary"
+`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, openAISrv.URL, apiKeyEnv, openAISrv.URL, apiKeyEnv)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"review",
+		"--config", cfgPath,
+		"--repository", repo,
+		"--pull-request", fmt.Sprintf("%d", prNumber),
+		"--reviewer", "secondary",
+	}, &stdout, &stderr)
+	if code != contract.ExitRefusal {
+		t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, contract.ExitRefusal, stdout.String(), stderr.String())
+	}
+	var res contract.ReviewResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal stdout JSON: %v", err)
+	}
+	if res.OK || res.RefusalCode != contract.RefusalForkReviewerRefused {
+		t.Fatalf("got OK=%v RefusalCode=%q, want false/%q", res.OK, res.RefusalCode, contract.RefusalForkReviewerRefused)
+	}
+	if got := llmCalls.Load(); got != 0 {
+		t.Fatalf("expected OpenAI backend not called, got %d calls", got)
+	}
+}
+
 func buildSmokeTarball(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer

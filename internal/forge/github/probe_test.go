@@ -30,24 +30,33 @@ func TestClientProbe(t *testing.T) {
 	setMode("ok")
 
 	var sawRateLimitAuth atomic.Pointer[string]
+	var sawIssueWrite atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/app":
+			perms := map[string]string{
+				"contents":      "read",
+				"issues":        "write",
+				"metadata":      "read",
+				"pull_requests": "write",
+				"checks":        "read",
+			}
+			if getMode() == "missing_issues_write" {
+				delete(perms, "issues")
+			}
 			writeJSONResp(t, w, http.StatusOK, map[string]any{
-				"id":   testAppID,
-				"slug": testAppSlug,
-				"permissions": map[string]string{
-					"contents":      "read",
-					"metadata":      "read",
-					"pull_requests": "write",
-					"checks":        "read",
-				},
+				"id":          testAppID,
+				"slug":        testAppSlug,
+				"permissions": perms,
 			})
 		case fmt.Sprintf("/app/installations/%d/access_tokens", testInstallID):
 			var reqBody struct {
 				Permissions map[string]string `json:"permissions"`
 			}
 			_ = json.UnmarshalRead(r.Body, &reqBody)
+			if reqBody.Permissions["issues"] == "write" && reqBody.Permissions["contents"] == "read" && reqBody.Permissions["metadata"] == "read" && len(reqBody.Permissions) == 3 {
+				sawIssueWrite.Store(true)
+			}
 			granted := reqBody.Permissions
 			if getMode() == "overscoped" {
 				granted = map[string]string{
@@ -108,6 +117,9 @@ func TestClientProbe(t *testing.T) {
 	if got := sawRateLimitAuth.Load(); got == nil || *got != "Bearer test-probe-tok-1" {
 		t.Fatalf("rate_limit Authorization header mismatch")
 	}
+	if !sawIssueWrite.Load() {
+		t.Fatalf("Probe did not verify IssueCommentWritePermissions token minting")
+	}
 
 	// Mutating returned permissions map does not affect cached client permissions.
 	res.Permissions["contents"] = "admin"
@@ -140,6 +152,12 @@ func TestClientProbe(t *testing.T) {
 	overscopedClient := newTestClientWithKeyFile(t, srv.URL, pkcs8, WithClock(func() time.Time { return now }))
 	_, err = overscopedClient.Probe(context.Background())
 	assertRefusal(t, err, contract.RefusalAppTokenOverscoped)
+
+	// Fresh client missing issues: write fails Probe with APP_PERMISSION_MISSING.
+	setMode("missing_issues_write")
+	missingIssuesClient := newTestClientWithKeyFile(t, srv.URL, pkcs8, WithClock(func() time.Time { return now }))
+	_, err = missingIssuesClient.Probe(context.Background())
+	assertRefusal(t, err, contract.RefusalAppPermissionMissing)
 }
 
 func TestClientGitFetchOptions(t *testing.T) {

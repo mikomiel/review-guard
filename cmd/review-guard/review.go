@@ -150,14 +150,15 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		return result, err
 	}
 	eng, err := engine.New(engine.Options{
-		Forge:        client,
-		Reviewer:     rev,
-		ReviewerName: name,
-		GitFetch:     client,
-		MaxDiffBytes: maxDiffBytes,
-		AllowFork:    cfg.Policy.AllowForkReviews,
-		Stderr:       stderr,
-		Timeout:      timeout,
+		Forge:                client,
+		Reviewer:             rev,
+		ReviewerName:         name,
+		GitFetch:             client,
+		MaxDiffBytes:         maxDiffBytes,
+		AllowFork:            cfg.Policy.AllowForkReviews,
+		ForkAllowedReviewers: cfg.Policy.ForkAllowedReviewers,
+		Stderr:               stderr,
+		Timeout:              timeout,
 	})
 	if err != nil {
 		return result, err

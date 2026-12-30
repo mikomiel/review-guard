@@ -48,21 +48,22 @@ type GitFetchOptionsProvider interface {
 
 // Options configures an Engine instance.
 type Options struct {
-	Forge             forge.Forge
-	Reviewer          reviewer.Reviewer
-	ReviewerName      string
-	GitFetch          GitFetchOptionsProvider
-	ProveCleanRefresh func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
-	MaxDiffBytes      int64
-	TarballLimit      int64
-	AllowFork         bool
-	LockRoot          string
-	TempBaseDir       string
-	LegacyPrefixes    []string
-	Stderr            io.Writer
-	MaxTurns          int
-	Timeout           time.Duration
-	Effort            string
+	Forge                forge.Forge
+	Reviewer             reviewer.Reviewer
+	ReviewerName         string
+	GitFetch             GitFetchOptionsProvider
+	ProveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
+	MaxDiffBytes         int64
+	TarballLimit         int64
+	AllowFork            bool
+	ForkAllowedReviewers []string
+	LockRoot             string
+	TempBaseDir          string
+	LegacyPrefixes       []string
+	Stderr               io.Writer
+	MaxTurns             int
+	Timeout              time.Duration
+	Effort               string
 }
 
 // RunRequest identifies one pull-request review run.
@@ -79,21 +80,22 @@ type RunRequest struct {
 
 // Engine executes exact-head reviews with fail-closed invariants.
 type Engine struct {
-	forge             forge.Forge
-	reviewer          reviewer.Reviewer
-	reviewerName      string
-	gitFetch          GitFetchOptionsProvider
-	proveCleanRefresh func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
-	maxDiffBytes      int64
-	tarballLimit      int64
-	allowFork         bool
-	lockRoot          string
-	tempBaseDir       string
-	legacyPrefixes    []string
-	stderr            io.Writer
-	maxTurns          int
-	timeout           time.Duration
-	effort            string
+	forge                forge.Forge
+	reviewer             reviewer.Reviewer
+	reviewerName         string
+	gitFetch             GitFetchOptionsProvider
+	proveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
+	maxDiffBytes         int64
+	tarballLimit         int64
+	allowFork            bool
+	forkAllowedReviewers []string
+	lockRoot             string
+	tempBaseDir          string
+	legacyPrefixes       []string
+	stderr               io.Writer
+	maxTurns             int
+	timeout              time.Duration
+	effort               string
 }
 
 // New validates opts and returns a configured Engine.
@@ -114,21 +116,22 @@ func New(opts Options) (*Engine, error) {
 		legacy = []string{verdict.DefaultLegacyMarkerPrefix}
 	}
 	return &Engine{
-		forge:             opts.Forge,
-		reviewer:          opts.Reviewer,
-		reviewerName:      opts.ReviewerName,
-		gitFetch:          opts.GitFetch,
-		proveCleanRefresh: opts.ProveCleanRefresh,
-		maxDiffBytes:      maxDiff,
-		tarballLimit:      tarLimit,
-		allowFork:         opts.AllowFork,
-		lockRoot:          opts.LockRoot,
-		tempBaseDir:       opts.TempBaseDir,
-		legacyPrefixes:    legacy,
-		stderr:            opts.Stderr,
-		maxTurns:          opts.MaxTurns,
-		timeout:           opts.Timeout,
-		effort:            opts.Effort,
+		forge:                opts.Forge,
+		reviewer:             opts.Reviewer,
+		reviewerName:         opts.ReviewerName,
+		gitFetch:             opts.GitFetch,
+		proveCleanRefresh:    opts.ProveCleanRefresh,
+		maxDiffBytes:         maxDiff,
+		tarballLimit:         tarLimit,
+		allowFork:            opts.AllowFork,
+		forkAllowedReviewers: slices.Clone(opts.ForkAllowedReviewers),
+		lockRoot:             opts.LockRoot,
+		tempBaseDir:          opts.TempBaseDir,
+		legacyPrefixes:       legacy,
+		stderr:               opts.Stderr,
+		maxTurns:             opts.MaxTurns,
+		timeout:              opts.Timeout,
+		effort:               opts.Effort,
 	}, nil
 }
 
@@ -441,8 +444,13 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	if req.ExpectedHead != "" && headSHA != req.ExpectedHead {
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", headSHA, req.ExpectedHead))
 	}
-	if prCopy.IsFork && !e.allowFork {
-		return nil, contract.NewRefusal(contract.RefusalForkHead, "fork pull request reviews are disabled")
+	if prCopy.IsFork {
+		if !e.allowFork {
+			return nil, contract.NewRefusal(contract.RefusalForkHead, "fork pull request reviews are disabled")
+		}
+		if len(e.forkAllowedReviewers) == 0 || e.reviewerName == "" || !slices.Contains(e.forkAllowedReviewers, e.reviewerName) {
+			return nil, contract.NewRefusal(contract.RefusalForkReviewerRefused, fmt.Sprintf("reviewer %q is not allowed to review fork pull requests", e.reviewerName))
+		}
 	}
 	if strings.EqualFold(identity, prCopy.Author) {
 		return nil, contract.NewRefusal(contract.RefusalIdentityIsAuthor, "reviewer identity matches pull request author")
@@ -751,9 +759,12 @@ func (e *Engine) fetchInterdiff(ctx context.Context, repo, sinceHead, headSHA st
 	}
 	inter, err := e.forge.CompareDiff(ctx, repo, sinceHead, headSHA, e.maxDiffBytes)
 	if err != nil {
+		if errors.Is(err, forge.ErrCompareNotAncestor) {
+			return nil, snapshot.InterdiffNotAncestor, nil
+		}
 		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
 			switch ref.Code {
-			case contract.RefusalBaseMismatch, contract.RefusalHeadMismatch, contract.RefusalForgeError:
+			case contract.RefusalBaseMismatch:
 				return nil, snapshot.InterdiffNotAncestor, nil
 			case contract.RefusalDiffTooLarge:
 				return nil, snapshot.InterdiffTooLarge, nil

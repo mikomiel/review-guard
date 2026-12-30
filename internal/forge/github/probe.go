@@ -46,6 +46,9 @@ func (c *Client) Probe(ctx context.Context) (*ProbeResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := c.InstallationToken(ctx, IssueCommentWritePermissions()); err != nil {
+		return nil, err
+	}
 
 	endpoint := c.apiBaseURL + "/rate_limit"
 	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil, token, "application/vnd.github+json")
