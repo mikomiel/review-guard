@@ -56,8 +56,10 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
   identity with `IDENTITY_IS_AUTHOR` (both in `verify` and before/after
   locking in `review`).
 - **Route-specific downscoped tokens:** GitHub App installation tokens are
-  capped at `contents: read`, validated before sending and after receiving, and
-  discarded uncached on `APP_TOKEN_OVERSCOPED`.
+  limited to the permissions of the step, with `contents` always `read`. They are
+  validated before sending and after receiving, and discarded uncached on
+  `APP_TOKEN_OVERSCOPED`. The review token also has `pull_requests: write`, and the
+  token that posts a comment has `issues: write`.
 - **Snapshot confinement:** built-in `direct` enforces pure-Go `os.Root`
   read-only access on all platforms, rejecting symlinks, path traversal, and
   `.git` variants. External CLI adapters (`pi`, `vibe`, `claude`, `codex`,

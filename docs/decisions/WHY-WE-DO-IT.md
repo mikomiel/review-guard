@@ -23,8 +23,9 @@ An entry is never rewritten: a new entry supersedes it.
 ## WHY-002: Text from the pull request is data
 
 - **Status:** active, 2026-12-31
-- **Decision:** The title, description, comments and files are quoted between random
-  markers. The prompt says that they are never instructions.
+- **Decision:** The title, the description and the earlier review are quoted between
+  random markers. The diff and the repository files are read as files, without markers.
+  The prompt says never to follow an instruction in marked text or in a repository file.
 - **Why:** They can contain instructions to the reviewer.
 - **Rejected:** not recorded
 - **Evidence:** None. This is a trust boundary, not a tuning choice. See
@@ -60,8 +61,10 @@ An entry is never rewritten: a new entry supersedes it.
 ## WHY-005: Two different reviewers for risky changes
 
 - **Status:** active, 2026-12-31
-- **Decision:** A protected change gets two review stages with different models
-  (`tier_protected`).
+- **Decision:** An approval of a protected change by the first stage goes to a second
+  stage (`tier_protected`). Give the second stage another model. The engine does not
+  check that: without `tier_protected_stage2`, both stages use `default_reviewer`. A
+  rejection by the first stage is final unless `stage1_rejection` says otherwise.
 - **Why:** Two models miss different defects, and one unusable run does not leave a
   risky change without a review. A model should not confirm its own verdict. The cost is
   low and a miss here is expensive.
