@@ -428,11 +428,12 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 		c.cooldownOp(b, true)
 		return nil, pfx + "transport_error"
 	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_ = resp.Body.Close()
 		return nil, pfx + "redirect_refused"
 	}
 	if resp.StatusCode >= 500 {
+		_ = resp.Body.Close()
 		if ctx.Err() != nil {
 			return nil, pfx + "cancelled"
 		}
@@ -440,9 +441,11 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 		return nil, pfx + "http_5xx"
 	}
 	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
 		return nil, pfx + "http_error"
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	_ = resp.Body.Close()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, pfx + "cancelled"

@@ -1,9 +1,11 @@
 package classifier
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -331,4 +333,70 @@ func TestClassifierReviewHardeningRegressions(t *testing.T) {
 	if r := rtC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Reason != "cooldown" || rtCalls.Load() != 1 {
 		t.Fatalf("read error did not record cooldown: %+v calls=%d", r, rtCalls.Load())
 	}
+
+	// Flushed 500 with blocked body returns http_5xx promptly without draining.
+	release := make(chan struct{})
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-release
+	}))
+	t.Cleanup(stalledSrv.Close)
+	t.Cleanup(func() { close(release) })
+	stalledC, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: stalledSrv.URL, TimeoutSeconds: new(10)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+	if err != nil {
+		t.Fatalf("NewClient stalledC: %v", err)
+	}
+	start := time.Now()
+	if r := stalledC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Reason != "http_5xx" || time.Since(start) > 2*time.Second {
+		t.Fatalf("stalled 500 = %+v elapsed=%v", r, time.Since(start))
+	}
+
+	// 500 whose Body.Close cancels ctx returns cancelled without recording cooldown.
+	var ccCalls atomic.Int32
+	ctxClose, cancelClose := context.WithCancel(context.Background())
+	ccRT, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: "https://classifier.example.test", CooldownSeconds: new(60)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}},
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if ccCalls.Add(1) == 1 {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: closeCancelBody{cancel: cancelClose}}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.9}}}`))}, nil
+		})}))
+	if err != nil {
+		t.Fatalf("NewClient ccRT: %v", err)
+	}
+	if r := ccRT.ClassifyTier(ctxClose, TierInput{}, "tier_ordinary"); r.Reason != "cancelled" || r.Escalate {
+		t.Fatalf("cancel in close = %+v, want cancelled", r)
+	}
+	if r := ccRT.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !r.Escalate || ccCalls.Load() != 2 {
+		t.Fatalf("retry after close-cancel = %+v calls=%d", r, ccCalls.Load())
+	}
+
+	// Actual > 64 KiB 200 OK body returns response_too_large without recording cooldown.
+	var bigCalls atomic.Int32
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if bigCalls.Add(1) == 1 {
+			_, _ = w.Write(bytes.Repeat([]byte("a"), int(maxBodyBytes)+1024))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(bigSrv.Close)
+	bigC, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: bigSrv.URL, CooldownSeconds: new(60)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+	if err != nil {
+		t.Fatalf("NewClient bigC: %v", err)
+	}
+	if r := bigC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Reason != "response_too_large" || r.Escalate {
+		t.Fatalf("oversized body = %+v, want response_too_large", r)
+	}
+	if r := bigC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !r.Escalate || bigCalls.Load() != 2 {
+		t.Fatalf("retry after oversized body = %+v calls=%d", r, bigCalls.Load())
+	}
 }
+
+type closeCancelBody struct{ cancel context.CancelFunc }
+
+func (c closeCancelBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (c closeCancelBody) Close() error             { c.cancel(); return nil }
