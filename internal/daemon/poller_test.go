@@ -12,6 +12,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 type fakeSource struct {
@@ -362,5 +363,58 @@ func TestPollerMidRunCloseCancelsReview(t *testing.T) {
 	}
 	if rep.Decisions[0].Action != ActionSkipped || !strings.Contains(rep.Decisions[0].Reason, "closed or merged") {
 		t.Fatalf("unexpected decision on mid-run close: %+v", rep.Decisions[0])
+	}
+}
+
+func TestPollerMergeConflictsAndBaseChange(t *testing.T) {
+	t.Parallel()
+	base1, base2, head := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	framed := verdict.FrameReviewBody(verdict.FrameOptions{Base: base1, Head: head, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}})
+	mk := func(num int, m, ms, baseSHA, body string) github.PolledPullRequest {
+		return github.PolledPullRequest{
+			Repository: "example-org/example-repo", Number: num, State: "OPEN",
+			Mergeable: m, MergeStateStatus: ms, BaseSHA: baseSHA, HeadSHA: head,
+			HasTargetLabel: true, LabelActor: "maintainer", OwnReviewState: "APPROVED", OwnReviewBody: body,
+		}
+	}
+	cfg := baseTriggers()
+	cfg.MaxReviewsPerPass = intPtr(2)
+	src := &fakeSource{prs: []github.PolledPullRequest{
+		mk(1, "CONFLICTING", "CLEAN", base1, ""),
+		mk(2, "MERGEABLE", "DIRTY", base1, ""),
+		mk(3, "UNKNOWN", "UNKNOWN", base1, ""),
+		mk(4, "MERGEABLE", "CLEAN", base1, framed),
+		mk(5, "MERGEABLE", "CLEAN", base2, framed),
+		mk(6, "MERGEABLE", "CLEAN", base1, ""),
+	}}
+	var reviewed []int
+	p, err := NewPoller(Options{Triggers: cfg, Source: src, ReviewPR: func(_ context.Context, pr github.PolledPullRequest) (*contract.ReviewResult, error) {
+		reviewed = append(reviewed, pr.Number)
+		if pr.Number == 6 {
+			return nil, contract.NewRefusal(contract.RefusalMergeConflict, "mergeable=false")
+		}
+		return &contract.ReviewResult{OK: true, Posted: &contract.PostedReview{Kind: "review", Event: "APPROVED"}}, nil
+	}})
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+	rep, err := p.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	wantActions := []Action{ActionSkipped, ActionSkipped, ActionSkipped, ActionSkipped, ActionReviewed, ActionSkipped}
+	for i, w := range wantActions {
+		if rep.Decisions[i].Action != w || rep.Decisions[i].RetryAttempts != 0 {
+			t.Fatalf("decision[%d] = %+v, want action=%s retries=0", i, rep.Decisions[i], w)
+		}
+	}
+	if rep.Decisions[5].RefusalCode != contract.RefusalMergeConflict || len(reviewed) != 2 || reviewed[0] != 5 || reviewed[1] != 6 {
+		t.Fatalf("unexpected reviewed=%v d5=%+v", reviewed, rep.Decisions[5])
+	}
+	if len(src.removed) != 1 || src.removed[0] != "example-org/example-repo#review-guard" {
+		t.Fatalf("removed = %v, want only PR#5 label removed", src.removed)
+	}
+	if len(p.retries) != 0 {
+		t.Fatalf("retries = %+v, want empty", p.retries)
 	}
 }
