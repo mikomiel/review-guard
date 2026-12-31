@@ -25,6 +25,7 @@ same 88 matches.
 | Can a score drop false findings? | Area under the curve about 0.5, a coin toss | WHY-006, WONT-004 |
 | Can an author refute a finding? | Correct answers accepted 9 of 9 times. Pure persuasion refused 3 of 3 times by one model at high effort, and accepted by three cheaper settings in 1 of 2 tries each | WHY-008 |
 | Do callers in the prompt help? | A real caller of the changed code was in none of 15 lists | WONT-011 |
+| Does a second check of blocking findings by the same model help? | Private set, two runs: right blocks 14 to 11 of 30, blocked good changes 5 to 5 of 36 (low effort) or 4 of 36 (high effort) | WONT-013 |
 
 These numbers are observations, not controlled experiments:
 
@@ -38,7 +39,8 @@ These numbers are observations, not controlled experiments:
 ## Limits
 
 - The private set is small. A difference of two or three defects can be chance.
-- Two runs of the same prompt can differ by several defects.
+- Two runs of the same prompt can differ by several defects: they disagreed in 55 of 233
+  pairs on defects and in 10 of 54 pairs on good changes.
 - The models were low-cost models of one period.
 - Nobody checked by hand how many rejections of the first or second stage were right.
 - The label "later repaired" is noisy.
