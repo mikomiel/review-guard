@@ -159,3 +159,17 @@ If you have the result that "Revisit when" names, open an issue with the numbers
 - **Rejected:** not recorded
 - **Evidence:** None measured.
 - **Revisit when:** A test on real multi-round changes shows no missed defect.
+
+## WONT-013: No second model call that confirms each blocking finding
+
+- **Status:** active, 2026-12-31
+- **Decision:** We do not let the same low-cost model check its own blocking findings in a
+  second call and drop those that it refutes.
+- **Why:** The second call drops right findings more often than wrong ones.
+- **Rejected:** The check at low and at high effort.
+- **Evidence:** On 33 private cases with two runs, right blocks fell from 14 to 11 of 30
+  at both efforts. Blocked good changes went from 5 to 5 of 36 at low effort and to 4 of
+  36 at high effort. See
+  [measurements](../research-reports/2026-12-31-review-measurements.md).
+- **Revisit when:** A stronger or different model does the check, and it removes more wrong
+  blocks than right ones.
