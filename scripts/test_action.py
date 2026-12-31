@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -85,6 +87,109 @@ class ActionAndWorkflowTest(unittest.TestCase):
         triggers = example[True] if True in example else example["on"]
         self.assertIn("workflow_run", triggers)
         self.assertNotIn("pull_request", triggers)
+        target_if = example["jobs"]["target"]["if"]
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", target_if)
+        self.assertNotIn("pull_request_review", target_if)
+        find_step = next(s for s in example["jobs"]["target"]["steps"] if s.get("id") == "find")
+        self.assertNotIn("[0].number", find_step["run"])
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("jq") is None, "runs bash + jq resolver script")
+    def test_example_pr_resolver(self) -> None:
+        example = load_yaml(EXAMPLE_PATH)
+        find_step = next(s for s in example["jobs"]["target"]["steps"] if s.get("id") == "find")
+        script = find_step["run"]
+        repo = "example-org/example-repo"
+        head = "a" * 40
+        other_head = "b" * 40
+
+        def run_resolver(event_prs: object, gh_responses: dict[str, object]) -> tuple[int, str, str]:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                resp_file = root / "responses.json"
+                resp_file.write_text(json.dumps(gh_responses), encoding="utf-8")
+                gh_shim = bin_dir / "gh"
+                gh_shim.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "data = json.load(open(os.environ['FAKE_GH_RESP'], encoding='utf-8'))\n"
+                    "endpoint = sys.argv[2]\n"
+                    "if endpoint not in data:\n"
+                    "    print(f'unexpected endpoint: {endpoint}', file=sys.stderr)\n"
+                    "    raise SystemExit(9)\n"
+                    "print(json.dumps(data[endpoint]))\n",
+                    encoding="utf-8",
+                )
+                gh_shim.chmod(0o755)
+                out_file = root / "github_output"
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "GH_TOKEN": "synthetic-token",
+                    "FAKE_GH_RESP": str(resp_file),
+                    "REPO": repo,
+                    "HEAD_SHA": head,
+                    "EVENT_PRS": json.dumps(event_prs),
+                    "GITHUB_OUTPUT": str(out_file),
+                }
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+                out_text = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
+                return res.returncode, out_text, res.stderr
+
+        # (a1) Single matching PR from EVENT_PRS verified via pulls/<n>.
+        rc, out, err = run_resolver(
+            [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
+            {f"repos/{repo}/pulls/42": {"number": 42, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}}},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"pr=42\nhead={head}\n")
+
+        # (a2) Empty/null EVENT_PRS falls back to commits/<sha>/pulls.
+        rc, out, err = run_resolver(
+            None,
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
+                    {"number": 7, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                    {"number": 8, "state": "closed", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                ]
+            },
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"pr=7\nhead={head}\n")
+
+        # (b1) EVENT_PRS PR closed/moved on verification -> clean skip (exit 0, empty output).
+        rc, out, err = run_resolver(
+            [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
+            {f"repos/{repo}/pulls/42": {"number": 42, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": other_head}}},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+
+        # (b2) Wrong-repo fallback PR -> clean skip (exit 0, empty output).
+        rc, out, err = run_resolver(
+            [],
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
+                    {"number": 9, "state": "open", "base": {"repo": {"full_name": "other-org/other-repo"}}, "head": {"sha": head}}
+                ]
+            },
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+
+        # (c) Two ambiguous open PRs sharing head -> fail closed (exit 1, empty output).
+        rc, out, err = run_resolver(
+            [],
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
+                    {"number": 11, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                    {"number": 12, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                ]
+            },
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("ambiguous", err)
 
     @unittest.skipIf(os.name == "nt", "runs bash validation script")
     def test_validate_step_accepts_good_and_rejects_bad_inputs(self) -> None:
