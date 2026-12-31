@@ -162,7 +162,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, f"pr=42\nhead={head}\n")
 
-        # (a2) Empty/null EVENT_PRS falls back to commits/<sha>/pulls matching head_repo + head_branch.
+        # (a2) Empty/null EVENT_PRS with single matching open fork PR resolves cleanly.
         rc, out, err = run_resolver(
             None,
             {
@@ -173,17 +173,65 @@ class ActionAndWorkflowTest(unittest.TestCase):
                         "base": {"repo": {"full_name": repo}},
                         "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
                     },
+                ],
+                f"repos/{repo}/pulls/7": {
+                    "number": 7,
+                    "state": "open",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                },
+            },
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"pr=7\nhead={head}\n")
+
+        # (a3) Single closed fork PR matching head coordinates skips cleanly (exit 0, empty output).
+        rc, out, err = run_resolver(
+            [],
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
                     {
                         "number": 8,
                         "state": "closed",
                         "base": {"repo": {"full_name": repo}},
                         "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
                     },
-                ]
+                ],
+                f"repos/{repo}/pulls/8": {
+                    "number": 8,
+                    "state": "closed",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                },
             },
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out, f"pr=7\nhead={head}\n")
+        self.assertEqual(out, "")
+
+        # (a4) Closed originating PR (base: main) + open PR (base: release) sharing identical
+        # head coordinates -> fails closed (exit 1, empty output).
+        rc, out, err = run_resolver(
+            None,
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
+                    {
+                        "number": 31,
+                        "state": "closed",
+                        "base": {"ref": "main", "repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
+                    {
+                        "number": 32,
+                        "state": "open",
+                        "base": {"ref": "release", "repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("ambiguous pull requests sharing head coordinates", err)
 
         # (b1) EVENT_PRS PR closed/moved on verification -> clean skip (exit 0, empty output).
         rc, out, err = run_resolver(
@@ -234,7 +282,13 @@ class ActionAndWorkflowTest(unittest.TestCase):
                         "base": {"repo": {"full_name": repo}},
                         "head": {"sha": head, "repo": {"full_name": "other-fork/example-repo"}, "ref": "other-branch"},
                     },
-                ]
+                ],
+                f"repos/{repo}/pulls/21": {
+                    "number": 21,
+                    "state": "closed",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                },
             },
         )
         self.assertEqual(rc, 0, err)
@@ -321,6 +375,14 @@ class ActionAndWorkflowTest(unittest.TestCase):
 
         review_exists_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "REVIEW_EXISTS"})
         head_moved_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "HEAD_MOVED"})
+        forge_err_json = json.dumps(
+            {
+                "schema": "review-guard.v1",
+                "ok": False,
+                "refusal_code": "FORGE_ERROR",
+                "refusal_detail": 'clean refresh review returned event "COMMENTED", want APPROVED',
+            }
+        )
 
         rc, kv = run_action("true", 2, review_exists_json)
         self.assertEqual(rc, 0)
@@ -335,6 +397,10 @@ class ActionAndWorkflowTest(unittest.TestCase):
         rc, kv = run_action("true", 2, head_moved_json)
         self.assertEqual(rc, 2)
         self.assertEqual(kv["refusal-code"], "HEAD_MOVED")
+
+        rc, kv = run_action("true", 2, forge_err_json)
+        self.assertEqual(rc, 2)
+        self.assertEqual(kv["refusal-code"], "FORGE_ERROR")
 
         rc, kv = run_action("true", 1, review_exists_json)
         self.assertEqual(rc, 1)

@@ -781,7 +781,7 @@ func (e *Engine) tryCleanRefresh(
 		return nil, err
 	}
 	if !strings.EqualFold(posted.Event, "APPROVED") {
-		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("clean refresh review returned event %q, want APPROVED", posted.Event))
+		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("clean refresh review returned event %q, want APPROVED", posted.Event))
 	}
 
 	result.CleanRefresh.Approved = true
