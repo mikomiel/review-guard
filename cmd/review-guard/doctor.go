@@ -30,19 +30,23 @@ type doctorReviewerStatus struct {
 }
 
 type doctorReport struct {
-	Schema        string                          `json:"schema"`
-	OK            bool                            `json:"ok"`
-	ConfigValid   bool                            `json:"config_valid"`
-	GitHubEnabled bool                            `json:"github_enabled"`
-	KeySource     string                          `json:"key_source"`
-	KeyEnvSet     *bool                           `json:"key_env_set,omitzero"`
-	Reviewers     map[string]doctorReviewerStatus `json:"reviewers,omitzero"`
-	GitAvailable  bool                            `json:"git_available"`
-	GitVersion    string                          `json:"git_version,omitzero"`
-	Probe         *github.ProbeResult             `json:"probe,omitzero"`
-	Warnings      []string                        `json:"warnings,omitzero"`
-	RefusalCode   contract.RefusalCode            `json:"refusal_code,omitzero"`
-	RefusalDetail string                          `json:"refusal_detail,omitzero"`
+	Schema             string                          `json:"schema"`
+	OK                 bool                            `json:"ok"`
+	ConfigValid        bool                            `json:"config_valid"`
+	GitHubEnabled      bool                            `json:"github_enabled"`
+	ForgejoEnabled     bool                            `json:"forgejo_enabled,omitzero"`
+	KeySource          string                          `json:"key_source"`
+	KeyEnvSet          *bool                           `json:"key_env_set,omitzero"`
+	ForgejoTokenSource string                          `json:"forgejo_token_source,omitzero"`
+	ForgejoTokenEnvSet *bool                           `json:"forgejo_token_env_set,omitzero"`
+	ForgejoIdentity    string                          `json:"forgejo_identity,omitzero"`
+	Reviewers          map[string]doctorReviewerStatus `json:"reviewers,omitzero"`
+	GitAvailable       bool                            `json:"git_available"`
+	GitVersion         string                          `json:"git_version,omitzero"`
+	Probe              *github.ProbeResult             `json:"probe,omitzero"`
+	Warnings           []string                        `json:"warnings,omitzero"`
+	RefusalCode        contract.RefusalCode            `json:"refusal_code,omitzero"`
+	RefusalDetail      string                          `json:"refusal_detail,omitzero"`
 }
 
 type boundedBuf struct {
@@ -72,7 +76,8 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	cfgPath := fs.String("config", "", "path to TOML configuration file")
-	probe := fs.Bool("probe", false, "verify GitHub App identity, token minting, and rate limits")
+	forgeName := fs.String("forge", "", "forge adapter for --probe: github or forgejo (auto-selected when only one is enabled)")
+	probe := fs.Bool("probe", false, "verify forge identity and (for GitHub) token minting and rate limits")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -98,7 +103,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		Schema:    contract.SchemaVersion,
 		KeySource: "none",
 	}
-	err := executeDoctor(ctx, *cfgPath, *probe, &report)
+	err := executeDoctor(ctx, *cfgPath, *forgeName, *probe, &report)
 	if err != nil {
 		report.OK = false
 		exitCode := contract.ExitCodeFor(err)
@@ -125,7 +130,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	return writeJSON(stdout, stderr, report)
 }
 
-func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *doctorReport) error {
+func executeDoctor(ctx context.Context, cfgPath, requestedForge string, doProbe bool, report *doctorReport) error {
 	report.GitAvailable, report.GitVersion = detectGitVersion(ctx)
 
 	cfg, err := config.LoadFile(cfgPath)
@@ -139,7 +144,7 @@ func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *do
 	report.Warnings = routing.SingleProviderWarnings(cfg)
 
 	ghCfg := cfg.Forge.GitHub
-	report.GitHubEnabled = (ghCfg.Enabled == nil || *ghCfg.Enabled) && ghCfg.AppID > 0
+	report.GitHubEnabled = githubConfigEnabled(ghCfg)
 
 	switch {
 	case ghCfg.PrivateKeyFile != "":
@@ -154,6 +159,19 @@ func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *do
 		report.KeySource = "none"
 	}
 
+	fjCfg := cfg.Forge.Forgejo
+	report.ForgejoEnabled = forgejoConfigEnabled(fjCfg)
+	switch {
+	case fjCfg.TokenFile != "":
+		report.ForgejoTokenSource = "file"
+	case fjCfg.TokenEnv != "":
+		report.ForgejoTokenSource = "env"
+		envSet := os.Getenv(fjCfg.TokenEnv) != ""
+		report.ForgejoTokenEnvSet = &envSet
+	case report.ForgejoEnabled:
+		report.ForgejoTokenSource = "none"
+	}
+
 	if len(cfg.Reviewers) > 0 {
 		reviewers := make(map[string]doctorReviewerStatus, len(cfg.Reviewers))
 		for name, rc := range cfg.Reviewers {
@@ -166,22 +184,27 @@ func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *do
 	}
 
 	if doProbe {
-		if !report.GitHubEnabled {
-			return contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
-		}
 		var maxDiffBytes int64
 		if cfg.Policy.MaxDiffBytes != nil {
 			maxDiffBytes = *cfg.Policy.MaxDiffBytes
 		}
-		client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+		sel, err := selectForge(cfg, requestedForge, maxDiffBytes)
 		if err != nil {
 			return err
 		}
-		res, err := client.Probe(ctx)
-		if err != nil {
-			return err
+		if sel.kind == "forgejo" {
+			identity, err := sel.forgejoClient.GetIdentity(ctx)
+			if err != nil {
+				return err
+			}
+			report.ForgejoIdentity = identity
+		} else {
+			res, err := sel.githubClient.Probe(ctx)
+			if err != nil {
+				return err
+			}
+			report.Probe = res
 		}
-		report.Probe = res
 	}
 	return nil
 }
@@ -208,10 +231,11 @@ func detectGitVersion(ctx context.Context) (bool, string) {
 
 func writeDoctorUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
-		"Usage: %s doctor --config PATH [--probe]\n\n"+
+		"Usage: %s doctor --config PATH [--forge NAME] [--probe]\n\n"+
 			"Options:\n"+
 			"  --config PATH    Path to TOML configuration file\n"+
-			"  --probe          Verify GitHub App identity, token minting, and rate limits\n"+
+			"  --forge NAME     Forge adapter for --probe: github or forgejo (auto-selected when unique)\n"+
+			"  --probe          Verify forge identity and (for GitHub) token minting and rate limits\n"+
 			"  -h, --help       Print this usage message\n",
 		binaryName,
 	)
