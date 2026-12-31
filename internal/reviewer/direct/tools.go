@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -60,6 +61,9 @@ type Toolbox struct {
 
 	mu        sync.Mutex
 	filesRead []contract.FileRead
+	// readRanges holds only what the read tool returned. filesRead also holds
+	// grep hits, which do not count as reading a file.
+	readRanges []contract.FileRead
 }
 
 // NewToolbox canonicalizes snapshotDir and opens it with os.Root.
@@ -224,6 +228,109 @@ func (t *Toolbox) recordFileRead(fr contract.FileRead) {
 	t.mu.Unlock()
 }
 
+// unreadLines returns the line ranges of the snapshot file rel that no read
+// call returned, for example "1, 201-450". It returns "" when reads cover the
+// whole file.
+//
+// A line that read cut ("[line truncated]") counts as read. No tool can return
+// the rest of such a line, so to require it would make every change with one
+// very long line, such as a generated file, impossible to approve.
+func (t *Toolbox) unreadLines(rel string) (string, error) {
+	total, err := t.countLines(rel)
+	if err != nil {
+		return "", err
+	}
+
+	t.mu.Lock()
+	reads := slices.Clone(t.readRanges)
+	t.mu.Unlock()
+	slices.SortFunc(reads, func(a, b contract.FileRead) int {
+		return cmp.Compare(a.StartLine, b.StartLine)
+	})
+
+	var gaps []string
+	next := 1 // first line not yet covered
+	addGap := func(last int) {
+		switch {
+		case last == next:
+			gaps = append(gaps, strconv.Itoa(next))
+		case last > next:
+			gaps = append(gaps, fmt.Sprintf("%d-%d", next, last))
+		}
+	}
+	for _, fr := range reads {
+		if fr.Path != rel || fr.StartLine == 0 {
+			continue
+		}
+		addGap(fr.StartLine - 1)
+		next = max(next, fr.EndLine+1)
+	}
+	addGap(total)
+	return strings.Join(gaps, ", "), nil
+}
+
+// countLines counts the lines of rel the same way read numbers them.
+func (t *Toolbox) countLines(rel string) (int, error) {
+	f, err := t.openRegular(rel)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, 32<<10)
+	lines := 0
+	last := byte('\n')
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			lines += bytes.Count(buf[:n], []byte{'\n'})
+			last = buf[n-1]
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read %q: %w", rel, err)
+		}
+	}
+	if last != '\n' {
+		lines++
+	}
+	return lines, nil
+}
+
+// openRegular opens a regular, non-symlink file inside the snapshot root.
+func (t *Toolbox) openRegular(rel string) (*os.File, error) {
+	linfo, err := t.root.Lstat(rel)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", rel, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("symlinks are not permitted: %q", rel)
+	}
+	if linfo.IsDir() {
+		return nil, fmt.Errorf("%q is a directory", rel)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", rel)
+	}
+
+	f, err := t.root.Open(rel)
+	if err != nil {
+		return nil, fmt.Errorf("open %q: %w", rel, err)
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat open %q: %w", rel, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%q is not a regular file", rel)
+	}
+	return f, nil
+}
+
 // Execute runs one read-only tool confined to the snapshot root.
 func (t *Toolbox) Execute(ctx context.Context, name string, rawArgs []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -282,33 +389,11 @@ func (t *Toolbox) execRead(ctx context.Context, raw []byte) (string, error) {
 		endLine = startLine + maxReadLines - 1
 	}
 
-	linfo, err := t.root.Lstat(rel)
+	f, err := t.openRegular(rel)
 	if err != nil {
-		return "", fmt.Errorf("stat %q: %w", rel, err)
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("symlinks are not permitted: %q", rel)
-	}
-	if linfo.IsDir() {
-		return "", fmt.Errorf("%q is a directory", rel)
-	}
-	if !linfo.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", rel)
-	}
-
-	f, err := t.root.Open(rel)
-	if err != nil {
-		return "", fmt.Errorf("open %q: %w", rel, err)
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
-
-	finfo, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("stat open %q: %w", rel, err)
-	}
-	if !finfo.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", rel)
-	}
 
 	probe, err := readProbe(f)
 	if err != nil {
@@ -370,11 +455,15 @@ func (t *Toolbox) execRead(ctx context.Context, raw []byte) (string, error) {
 	if truncated {
 		out.WriteString(readTruncMarker)
 	}
-	t.recordFileRead(contract.FileRead{
+	fr := contract.FileRead{
 		Path:      rel,
 		StartLine: firstEmitted,
 		EndLine:   lastEmitted,
-	})
+	}
+	t.recordFileRead(fr)
+	t.mu.Lock()
+	t.readRanges = append(t.readRanges, fr)
+	t.mu.Unlock()
 	return capToolUTF8(out.String(), maxToolOutputBytes), nil
 }
 

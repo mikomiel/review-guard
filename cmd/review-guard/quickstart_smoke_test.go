@@ -299,6 +299,10 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 							"id": "call_read_1",
 							"type": "function",
 							"function": {"name": "read", "arguments": "{\"path\":\"repository/app.go\"}"}
+						}, {
+							"id": "call_read_diff",
+							"type": "function",
+							"function": {"name": "read", "arguments": "{\"path\":\"candidate.diff\"}"}
 						}]
 					}
 				}],
@@ -432,8 +436,8 @@ default_reviewer = "primary"
 	if !revRes.OK || revRes.Posted == nil || revRes.Posted.Event != "APPROVED" {
 		t.Fatalf("unexpected review result: %+v", revRes)
 	}
-	if revRes.Verdict == nil || len(revRes.Verdict.FilesRead) == 0 || revRes.Verdict.FilesRead[0].Path != "repository/app.go" {
-		t.Fatalf("expected files_read to contain repository/app.go, got %+v", revRes.Verdict)
+	if revRes.Verdict == nil || len(revRes.Verdict.FilesRead) != 2 || revRes.Verdict.FilesRead[0].Path != "candidate.diff" || revRes.Verdict.FilesRead[1].Path != "repository/app.go" {
+		t.Fatalf("expected files_read candidate.diff and repository/app.go, got %+v", revRes.Verdict)
 	}
 
 	posted := postedReview.Load()
@@ -790,6 +794,10 @@ func TestReviewTieredFallback(t *testing.T) {
 							"id": "call_read_1",
 							"type": "function",
 							"function": {"name": "read", "arguments": "{\"path\":\"repository/app.go\"}"}
+						}, {
+							"id": "call_read_diff",
+							"type": "function",
+							"function": {"name": "read", "arguments": "{\"path\":\"candidate.diff\"}"}
 						}]
 					}
 				}],
@@ -883,8 +891,8 @@ tier_ordinary_chain = ["primary", "secondary"]
 	if primaryCalls.Load() != 1 || secondaryTurn.Load() != 2 {
 		t.Fatalf("unexpected call counts: primary=%d secondary=%d", primaryCalls.Load(), secondaryTurn.Load())
 	}
-	if res.Verdict == nil || len(res.Verdict.FilesRead) == 0 || res.Verdict.FilesRead[0].Path != "repository/app.go" {
-		t.Fatalf("expected files_read to contain repository/app.go, got %+v", res.Verdict)
+	if res.Verdict == nil || len(res.Verdict.FilesRead) != 2 || res.Verdict.FilesRead[0].Path != "candidate.diff" || res.Verdict.FilesRead[1].Path != "repository/app.go" {
+		t.Fatalf("expected files_read candidate.diff and repository/app.go, got %+v", res.Verdict)
 	}
 }
 
