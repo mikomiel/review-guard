@@ -5,7 +5,9 @@ services:
     user: "65532:65532"
     read_only: true
     tmpfs:
-      - "/tmp:rw,noexec,nosuid,size=64m"
+      # >= 256m per concurrent review (64 MiB tarball + 128 MiB extracted
+      # snapshot + headroom); default max_concurrent = 2 -> 512m. Scale with max_concurrent.
+      - "/tmp:rw,noexec,nosuid,size=512m"
     cap_drop:
       - "ALL"
     security_opt:
@@ -17,10 +19,10 @@ services:
     env_file:
       - /etc/review-guard/env
     volumes:
-      # Any private_key_file or webhook_secret_file must be owned by UID 65532
-      # with mode 0600 on Unix.
-      - /etc/review-guard/review-guard.toml:/etc/review-guard/review-guard.toml:ro
-      - /etc/review-guard/app.pem:/etc/review-guard/app.pem:ro
+      # Mounts review-guard.toml plus any private_key_file or webhook_secret_file
+      # under /etc/review-guard/. Secret files must be owned by UID 65532 with
+      # mode 0600 on Unix; review-guard.toml must be readable by UID 65532.
+      - /etc/review-guard:/etc/review-guard:ro
     command:
       - "serve"
       - "--config"

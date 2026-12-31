@@ -60,10 +60,15 @@ Defaults and bounds enforced by `internal/config`:
 ## Docker Compose
 
 Use [`examples/docker-compose.yml`](../examples/docker-compose.yml). The image
-runs as non-root `65532:65532` with a read-only root filesystem, `64m`
-`noexec,nosuid` `/tmp` tmpfs, all Linux capabilities dropped, and no shell.
-Ensure any mounted `private_key_file` or `webhook_secret_file` is owned by UID
-`65532` with mode `0600` on Unix.
+runs as non-root `65532:65532` with a read-only root filesystem, a `512m`
+`noexec,nosuid` `/tmp` tmpfs default, all Linux capabilities dropped, and no
+shell. Size `/tmp` to at least `max_concurrent * 256m` (`64 MiB` tarball +
+`128 MiB` extracted snapshot + headroom; the default `max_concurrent = 2` needs
+`512m`). The compose file mounts `/etc/review-guard:/etc/review-guard:ro` so
+`review-guard.toml`, any `private_key_file`, and any `webhook_secret_file` under
+`/etc/review-guard/` are available inside the container. Ensure secret files
+(`private_key_file` and `webhook_secret_file`) are owned by UID `65532` with
+mode `0600` on Unix, and `review-guard.toml` is readable by UID `65532`.
 
 ```sh
 docker compose -f examples/docker-compose.yml up -d

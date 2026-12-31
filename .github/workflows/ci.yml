@@ -123,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(docker inspect --format '{{.Config.User}}' review-guard:ci-smoke)" = "65532:65532"
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL \
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m --cap-drop=ALL \
             review-guard:ci-smoke --version | jq --exit-status '.name == "review-guard" and .version == "0.0.1"'
           cat > "$RUNNER_TEMP/smoke.toml" <<'EOF'
           [forge.github]
@@ -144,25 +144,26 @@ jobs:
           default_reviewer = "primary"
           EOF
           chmod 0644 "$RUNNER_TEMP/smoke.toml"
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL \
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m --cap-drop=ALL \
             -v "$RUNNER_TEMP/smoke.toml:/etc/review-guard/smoke.toml:ro" \
             -e REVIEW_GUARD_SMOKE_KEY=synthetic \
             review-guard:ci-smoke doctor --config /etc/review-guard/smoke.toml |
             jq --exit-status '.ok == true and .git_available == true'
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL \
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m --cap-drop=ALL \
             --entrypoint /usr/bin/git review-guard:ci-smoke init --bare /tmp/smoke.git
-          err="$(printf '' | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL \
-            --entrypoint /usr/libexec/git-core/git-remote-https review-guard:ci-smoke 2>&1 || true)"
+          rc=0
+          err="$(printf '' | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m --cap-drop=ALL \
+            --entrypoint /usr/libexec/git-core/git-remote-https review-guard:ci-smoke 2>&1)" || rc=$?
           printf '%s\n' "$err"
-          if printf '%s\n' "$err" | grep -Eq 'Error loading shared library|not found|No such file'; then
+          test "$rc" -eq 1
+          printf '%s\n' "$err" | grep -qF 'usage: git remote-curl'
+          cid="$(docker create review-guard:ci-smoke)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          entries="$(docker export "$cid" | tar -t)"
+          if printf '%s\n' "$entries" | grep -Eq '^(\./)?(bin/sh|bin/ash|bin/bash|usr/bin/sh|usr/bin/ash|usr/bin/bash|bin/busybox|sbin/apk)$'; then
+            printf 'unexpected shell or package manager found in container\n' >&2
             exit 1
           fi
-          for sh in /bin/sh /bin/ash /bin/bash /usr/bin/sh; do
-            if docker run --rm --network none --read-only --cap-drop=ALL --entrypoint "$sh" review-guard:ci-smoke >/dev/null 2>&1; then
-              printf 'unexpected shell executable found: %s\n' "$sh" >&2
-              exit 1
-            fi
-          done
 
   shared-scan:
     permissions:
