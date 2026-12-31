@@ -105,6 +105,8 @@ Downloads the head repository `.tar.gz` into a `0600` temp file (removed via `de
 - Random-hex untrusted quotation fences (`prompt.Fence`, 8-byte `crypto/rand` hex nonce with collision re-roll) wrapping PR metadata, title, body, optional focus, and optional earlier review.
 - 4-step procedure (**Map**, **Trace**, **Refute**, **Classify**), closed severity rubric (`BLOCKER`, `IMPORTANT`, `OPTIONAL`, `PRE_EXISTING`, `RUNTIME_ONLY_GAP`), and strict raw-JSON output instructions matching `contract.Verdict`.
 
+The role sentence, the procedure, and the rubric come from the embedded profile `internal/prompt/default.toml`. The security notice, the fences, the output format, and the consistency rules stay in Go code.
+
 ### 9. `run_reviewer` & `validate_verdict`
 
 When configured with `routing.Router` (default in `review-guard review`), Step 9 delegates execution to `(*routing.Router).Run` (`internal/routing/`):
