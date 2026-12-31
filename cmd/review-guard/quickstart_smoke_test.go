@@ -821,6 +821,7 @@ func TestReviewTieredFallback(t *testing.T) {
 	}))
 	defer secondarySrv.Close()
 
+	stateDir := filepath.Join(dir, "state")
 	cfgPath := filepath.Join(dir, "tiered.toml")
 	cfgTOML := fmt.Sprintf(`
 [forge.github]
@@ -856,7 +857,14 @@ api_key_env = %q
 [routing]
 default_reviewer = "primary"
 tier_ordinary_chain = ["primary", "secondary"]
-`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, primarySrv.URL, primaryEnv, secondarySrv.URL, secondEnv)
+
+[state]
+dir = %q
+
+[stop_rule]
+enabled = true
+max_rejections = 3
+`, botIdentity, keyPath, ghSrv.URL, ghSrv.URL, primarySrv.URL, primaryEnv, secondarySrv.URL, secondEnv, stateDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -893,6 +901,30 @@ tier_ordinary_chain = ["primary", "secondary"]
 	}
 	if res.Verdict == nil || len(res.Verdict.FilesRead) != 2 || res.Verdict.FilesRead[0].Path != "candidate.diff" || res.Verdict.FilesRead[1].Path != "repository/app.go" {
 		t.Fatalf("expected files_read candidate.diff and repository/app.go, got %+v", res.Verdict)
+	}
+
+	// The configured state directory holds one receipt and one streak.
+	stored, err := filepath.Glob(filepath.Join(stateDir, "*.json"))
+	if err != nil || len(stored) != 2 {
+		t.Fatalf("state files = %v, %v, want a receipt and a streak", stored, err)
+	}
+
+	// This forge never shows the posted review, so only the receipt can stop a
+	// second paid review of the same head.
+	stdout.Reset()
+	stderr.Reset()
+	code = runSmokeCLI(t, smokeBin, []string{
+		"review", "--config", cfgPath, "--repository", repo, "--pull-request", fmt.Sprintf("%d", prNumber), "--post", "review",
+	}, &stdout, &stderr)
+	res = contract.ReviewResult{}
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal second review JSON: %v", err)
+	}
+	if code != contract.ExitRefusal || res.RefusalCode != contract.RefusalReceiptBlocked {
+		t.Fatalf("second run: exit = %d, refusal = %q", code, res.RefusalCode)
+	}
+	if primaryCalls.Load() != 1 || secondaryTurn.Load() != 2 {
+		t.Fatalf("second run called a model: primary=%d secondary=%d", primaryCalls.Load(), secondaryTurn.Load())
 	}
 }
 

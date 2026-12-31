@@ -17,6 +17,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/reviewer/cli"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/review-guard/internal/stoprule"
 )
 
 func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -189,6 +190,9 @@ func executeReviewWithClient(
 		AllowFork:            cfg.Policy.AllowForkReviews,
 		ForkAllowedReviewers: cfg.Policy.ForkAllowedReviewers,
 		Stderr:               stderr,
+		StateDir:             cfg.State.Dir,
+		ForgeURL:             cfg.Forge.GitHub.APIBaseURL,
+		StopRule:             stoprule.Config{Enabled: cfg.StopRule.Enabled, MaxRejections: cfg.StopRule.MaxRejections},
 	})
 	if err != nil {
 		return result, err

@@ -198,8 +198,9 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `diff_bytes` | `int64` | Byte length of the authoritative compare diff. |
 | `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
+| `demoted_findings` | `array` | Findings that the stop rule demoted, as the reviewer wrote them. In `verdict` the same findings are `OPTIONAL`. |
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
-| `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
+| `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). Together with `ok: false` it means that the forge has the review, but the local state could not be written. Run the same review again to settle it. |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
 
 ## Content-Free `review_step` Telemetry (`stderr`)
@@ -213,14 +214,14 @@ During `review`, the engine writes newline-delimited JSON objects to `stderr` vi
 Fields emitted per step:
 
 - `event`: always `"review_step"`
-- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `post_review`)
+- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`). `receipt` and `complete_receipt` appear only when `state.dir` is set and the run writes a receipt. When a stored result is reused, `run_reviewer` is `"skipped"`.
 - `status`: `"ok"`, `"refusal"`, `"skipped"`, or `"error"`
 - `duration_ms`: step duration in milliseconds
 - `repository`: target `OWNER/NAME`
 - `pull_request`: pull request number
 - `refusal_code`: included only when `status` is `"refusal"`
 
-## Refusal Codes (46)
+## Refusal Codes (49)
 
 All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
 
@@ -229,7 +230,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | Code | Meaning |
 |---|---|
 | `ARGUMENT_INVALID` | Invalid CLI input, repository format, post mode, focus length, tarball entry, or diff header path. |
-| `CONFIG_INVALID` | Invalid TOML syntax, unknown/duplicate/case-colliding config field, inline secret, invalid endpoint URL, missing reviewer, or unsupported reviewer kind. |
+| `CONFIG_INVALID` | Invalid TOML syntax, unknown/duplicate/case-colliding config field, inline secret, invalid endpoint URL, missing reviewer, unsupported reviewer kind, `stop_rule` enabled without `state.dir`, or `max_rejections` outside `1..999`. |
 | `APP_CONFIG_MISSING` | `forge.github` is disabled or `app_id` is unset. |
 | `APP_CONFIG_UNSAFE` | Private-key file path is unsafe (relative, `..`, symlink, directory, or group/world-readable on Unix). |
 
@@ -248,7 +249,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `APP_TOKEN_INVALID` | Forge returned a malformed or empty installation token response. |
 | `APP_TOKEN_UNAVAILABLE` | Installation token could not be obtained. |
 
-### Refs, Authorization, History, and Snapshot Limits (11)
+### Refs, Authorization, History, and Snapshot Limits (14)
 
 | Code | Meaning |
 |---|---|
@@ -260,9 +261,12 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `FORK_HEAD` | Pull request comes from a fork while `allow_fork_reviews` is `false`. |
 | `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |
 | `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this head SHA, or clean refresh did not return `APPROVED`. |
-| `HISTORY_UNREADABLE` | Review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
+| `RECEIPT_BUSY` | Another process runs this exact review now. No model call was made. Wait for it, then run again. |
+| `RECEIPT_BLOCKED` | The receipt permits no automatic step: both attempts failed or were interrupted, the failure cannot be retried, the stored findings are cut off, or the forge no longer shows a review that was posted. The detail names the file in `state.dir`; remove it to permit a new review. |
+| `PUBLICATION_UNCERTAIN` | An earlier run may have posted this review, and the forge history could not be read to prove it. Nothing was posted. Run again when the forge answers. |
+| `HISTORY_UNREADABLE` | A stored receipt or streak is damaged (never overwritten), review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
 | `DIFF_TOO_LARGE` | Candidate diff, earlier review, compressed tarball, or decompressed tarball stream exceeds configured limits. |
-| `LOCK_UNSAFE` | Posting lock directory or lock file failed symlink, ownership, regular-file, permission (`0o077`), or `flock` checks. |
+| `LOCK_UNSAFE` | Posting lock directory, posting lock file, `state.dir`, or a file in it failed symlink, ownership, regular-file, permission (`0o077`), or `flock` checks. |
 
 ### Forge and Clean Refresh (5)
 
@@ -288,6 +292,8 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |
 
 ### Verdict Validation and Cancellation (8)
+
+Every `VERDICT_*` code advances a fallback chain to its next reviewer, unless the unusable answer names a rejection. It becomes the refusal of the run when no reviewer is left.
 
 | Code | Meaning |
 |---|---|

@@ -2,6 +2,8 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -96,6 +98,22 @@ func NewRouter(cfg *config.Config, factory Factory) (*Router, error) {
 // Policy returns a copy of the policy configuration governing this router.
 func (r *Router) Policy() config.PolicyConfig {
 	return r.cfg.Policy
+}
+
+// Fingerprint digests the reviewers, routes, and policy that decide how a change
+// is reviewed. It holds no secret: the configuration names environment
+// variables, never their values.
+func (r *Router) Fingerprint() (string, error) {
+	data, err := contract.MarshalDeterministicJSON(struct {
+		Reviewers map[string]config.ReviewerConfig
+		Routing   config.RoutingConfig
+		Policy    config.PolicyConfig
+	}{r.cfg.Reviewers, r.cfg.Routing, r.cfg.Policy})
+	if err != nil {
+		return "", contract.WrapRefusal(contract.RefusalConfigInvalid, "encode review route", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ValidateForkRoute verifies before clean-refresh or model execution that a
@@ -331,11 +349,6 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	out.Stage1Model = s1.model
 	out.Stage1Verdict = string(s1.verdict.Verdict)
 
-	if s1.verdict.Verdict == contract.VerdictIncomplete {
-		out.Verdict = nil
-		return out, contract.NewRefusal(contract.RefusalVerdictIncomplete, "stage 1 reviewer returned REVIEW_INCOMPLETE")
-	}
-
 	if len(stage2Raw) == 0 {
 		return out, nil
 	}
@@ -414,6 +427,8 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 	var lastErr error
 
 	for i, name := range chain {
+		// Only the usage of an earlier unusable answer is kept.
+		cr.verdict, cr.rawOutput, cr.filesRead, cr.reviewerUsed, cr.model = nil, "", nil, "", ""
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < r.fallbackMargin {
 			return cr, contract.NewRefusal(contract.RefusalReviewerTimeout, fmt.Sprintf("insufficient budget remaining for fallback reviewer %q", name))
@@ -447,17 +462,20 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		}
 
 		if err == nil {
-			parsed, verr := validateOutputVerdict(res)
+			var parsed *contract.Verdict
+			parsed, err = validateOutputVerdict(res)
+			if err == nil && parsed.Verdict == contract.VerdictIncomplete {
+				err = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+			}
 			cr.reviewerUsed = name
 			cr.model = res.Model
 			cr.rawOutput = res.RawOutput
-			cr.usage = res.Usage
+			cr.usage = addUsage(cr.usage, res.Usage)
 			cr.filesRead = slices.Clone(res.FilesRead)
 			cr.verdict = parsed
-			if verr != nil {
-				return cr, verr
+			if err == nil {
+				return cr, nil
 			}
-			return cr, nil
 		}
 
 		lastErr = err
@@ -475,7 +493,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			Detail:   capUTF8(err.Error(), maxFallbackDetailByte),
 		})
 
-		if !contract.IsRetryableReviewerRefusal(code) {
+		if !contract.IsRetryableReviewerRefusal(code) && (!isUnusableAnswer(code) || namesRejection(res)) {
 			return cr, err
 		}
 	}
@@ -483,6 +501,45 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		lastErr = contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewers available in chain")
 	}
 	return cr, lastErr
+}
+
+// isUnusableAnswer reports whether a reviewer answered, but its answer holds no
+// usable decision. Another reviewer can still decide, so the chain goes on.
+func isUnusableAnswer(code contract.RefusalCode) bool {
+	switch code {
+	case contract.RefusalVerdictMissing,
+		contract.RefusalVerdictAmbiguous,
+		contract.RefusalVerdictNotTerminal,
+		contract.RefusalVerdictFenced,
+		contract.RefusalVerdictIncomplete,
+		contract.RefusalVerdictInconsistent,
+		contract.RefusalVerdictInvalid:
+		return true
+	default:
+		return false
+	}
+}
+
+// rejectionWords are the exact protocol words of a rejection.
+var rejectionWords = []string{
+	string(contract.VerdictRequestChanges),
+	`"` + string(contract.SeverityBlocker) + `"`,
+	`"` + string(contract.SeverityImportant) + `"`,
+}
+
+// namesRejection reports whether an unusable answer asks for changes or holds a
+// blocking finding. The next reviewer must not approve over it, so the chain
+// stops there.
+func namesRejection(res reviewer.Result) bool {
+	raw := res.RawOutput
+	if strings.TrimSpace(raw) == "" {
+		data, err := contract.MarshalDeterministicJSON(res.Verdict)
+		if err != nil {
+			return true
+		}
+		raw = string(data)
+	}
+	return slices.ContainsFunc(rejectionWords, func(word string) bool { return strings.Contains(raw, word) })
 }
 
 func asUnavailableRefusal(name string, err error) error {
@@ -531,20 +588,24 @@ func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {
 	out.FilesRead = s2.filesRead
 	out.ReviewerUsed = s2.reviewerUsed
 	out.ReviewerModel = s2.model
-	out.Usage = contract.Usage{
-		InputTokens:      s1Usage.InputTokens + s2.usage.InputTokens,
-		OutputTokens:     s1Usage.OutputTokens + s2.usage.OutputTokens,
-		CacheReadTokens:  s1Usage.CacheReadTokens + s2.usage.CacheReadTokens,
-		CacheWriteTokens: s1Usage.CacheWriteTokens + s2.usage.CacheWriteTokens,
-		ToolCalls:        s1Usage.ToolCalls + s2.usage.ToolCalls,
-		LatencyMS:        s1Usage.LatencyMS + s2.usage.LatencyMS,
-	}
+	out.Usage = addUsage(s1Usage, s2.usage)
 	if out.PrimaryReviewer == "" && s2.primaryReviewer != "" {
 		out.PrimaryReviewer = s2.primaryReviewer
 		out.PrimaryRefusal = s2.primaryRefusal
 	}
 	if len(s2.attempts) > 0 {
 		out.FallbackAttempts = append(out.FallbackAttempts, s2.attempts...)
+	}
+}
+
+func addUsage(a, b contract.Usage) contract.Usage {
+	return contract.Usage{
+		InputTokens:      a.InputTokens + b.InputTokens,
+		OutputTokens:     a.OutputTokens + b.OutputTokens,
+		CacheReadTokens:  a.CacheReadTokens + b.CacheReadTokens,
+		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
+		ToolCalls:        a.ToolCalls + b.ToolCalls,
+		LatencyMS:        a.LatencyMS + b.LatencyMS,
 	}
 }
 

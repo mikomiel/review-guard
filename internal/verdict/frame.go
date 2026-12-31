@@ -29,6 +29,7 @@ type FrameOptions struct {
 	Base             string
 	Head             string
 	Verdict          *contract.Verdict
+	Demoted          []contract.Finding // findings that the stop rule demoted
 	ReviewerText     string
 	MarkerPrefix     string
 	BaseMarkerPrefix string
@@ -70,7 +71,7 @@ func FrameReviewBody(opts FrameOptions) string {
 
 	var content strings.Builder
 	if opts.Verdict != nil {
-		renderVerdictMarkdown(&content, opts.Verdict)
+		renderVerdictMarkdown(&content, opts.Verdict, opts.Demoted)
 	}
 	if opts.ReviewerText != "" {
 		if content.Len() > 0 {
@@ -184,8 +185,17 @@ func sanitizeMarkerValue(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict) {
+func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict, demoted []contract.Finding) {
 	fmt.Fprintf(b, "**Verdict:** `%s`", v.Verdict)
+	// The notice comes first, so that the size cap cannot cut it off.
+	if len(demoted) > 0 {
+		fmt.Fprintf(b, "\n\n### Demoted by the stop rule\n"+
+			"Earlier heads of this pull request were rejected repeatedly. %d finding(s) below were reported as `%s` and now count as `%s`:\n",
+			len(demoted), contract.SeverityImportant, contract.SeverityOptional)
+		for _, f := range demoted {
+			fmt.Fprintf(b, "- `%s`: %s\n", findingLocation(f), f.Summary)
+		}
+	}
 	if v.VerdictBasis != "" {
 		b.WriteString("\n\n")
 		b.WriteString(v.VerdictBasis)
@@ -205,11 +215,7 @@ func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict) {
 		for _, f := range v.Findings {
 			fmt.Fprintf(b, "- **%s**", f.Severity)
 			if f.Path != "" {
-				if f.Line > 0 {
-					fmt.Fprintf(b, " `%s:%d`", f.Path, f.Line)
-				} else {
-					fmt.Fprintf(b, " `%s`", f.Path)
-				}
+				fmt.Fprintf(b, " `%s`", findingLocation(f))
 			}
 			fmt.Fprintf(b, ": %s\n", f.Summary)
 			if f.Detail != "" {
@@ -226,6 +232,13 @@ func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict) {
 			fmt.Fprintf(b, "- `%s`\n", p)
 		}
 	}
+}
+
+func findingLocation(f contract.Finding) string {
+	if f.Line > 0 {
+		return fmt.Sprintf("%s:%d", f.Path, f.Line)
+	}
+	return f.Path
 }
 
 // ExtractRecordedChange extracts the recorded base and head from a framed

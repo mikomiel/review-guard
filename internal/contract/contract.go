@@ -44,6 +44,9 @@ const (
 	RefusalForkHead               RefusalCode = "FORK_HEAD"
 	RefusalForkReviewerRefused    RefusalCode = "FORK_REVIEWER_REFUSED"
 	RefusalReviewExists           RefusalCode = "REVIEW_EXISTS"
+	RefusalReceiptBusy            RefusalCode = "RECEIPT_BUSY"
+	RefusalReceiptBlocked         RefusalCode = "RECEIPT_BLOCKED"
+	RefusalPublicationUncertain   RefusalCode = "PUBLICATION_UNCERTAIN"
 	RefusalHistoryUnreadable      RefusalCode = "HISTORY_UNREADABLE"
 	RefusalDiffTooLarge           RefusalCode = "DIFF_TOO_LARGE"
 	RefusalLockUnsafe             RefusalCode = "LOCK_UNSAFE"
@@ -95,6 +98,9 @@ func IsValidRefusalCode(code RefusalCode) bool {
 		RefusalForkHead,
 		RefusalForkReviewerRefused,
 		RefusalReviewExists,
+		RefusalReceiptBusy,
+		RefusalReceiptBlocked,
+		RefusalPublicationUncertain,
 		RefusalHistoryUnreadable,
 		RefusalDiffTooLarge,
 		RefusalLockUnsafe,
@@ -361,6 +367,7 @@ type ReviewResult struct {
 	DiffBytes        int64               `json:"diff_bytes,omitzero"`
 	ChangedPaths     []string            `json:"changed_paths,omitzero"`
 	Verdict          *Verdict            `json:"verdict,omitzero"`
+	DemotedFindings  []Finding           `json:"demoted_findings,omitzero"`
 	Usage            *Usage              `json:"usage,omitzero"`
 	Posted           *PostedReview       `json:"posted,omitzero"`
 	Seconds          float64             `json:"seconds,omitzero"`

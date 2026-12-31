@@ -92,8 +92,9 @@ func (a *Attempt) Fail(code contract.RefusalCode, retryable bool) error {
 }
 
 // Complete durably stores the result of the live attempt before publication.
-// The result must describe this exact review, have a verdict, and not be posted
-// yet. For a review without a verdict call Fail, which keeps the retry count.
+// The result must describe this exact review, have a decisive verdict (APPROVE
+// or REQUEST_CHANGES), and not be posted yet. For any other review call Fail,
+// which keeps the retry count.
 // Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy;
 // the verdict decision and the total count are kept.
 func (a *Attempt) Complete(result *contract.ReviewResult) error {
@@ -104,6 +105,9 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	}
 	if result == nil {
 		return contract.NewRefusal(contract.RefusalArgumentInvalid, "review result must not be nil")
+	}
+	if result.Verdict != nil && result.Verdict.Verdict == contract.VerdictIncomplete {
+		return contract.NewRefusal(contract.RefusalVerdictIncomplete, "an incomplete review decides nothing and cannot complete a receipt")
 	}
 	// Validate all findings before some are dropped.
 	if err := ValidateVerdict(result.Verdict, FindingsComplete); err != nil {

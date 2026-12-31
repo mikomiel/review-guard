@@ -20,9 +20,11 @@ import (
 	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/gitproof"
 	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/review-guard/internal/receipt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/snapshot"
+	"github.com/mikomiel/review-guard/internal/stoprule"
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
@@ -68,6 +70,14 @@ type Options struct {
 	MaxTurns             int
 	Timeout              time.Duration
 	Effort               string
+
+	// StateDir is the private directory of receipts and streaks. When it is
+	// empty, no receipt is written and StopRule must be disabled.
+	StateDir string
+	// ForgeURL separates the state of equal repository names on two forges. It
+	// is required with StateDir.
+	ForgeURL string
+	StopRule stoprule.Config
 }
 
 // RunRequest identifies one pull-request review run.
@@ -103,12 +113,21 @@ type Engine struct {
 	maxTurns             int
 	timeout              time.Duration
 	effort               string
+	stateDir             string
+	forgeURL             string
+	stopRule             stoprule.Config
 }
 
 // New validates opts and returns a configured Engine.
 func New(opts Options) (*Engine, error) {
 	if opts.Forge == nil {
 		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "engine forge must not be nil")
+	}
+	if opts.StopRule.Enabled && opts.StateDir == "" {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "the stop rule needs a state directory")
+	}
+	if opts.StateDir != "" && opts.ForgeURL == "" {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "a state directory needs a forge URL")
 	}
 	maxDiff := opts.MaxDiffBytes
 	if maxDiff <= 0 {
@@ -141,6 +160,9 @@ func New(opts Options) (*Engine, error) {
 		maxTurns:             opts.MaxTurns,
 		timeout:              opts.Timeout,
 		effort:               opts.Effort,
+		stateDir:             opts.StateDir,
+		forgeURL:             opts.ForgeURL,
+		stopRule:             opts.StopRule,
 	}, nil
 }
 
@@ -195,15 +217,44 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	t = time.Now()
 	wantCleanRefresh := req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh
 	reviews, issueComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment || wantCleanRefresh)
-	if err == nil && req.Post != PostNone {
-		if hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
-			err = contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
-		}
+	duplicate := err == nil && req.Post != PostNone &&
+		hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes)
+	if duplicate && !e.writesReceipt(req, pr) {
+		err = reviewExists(pr.HeadSHA, identity)
 	}
 	status, code = stepStatus(err)
 	tel.step("check_existing_reviews", status, time.Since(t), code)
 	if err != nil {
 		return fail(err)
+	}
+
+	// Recover an earlier run of this exact review, and keep its receipt locked
+	// until this run ends.
+	var attempt *receipt.Attempt
+	var receiptID receipt.Identity
+	if e.writesReceipt(req, pr) {
+		t = time.Now()
+		resume := false
+		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
+			if attempt, err = e.openReceipt(req, receiptID); err == nil {
+				defer attempt.Close()
+				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
+			}
+		}
+		status, code = stepStatus(err)
+		tel.step("receipt", status, time.Since(t), code)
+		if err != nil {
+			return fail(err)
+		}
+		if resume {
+			tel.step("run_reviewer", "skipped", 0, "")
+			if result.Posted != nil {
+				tel.step("post_review", "skipped", 0, "")
+				result.OK = true
+				return result, nil
+			}
+			return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail)
+		}
 	}
 
 	// Step 5: compare_diff.
@@ -340,6 +391,15 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		return fail(err)
 	}
 
+	failRun := fail
+	if attempt != nil {
+		if err := attempt.Start(); err != nil {
+			return fail(err)
+		}
+		// Until the receipt is completed, every failure is recorded in it.
+		fail = func(err error) (*contract.ReviewResult, error) { return failRun(failReceipt(attempt, err)) }
+	}
+
 	var parsed *contract.Verdict
 	if e.router != nil {
 		t = time.Now()
@@ -434,21 +494,37 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		}
 	}
 
+	if attempt != nil {
+		t = time.Now()
+		err := e.completeReceipt(req, receiptID, attempt, result)
+		status, code = stepStatus(err)
+		tel.step("complete_receipt", status, time.Since(t), code)
+		if err != nil {
+			return fail(err)
+		}
+		fail = failRun
+	}
+
 	// Step 10: post_review (when Post != PostNone).
 	if req.Post == PostNone {
 		tel.step("post_review", "skipped", 0, "")
 		result.OK = true
 		return result, nil
 	}
+	return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail)
+}
 
-	t = time.Now()
-	posted, err := e.postVerdict(ctx, req, identity, pr, parsed, result.ChangedPaths, result.DiffBytes)
-	status, code = stepStatus(err)
+// postResult posts the verdict in result. On an error result.Posted is set only
+// when the forge confirmed the review and a later local step failed.
+func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult, tel *telemetry, fail func(error) (*contract.ReviewResult, error)) (*contract.ReviewResult, error) {
+	t := time.Now()
+	posted, err := e.postVerdict(ctx, req, identity, pr, attempt, result)
+	status, code := stepStatus(err)
 	tel.step("post_review", status, time.Since(t), code)
+	result.Posted = posted
 	if err != nil {
 		return fail(err)
 	}
-	result.Posted = posted
 	result.OK = true
 	return result, nil
 }
@@ -743,7 +819,7 @@ func (e *Engine) tryCleanRefresh(
 		return nil, err
 	}
 	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, PostReview, e.legacyPrefixes) {
-		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
+		return nil, reviewExists(pr.HeadSHA, identity)
 	}
 	recheck, stillOK := e.evaluateRefreshCandidate(ctx, curReviews, curComments, identity)
 	if !stillOK {
@@ -942,11 +1018,13 @@ func validateReviewerVerdict(revRes reviewer.Result) (*contract.Verdict, error) 
 	return parsed, nil
 }
 
-func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, v *contract.Verdict, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
+func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult) (*contract.PostedReview, error) {
+	v, changedPaths, diffBytes := result.Verdict, result.ChangedPaths, result.DiffBytes
 	body := verdict.FrameReviewBody(verdict.FrameOptions{
 		Base:    pr.BaseSHA,
 		Head:    pr.HeadSHA,
 		Verdict: v,
+		Demoted: result.DemotedFindings,
 	})
 
 	unlock, err := acquirePostLock(e.lockRoot, req.Repository, req.PullRequest, identity)
@@ -963,9 +1041,15 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 		return nil, err
 	}
 	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
-		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
+		return nil, reviewExists(pr.HeadSHA, identity)
 	}
 
+	return e.publish(req, pr.HeadSHA, attempt, v, func() (*contract.PostedReview, error) {
+		return e.postBody(ctx, req, identity, pr, string(v.Verdict), body, changedPaths, diffBytes)
+	})
+}
+
+func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body string, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
 	if req.Post == PostComment {
 		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
 			return e.forge.PostComment(ctx, forge.PostCommentRequest{
@@ -976,7 +1060,6 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 		})
 	}
 
-	event := string(v.Verdict)
 	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,

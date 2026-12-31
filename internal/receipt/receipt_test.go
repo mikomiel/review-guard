@@ -356,6 +356,27 @@ func TestResultWithoutVerdictIsAFailure(t *testing.T) {
 	}
 }
 
+// An incomplete review stored as completed would be handed to every later run as
+// a result, and no other reviewer would ever look at the change.
+func TestIncompleteReviewIsNotAResult(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	a := acquire(t, dir)
+	must(t, a.Start())
+	r := testResult()
+	r.Verdict.Verdict = contract.VerdictIncomplete
+	wantErr(t, a.Complete(r), contract.RefusalVerdictIncomplete, nil)
+	must(t, a.Fail(contract.RefusalVerdictIncomplete, true))
+	must(t, errors.Join(a.Start(), a.Complete(testResult())))
+	a.Close()
+
+	path := receiptFile(t, dir)
+	data, err := os.ReadFile(path)
+	must(t, err)
+	must(t, os.WriteFile(path, bytes.Replace(data, []byte(`"APPROVE"`), []byte(`"REVIEW_INCOMPLETE"`), 1), 0o600))
+	_, err = receipt.ReadStatus(dir, testIdentity())
+	wantErr(t, err, contract.RefusalHistoryUnreadable, receipt.ErrInvalid)
+}
+
 func TestCloseWaitsForPublish(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	a := acquire(t, dir)
@@ -384,6 +405,14 @@ func TestInvalidIdentity(t *testing.T) {
 		mutate(&id)
 		_, err := receipt.Acquire(t.TempDir(), id)
 		wantErr(t, err, contract.RefusalArgumentInvalid, nil)
+	}
+}
+
+func TestFileNameNamesTheStoredFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	must(t, acquire(t, dir).Start())
+	if got := filepath.Base(receiptFile(t, dir)); got != testIdentity().FileName() {
+		t.Fatalf("stored file = %s, FileName = %s", got, testIdentity().FileName())
 	}
 }
 

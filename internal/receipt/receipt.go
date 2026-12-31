@@ -116,6 +116,10 @@ func (id Identity) validate() error {
 	return nil
 }
 
+// FileName returns the name of the receipt file of id in the state directory,
+// so that a refusal can tell the operator which file to inspect.
+func (id Identity) FileName() string { return id.key() + ".json" }
+
 func (id Identity) key() string {
 	return privfile.Key(id.Repository, strconv.Itoa(id.PullRequest), id.Base, id.Head, id.Reviewer, id.Policy)
 }
@@ -258,6 +262,9 @@ func (r *Receipt) validateResult() error {
 	}
 	if res.Verdict == nil {
 		return errors.New("review result has no verdict")
+	}
+	if res.Verdict.Verdict == contract.VerdictIncomplete {
+		return errors.New("review result has no decisive verdict")
 	}
 	stored := len(res.Verdict.Findings)
 	if r.FindingsStatus == FindingsComplete && r.FindingsTotal != stored ||

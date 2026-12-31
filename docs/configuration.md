@@ -44,7 +44,8 @@
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
 | `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
-| `[stop_rule]` | Schema validated now; stop-rule enforcement **planned for M4** |
+| `[state]` | **Implemented** (private directory for review receipts and rejection streaks) |
+| `[stop_rule]` | **Implemented** (needs `[state]`) |
 | `[triggers]` | Schema validated now; webhook/poller listeners **planned for M3** |
 
 ## `[forge.github]`
@@ -164,12 +165,56 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 | `max_state_chars` | `16384` (when active) | Positive integer. |
 | `timeout_seconds` | `10` (when active) | Positive integer. |
 
-## `[stop_rule]` *(planned for M4)*
+## `[state]`
 
 | Key | Default | Rules |
 | --- | --- | --- |
-| `enabled` | `false` | Optional boolean. |
-| `max_rejections` | `0` | Must be `>= 1` when `enabled = true`. |
+| `dir` | `""` | Absolute path without `..`. Created with mode `0700` when it is missing. On Unix an existing directory must have mode `0700` and belong to the current UID, or the run refuses with `LOCK_UNSAFE`. |
+
+Without `dir`, no receipt is written. With it, a run keeps one `0600` receipt
+file per exact review, so that an interrupted run is not paid for twice and is
+not posted twice. A receipt holds the review result, findings included.
+
+| Run | Receipt |
+| --- | --- |
+| `--post review` or `--post comment` that calls a reviewer | yes |
+| `--post none` | no |
+| Fork pull request | no |
+| Clean refresh | no (the empty lock file stays) |
+
+- Use a directory that survives between runs. On a fresh CI runner there is no
+  earlier receipt, so the directory changes nothing.
+- A stored result is reused only when these are all unchanged: forge URL,
+  repository, pull request, base, head, reviewer identity, post mode,
+  `--reviewer`, `--focus`, `--since-head`, the earlier review, the title and body
+  of the pull request, and the sections `[reviewers]`, `[routing]`, `[policy]`,
+  and `[stop_rule]`.
+- A failed or interrupted review gets one more attempt. After that the run
+  refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
+  permit a new review.
+- Old receipts are never removed. When no run is active, you can delete files of
+  closed pull requests.
+- On Windows and other non-Unix systems the lock covers one process only. Do not
+  share a state directory between processes there.
+
+## `[stop_rule]`
+
+The stop rule limits how long `IMPORTANT` findings can block one pull request.
+When `max_rejections` other heads were rejected in a row, it demotes such
+findings to `OPTIONAL`. The posted review and `demoted_findings` in the result
+name each demoted finding. When nothing else blocks, the review becomes
+`APPROVE`.
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `enabled` | `false` | Optional boolean. `true` without `state.dir` is `CONFIG_INVALID`. |
+| `max_rejections` | `0` | `1..999` when `enabled = true`. |
+
+These are never demoted: a `BLOCKER`, an earlier finding that is `still_present`,
+a finding without a path or on a path that is protected or not changed, and any
+finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
+counts and demotes. A rejection counts after the forge confirms the posted
+review. A posted approval resets the count; a clean refresh does not change it.
 
 ## `[triggers]` *(planned for M3)*
 

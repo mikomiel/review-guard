@@ -109,6 +109,9 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalForkHead,
 		RefusalForkReviewerRefused,
 		RefusalReviewExists,
+		RefusalReceiptBusy,
+		RefusalReceiptBlocked,
+		RefusalPublicationUncertain,
 		RefusalHistoryUnreadable,
 		RefusalDiffTooLarge,
 		RefusalLockUnsafe,
@@ -135,8 +138,8 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalCancelled,
 	}
 
-	if len(allCodes) != 46 {
-		t.Fatalf("len(allCodes) = %d, want 46", len(allCodes))
+	if len(allCodes) != 49 {
+		t.Fatalf("len(allCodes) = %d, want 49", len(allCodes))
 	}
 
 	seen := make(map[RefusalCode]bool, len(allCodes))

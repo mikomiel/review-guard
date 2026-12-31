@@ -16,7 +16,8 @@
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
 | Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
 | Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
-| Forgejo adapter, classifier, stop-rule engine | **Planned (M4)** | Not yet implemented. |
+| Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
+| Forgejo adapter, classifier | **Planned (M4)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -27,6 +28,7 @@ validateRunRequest
   1. verify_identity         -> GET /app cached identity (<slug>[bot])
   2. verify_pr               -> 40-hex base/head, expected SHAs, fork allowlist, IDENTITY_IS_AUTHOR
   3. check_existing_reviews  -> framed body via verdict.NamesHead (incl. DISMISSED + comments)
+     receipt (state.dir)     -> lock, resume a stored result, or reconcile a lost POST
   4. compare_diff            -> SHA-addressed compare/base...head (never mutable pulls/N diff)
   5. clean_refresh           -> zero-LLM proof & lock-protected APPROVE (PostReview only)
   6. since_head_interdiff    -> optional interdiff (ErrCompareNotAncestor -> not_ancestor)
@@ -35,6 +37,7 @@ validateRunRequest
   8. build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
   9. run_reviewer &
      validate_verdict        -> direct os.Root toolbox + verdict.ParseAndValidate
+     complete_receipt        -> stop-rule decision + durable result (state.dir)
  10. post_review             -> 0700 flock lock + HEAD_MOVED/author/dup checks + postAndRecover
 ```
 
@@ -56,6 +59,24 @@ Fetches the pull request and validates:
 Fetches paginated review history (and issue comments when `--post comment` or when clean refresh is eligible). When `--post != none`, checks whether the authenticated identity already has a review—including `DISMISSED` reviews—or an issue comment (for `--post comment`) whose body records `pr.HeadSHA` via `verdict.NamesHead`. Matching uses the framed body markers or final `Reviewed-Head:` line, **never** the mutable GitHub `commit_id` field, so a duplicate review cannot be hidden or fabricated by commit-pointer changes. A match refuses with `REVIEW_EXISTS`.
 
 By default, `legacyPrefixes` includes `<!-- github-review:` so existing reviews written with that legacy marker are recognized on read.
+
+#### Receipt (`state.dir` only)
+
+Runs with `--post review` or `--post comment` on a non-fork pull request keep one receipt (`internal/engine/receipt.go`). The run holds its lock until it ends. The stored state decides what happens:
+
+| State | Next step |
+|---|---|
+| none | Normal run. The receipt is started just before the reviewer call, so a clean refresh writes none. |
+| `live` (interrupted) or `failed` | One more attempt, then `RECEIPT_BLOCKED`. |
+| `completed` | Post the stored result. No model call. |
+| `publication_uncertain` | Read the forge history. Found: record it as posted. Read completely and not found: post the stored result. Not readable: `PUBLICATION_UNCERTAIN`. |
+| `published` | `REVIEW_EXISTS`, or `RECEIPT_BLOCKED` when the forge no longer shows the review. |
+
+A held lock is `RECEIPT_BUSY`. A damaged file or an unsafe directory fails before any model call. The receipt becomes `publication_uncertain` directly before the POST, after the in-lock checks of Step 10, and `published` after the forge confirmed the review.
+
+The identity of a receipt digests all inputs of the review, not only the commits. A changed input therefore starts a new review. A receipt with an uncertain publication is then no longer read, and the duplicate check on the forge remains the guard against a second review.
+
+**Stop rule:** the decision is made after the verdict is valid and before it is stored, so the receipt holds exactly what will be posted. The new streak is committed after the forge confirmed the review and before the receipt becomes `published`. A crash between these steps leaves an uncertain receipt, and the next run of the same head finishes both. If the pull request gets a new head first, that one rejection is not counted. The rule then demotes later, never earlier.
 
 ### 4. `compare_diff`
 
@@ -121,7 +142,7 @@ When configured with `routing.Router` (default in `review-guard review`), Step 9
   - `stage1_rejection = "confirm"`: always escalates to Stage 2.
   - Escalated Stage 1 `REQUEST_CHANGES` verdicts append Stage 1's blocking findings inside `prompt.Fence("stage1-findings", ...)` so Stage 2 independently verifies or refutes each finding against the snapshot.
   - If Stage 1 returns `APPROVE` and the filtered Stage 2 chain is non-empty, execution escalates to Stage 2. Token/tool `Usage` accumulates across Stage 1 and Stage 2, and `stage1_reviewer`, `stage1_model`, and `stage1_verdict` record Stage 1 metadata.
-- **Shared monotonic budget & fallback:** `budget_seconds` sets a single monotonic deadline shared across fallback attempts and Stage 2. Before each fallback attempt or Stage 2 step, remaining budget must be at least `fallback_margin_seconds` (else `REVIEWER_TIMEOUT`). Only the 5 retryable refusal codes (`REVIEWER_ERROR`, `REVIEWER_UNAVAILABLE`, `REVIEWER_STALLED`, `REVIEWER_NOT_STARTED`, `REVIEWER_TRUNCATED`) advance to the next reviewer in the chain. Non-retryable codes (`REVIEWER_TIMEOUT`, `REVIEWER_MALFORMED`, `REVIEWER_OUTPUT_OVERFLOW`, verdict errors, `CANCELLED`) stop immediately. `FallbackAttempt.Detail` is capped to 300 UTF-8 bytes and never emitted to `review_step` telemetry on `stderr`.
+- **Shared monotonic budget & fallback:** `budget_seconds` sets a single monotonic deadline shared across fallback attempts and Stage 2. Before each fallback attempt or Stage 2 step, remaining budget must be at least `fallback_margin_seconds` (else `REVIEWER_TIMEOUT`). Only the 5 retryable reviewer codes (`REVIEWER_ERROR`, `REVIEWER_UNAVAILABLE`, `REVIEWER_STALLED`, `REVIEWER_NOT_STARTED`, `REVIEWER_TRUNCATED`) and all `VERDICT_*` codes advance to the next reviewer in the chain. `REVIEW_INCOMPLETE` counts as `VERDICT_INCOMPLETE`, so an answer that decides nothing never ends the chain as a success. An unusable answer that names a rejection (`REQUEST_CHANGES`, or a `BLOCKER` or `IMPORTANT` finding) stops the chain, so that the next reviewer cannot approve over it. The tokens of such an answer stay in `usage`. Other codes (`REVIEWER_TIMEOUT`, `REVIEWER_MALFORMED`, `REVIEWER_OUTPUT_OVERFLOW`, `CANCELLED`) stop immediately. `FallbackAttempt.Detail` is capped to 300 UTF-8 bytes and never emitted to `review_step` telemetry on `stderr`.
 - **Watchdogs (`routing.RunWithWatchdog`):** uses non-blocking buffered progress signaling (`req.OnProgress()`). Before the first progress event, `first_progress_timeout_seconds` (default `180s`) fires `REVIEWER_STALLED`. After first progress, each progress event resets `idle_timeout_seconds` (default `120s`), firing `REVIEWER_STALLED` on silence. `step_timeout_seconds` fires non-retryable `REVIEWER_TIMEOUT`; parent context cancellation fires `CANCELLED`.
 - **Runtime `docs_forbidden` & `--reviewer` override:** `tier_docs` chains enforce `policy.docs_forbidden` at runtime as defense-in-depth. Passing `--reviewer NAME` bypasses multi-tier routing (`tier` and `stage` left empty) while still enforcing `FilterForkChain`, watchdogs, and `step_timeout_seconds`.
 
