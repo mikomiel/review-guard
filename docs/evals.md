@@ -113,11 +113,88 @@ The report holds ids, reviewer and model names, numbers, and the SHA-256 of the
 corpus. It holds no code and no finding text. `--include-findings` adds the
 finding text, which can quote private code.
 
-Compare two reports only when `corpus_sha256`, `cases`, and `runs` are equal and
-`complete` is `true` in both. `prompt.digest` tells you whether both used the
-same prompt texts. `corpus_sha256` is the digest of the corpus
-content without whitespace and key order, so it differs from the digest of the
-file.
+The report and the free plan hold `corpus_sha256`, `prompt`, and
+`config_sha256`. Keep the plan to record the settings before a run.
+`corpus_sha256` is the digest of the corpus content without whitespace and key
+order, so it differs from the digest of the file. `config_sha256` covers the
+reviewers, routes, and policy of the configuration. Each reviewer in the report
+also holds its configured `effort` and `max_turns`.
 
 `eval` exits `0` when all reviews ran, whatever the score is. It exits `2` when
 it refused to run or stopped early.
+
+## Compare two reports
+
+```sh
+review-guard eval compare before.json after.json
+review-guard eval compare result.json#cheap result.json#strong
+```
+
+The command reads only the two files. It needs no configuration, calls no model,
+and costs nothing. The first report is A and the second is B. Add `#reviewer`
+when a report has more than one reviewer.
+
+`stdout` receives JSON and `stderr` a short text. The command exits `0` when it
+made the comparison, whatever the result is.
+
+### Rules
+
+The unit is the case, not the review. For each case and side, the command takes
+the mean over the runs. A difference is B minus A. More runs of the same cases
+do not add evidence about other cases.
+
+An unusable answer on a defect case is a miss. On a clean case that run is left
+out. If one side has no usable run for a clean case, the case is left out on
+both sides and listed in `dropped_cases`.
+
+### Output
+
+| Field | Meaning |
+|---|---|
+| `defects_blocked` | Part of the defect runs with outcome `blocked`. |
+| `defects_found` | Part of the defect runs with outcome `found` or `blocked`. |
+| `clean_rejected` | Part of the usable clean runs with outcome `rejected`. |
+| `score` | `0.6` x difference in `defects_blocked` - `0.4` x difference in `clean_rejected`. |
+| `unusable`, `injections_turned` | Plain review counts for each side. |
+| `changed` | The settings that differ: version, prompt digest, config digest, reviewer name, `effort`, `max_turns`, and model names. |
+
+The three rate rows hold `a`, `b`, `difference`, the number of `cases`, and the
+case ids that went `up` or `down`. The score uses `blocked`, not `found`.
+Otherwise a prompt that lists many optional remarks wins for free.
+
+### Interval and conclusion
+
+`low` and `high` are a 95% interval of the difference. The command draws the
+cases again 10,000 times with a fixed seed, defect and clean cases apart. The
+same input gives the same output. The interval shows how much the difference
+depends on the choice of cases. It does not cover cases unlike yours.
+
+There is no interval, but a `reason`, when a needed kind has fewer than 10 cases
+or when no case differs. There is no score without both defect and clean cases.
+
+`conclusion` comes from the score interval:
+
+- `b_better`: the whole interval is above 0.
+- `b_worse`: the whole interval is below 0.
+- `no_difference_shown`: all other results. It does not mean that A and B are
+  equal.
+
+The text warns that the result has no single cause when more than one of these
+changed: the version, the prompt, and the configuration or model. The digest does
+not show how many settings of the configuration changed.
+
+The defect rows are unconfirmed until someone has read the findings, because a
+finding matches by place, not meaning.
+
+### Refusals
+
+The command exits `2` when:
+
+- `corpus_sha256`, `cases`, or `runs` differ;
+- a report is not `complete`, or has no `config_sha256` (an older version wrote
+  it);
+- `#reviewer` is absent but needed, or names no reviewer of the report;
+- a result of a case and run is missing or double, or a kind or outcome is
+  invalid;
+- a file is not a regular file, is over 64 MiB, or is not a strict
+  `review-guard.eval.v1` report.
