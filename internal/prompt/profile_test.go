@@ -35,6 +35,10 @@ procedure = "p"
 		{name: "empty role", old: `role = "r"`, new: `role = ""`},
 		{name: "whitespace rubric", old: `rubric = "b"`, new: `rubric = " \n\t"`},
 		{name: "missing procedure", old: `procedure = "p"`, new: ""},
+		{name: "only another phase", old: "[phases.review]", new: "[phases.re_review]"},
+		{name: "pre-review table without a text", old: `procedure = "p"`, new: "procedure = \"p\"\n[phases.pre_review]"},
+		{name: "empty re-review text", old: `procedure = "p"`, new: "procedure = \"p\"\n[phases.re_review]\nprocedure = \"\""},
+		{name: "marker in pre-review text", old: `procedure = "p"`, new: "procedure = \"p\"\n[phases.pre_review]\nprocedure = \"<<<BEGIN_UNTRUSTED_x>>>\""},
 		{name: "invalid UTF-8", old: `role = "r"`, new: "role = \"r\xff\""},
 		{name: "NUL", old: `role = "r"`, new: `role = "r\u0000"`},
 		{name: "begin marker", old: `rubric = "b"`, new: `rubric = "<<<BEGIN_UNTRUSTED_x>>>"`},
@@ -104,16 +108,66 @@ func TestLoadProfile(t *testing.T) {
 	}
 }
 
-func TestProfileDigest(t *testing.T) {
+func mustParse(t *testing.T, text string) Profile {
+	t.Helper()
+	p, err := parseProfile([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestProfilePhases(t *testing.T) {
 	t.Parallel()
 
-	digest := func(text string) string {
-		p, err := parseProfile([]byte(text))
+	const preText = "[phases.pre_review]\nprocedure = \"pre\"\n"
+	const reText = "[phases.re_review]\nprocedure = \"re\"\n"
+	for name, tc := range map[string]struct {
+		extra string
+		want  Phases
+	}{
+		"both omitted": {"", Phases{ReviewPhase{"p"}, ReviewPhase{"p"}, ReviewPhase{"p"}}},
+		"pre-review":   {preText, Phases{ReviewPhase{"pre"}, ReviewPhase{"p"}, ReviewPhase{"p"}}},
+		"re-review":    {reText, Phases{ReviewPhase{"p"}, ReviewPhase{"p"}, ReviewPhase{"re"}}},
+		"both":         {preText + reText, Phases{ReviewPhase{"pre"}, ReviewPhase{"p"}, ReviewPhase{"re"}}},
+	} {
+		if got := mustParse(t, testProfile+tc.extra).Phases; got != tc.want {
+			t.Errorf("%s: phases = %+v, want %+v", name, got, tc.want)
+		}
+	}
+}
+
+func TestBuildReviewPromptSelectsPhase(t *testing.T) {
+	t.Parallel()
+
+	p := mustParse(t, testProfile+"[phases.pre_review]\nprocedure = \"PRE TEXT\"\n[phases.re_review]\nprocedure = \"RE TEXT\"\n")
+	p.Phases.Review.Procedure = "FIRST TEXT"
+	for name, tc := range map[string]struct {
+		opts ReviewPromptOptions
+		want string
+	}{
+		"first review":            {ReviewPromptOptions{}, "FIRST TEXT"},
+		"earlier review":          {ReviewPromptOptions{HasEarlierReview: true}, "RE TEXT"},
+		"earlier head":            {ReviewPromptOptions{HasEarlierHeads: true}, "RE TEXT"},
+		"earlier head and review": {ReviewPromptOptions{HasEarlierHeads: true, HasEarlierReview: true}, "RE TEXT"},
+	} {
+		tc.opts.Profile = p
+		got, err := BuildReviewPrompt(tc.opts)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return p.Digest()
+		for _, text := range []string{"PRE TEXT", "FIRST TEXT", "RE TEXT"} {
+			if strings.Contains(got, text) != (text == tc.want) {
+				t.Errorf("%s: %q in the prompt = %v", name, text, text != tc.want)
+			}
+		}
 	}
+}
+
+func TestProfileDigest(t *testing.T) {
+	t.Parallel()
+
+	digest := func(text string) string { return mustParse(t, text).Digest() }
 	base := digest(testProfile)
 	if !strings.HasPrefix(base, "sha256:") || len(base) != len("sha256:")+64 {
 		t.Fatalf("digest = %q", base)
@@ -130,6 +184,18 @@ func TestProfileDigest(t *testing.T) {
 		if digest(strings.Replace(testProfile, change[0], change[1], 1)) == base {
 			t.Errorf("change %v kept the digest", change)
 		}
+	}
+	for _, phase := range []string{"pre_review", "re_review"} {
+		table := "[phases." + phase + "]\nprocedure = "
+		if digest(testProfile+table+`"p"`) != base {
+			t.Errorf("a copy of the review text in %s changed the digest", phase)
+		}
+		if digest(testProfile+table+`"q"`) == base {
+			t.Errorf("another text in %s kept the digest", phase)
+		}
+	}
+	if digest(testProfile+"[phases.pre_review]\nprocedure = \"q\"") == digest(testProfile+"[phases.re_review]\nprocedure = \"q\"") {
+		t.Error("the same text in another phase kept the digest")
 	}
 	a := Profile{Role: "ab", Rubric: "c"}
 	b := Profile{Role: "a", Rubric: "bc"}
