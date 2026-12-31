@@ -122,7 +122,7 @@ fail-closed at config load and routing time.
 `kind = "vibe"` is written for the stream format of Mistral Vibe 3.2.10. Each
 run gets a private `VIBE_HOME`, so your own `config.toml` and login are not used.
 Set `api_key_env` (normally `MISTRAL_API_KEY`) and use a built-in model alias.
-[Why we do it](WHY-WE-DO-IT.md#vibe-gets-one-read-tool-and-a-private-configuration)
+[WHY-012](decisions/WHY-WE-DO-IT.md#why-012-vibe-gets-one-read-tool-and-a-private-configuration)
 gives the reasons.
 
 ## `[routing]`

@@ -15,8 +15,10 @@ Never send live credentials, private host names, or unsanitized logs.
 - **Non-self-approval:** the reviewer identity is verified against the pull
   request author and fails closed with `IDENTITY_IS_AUTHOR` when they match.
 - **Downscoped installation tokens:** GitHub App installation tokens are
-  checked and rejected with `APP_TOKEN_OVERSCOPED` if granted permissions exceed
-  `contents: read`.
+  checked and rejected with `APP_TOKEN_OVERSCOPED` if they carry any permission
+  that the step did not request. `contents` is always `read`. The review token
+  also has `pull_requests: write`, and the token that posts an issue comment has
+  `issues: write`.
 - **Snapshot confinement:** the built-in `direct` reviewer inspects repository
   snapshots through pure-Go `os.Root` read-only confinement on all platforms,
   preventing path traversal, symlink escapes, and out-of-tree writes.
