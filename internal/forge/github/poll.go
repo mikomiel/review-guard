@@ -22,27 +22,29 @@ const (
 // PolledPullRequest holds open pull-request metadata, target-label provenance,
 // and latest decisive review state from a batched GraphQL poll query.
 type PolledPullRequest struct {
-	Repository      string
-	Number          int
-	NodeID          string
-	Author          string
-	State           string
-	Draft           bool
-	BaseRef         string
-	BaseSHA         string
-	HeadRef         string
-	HeadSHA         string
-	HeadRepo        string
-	IsFork          bool
-	Labels          []string
-	HasTargetLabel  bool
-	LabelActor      string
-	LabeledAt       string
-	OwnReviewState  string
-	OwnReviewID     int64
-	OwnReviewNodeID string
-	OwnReviewBody   string
-	OwnReviewAt     string
+	Repository       string
+	Number           int
+	NodeID           string
+	Author           string
+	State            string
+	Draft            bool
+	Mergeable        string
+	MergeStateStatus string
+	BaseRef          string
+	BaseSHA          string
+	HeadRef          string
+	HeadSHA          string
+	HeadRepo         string
+	IsFork           bool
+	Labels           []string
+	HasTargetLabel   bool
+	LabelActor       string
+	LabeledAt        string
+	OwnReviewState   string
+	OwnReviewID      int64
+	OwnReviewNodeID  string
+	OwnReviewBody    string
+	OwnReviewAt      string
 }
 
 type pollRepositoryNode struct {
@@ -52,16 +54,18 @@ type pollRepositoryNode struct {
 			HasNextPage bool `json:"hasNextPage"`
 		} `json:"pageInfo"`
 		Nodes []struct {
-			Number         int    `json:"number"`
-			ID             string `json:"id"`
-			State          string `json:"state"`
-			IsDraft        bool   `json:"isDraft"`
-			BaseRefName    string `json:"baseRefName"`
-			BaseRefOid     string `json:"baseRefOid"`
-			HeadRefName    string `json:"headRefName"`
-			HeadRefOid     string `json:"headRefOid"`
-			IsCrossRepo    bool   `json:"isCrossRepository"`
-			HeadRepository *struct {
+			Number           int    `json:"number"`
+			ID               string `json:"id"`
+			State            string `json:"state"`
+			IsDraft          bool   `json:"isDraft"`
+			Mergeable        string `json:"mergeable"`
+			MergeStateStatus string `json:"mergeStateStatus"`
+			BaseRefName      string `json:"baseRefName"`
+			BaseRefOid       string `json:"baseRefOid"`
+			HeadRefName      string `json:"headRefName"`
+			HeadRefOid       string `json:"headRefOid"`
+			IsCrossRepo      bool   `json:"isCrossRepository"`
+			HeadRepository   *struct {
 				NameWithOwner string `json:"nameWithOwner"`
 			} `json:"headRepository"`
 			Author *struct {
@@ -171,6 +175,8 @@ func (c *Client) ListPolledPullRequests(ctx context.Context, repos []string, tar
         id
         state
         isDraft
+        mergeable
+        mergeStateStatus
         baseRefName
         baseRefOid
         headRefName
@@ -285,16 +291,18 @@ func (c *Client) ListPolledPullRequests(ctx context.Context, repos []string, tar
 			}
 
 			item := PolledPullRequest{
-				Repository: repoName,
-				Number:     pr.Number,
-				NodeID:     pr.ID,
-				State:      pr.State,
-				Draft:      pr.IsDraft,
-				BaseRef:    pr.BaseRefName,
-				BaseSHA:    pr.BaseRefOid,
-				HeadRef:    pr.HeadRefName,
-				HeadSHA:    pr.HeadRefOid,
-				IsFork:     pr.IsCrossRepo,
+				Repository:       repoName,
+				Number:           pr.Number,
+				NodeID:           pr.ID,
+				State:            pr.State,
+				Draft:            pr.IsDraft,
+				Mergeable:        strings.ToUpper(strings.TrimSpace(pr.Mergeable)),
+				MergeStateStatus: strings.ToUpper(strings.TrimSpace(pr.MergeStateStatus)),
+				BaseRef:          pr.BaseRefName,
+				BaseSHA:          pr.BaseRefOid,
+				HeadRef:          pr.HeadRefName,
+				HeadSHA:          pr.HeadRefOid,
+				IsFork:           pr.IsCrossRepo,
 			}
 			if pr.Author != nil {
 				item.Author = pr.Author.Login

@@ -83,6 +83,7 @@ type Options struct {
 type retryKey struct {
 	repo    string
 	number  int
+	baseSHA string
 	headSHA string
 }
 
@@ -232,8 +233,18 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 		base.Reason = "draft pull request skipped"
 		return base
 	}
+	if strings.EqualFold(pr.Mergeable, "CONFLICTING") || strings.EqualFold(pr.MergeStateStatus, "DIRTY") {
+		base.Action = ActionSkipped
+		base.Reason = "pull request has merge conflicts"
+		return base
+	}
+	if strings.EqualFold(pr.Mergeable, "UNKNOWN") {
+		base.Action = ActionSkipped
+		base.Reason = "pull request mergeability unknown"
+		return base
+	}
 
-	alreadyReviewedHead := pr.OwnReviewState != "" && verdict.NamesHead(pr.OwnReviewBody, pr.HeadSHA, p.legacyPrefixes...)
+	alreadyReviewedHead := pr.OwnReviewState != "" && matchesOwnReviewChange(pr.OwnReviewBody, pr.BaseSHA, pr.HeadSHA, p.legacyPrefixes)
 
 	if pr.HasTargetLabel {
 		if !p.isAuthorizedRequester(pr.LabelActor) {
@@ -246,7 +257,7 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 			base.Reason = "head already reviewed"
 			return base
 		}
-		key := retryKey{repo: strings.ToLower(pr.Repository), number: pr.Number, headSHA: strings.ToLower(pr.HeadSHA)}
+		key := retryKey{repo: strings.ToLower(pr.Repository), number: pr.Number, baseSHA: strings.ToLower(pr.BaseSHA), headSHA: strings.ToLower(pr.HeadSHA)}
 		if attempts := p.retryCount(key); attempts >= p.maxRetries {
 			base.Action = ActionRefused
 			base.Reason = fmt.Sprintf("retry cap reached (%d/%d)", attempts, p.maxRetries)
@@ -283,7 +294,7 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 		base.Reason = "standing approval already covers head"
 		return base
 	}
-	key := retryKey{repo: strings.ToLower(pr.Repository), number: pr.Number, headSHA: strings.ToLower(pr.HeadSHA)}
+	key := retryKey{repo: strings.ToLower(pr.Repository), number: pr.Number, baseSHA: strings.ToLower(pr.BaseSHA), headSHA: strings.ToLower(pr.HeadSHA)}
 	if attempts := p.retryCount(key); attempts >= p.maxRetries {
 		base.Action = ActionSkipped
 		base.Reason = fmt.Sprintf("auto-refresh retry cap reached (%d/%d)", attempts, p.maxRetries)
@@ -355,6 +366,12 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 	}
 
 	if err != nil {
+		if ref, ok := errors.AsType[*contract.RefusalError](err); ok && ref.Code == contract.RefusalMergeConflict {
+			base.Action = ActionSkipped
+			base.RefusalCode = ref.Code
+			base.Reason = ref.Detail
+			return base
+		}
 		attempts := p.bumpRetry(key)
 		base.RetryAttempts = attempts
 		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
@@ -407,6 +424,15 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 		}
 	}
 	return base
+}
+
+func matchesOwnReviewChange(body, baseSHA, headSHA string, legacyPrefixes []string) bool {
+	if baseSHA != "" {
+		if recBase, recHead, ok := verdict.ExtractRecordedChange(body, legacyPrefixes...); ok {
+			return strings.EqualFold(recBase, baseSHA) && strings.EqualFold(recHead, headSHA)
+		}
+	}
+	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
 }
 
 func (p *Poller) isAuthorizedRequester(actor string) bool {

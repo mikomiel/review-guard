@@ -153,6 +153,9 @@ func executeVerifyWithClient(
 	if expectedHead != "" && !strings.EqualFold(pr.HeadSHA, expectedHead) {
 		return contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", pr.HeadSHA, expectedHead))
 	}
+	if (pr.State == "" || strings.EqualFold(pr.State, "open")) && pr.HasMergeConflict() {
+		return contract.NewRefusal(contract.RefusalMergeConflict, "pull request has a merge conflict")
+	}
 
 	diff, err := client.CompareDiff(ctx, repo, pr.BaseSHA, pr.HeadSHA, maxDiffBytes)
 	if err != nil {

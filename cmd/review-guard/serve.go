@@ -105,10 +105,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				return nil, err
 			}
 			return &daemon.LivePRState{
-				State:   pr.State,
-				Draft:   pr.Draft,
-				BaseSHA: pr.BaseSHA,
-				HeadSHA: pr.HeadSHA,
+				State:          pr.State,
+				Draft:          pr.Draft,
+				BaseSHA:        pr.BaseSHA,
+				HeadSHA:        pr.HeadSHA,
+				Mergeable:      pr.Mergeable,
+				MergeableState: pr.MergeableState,
 			}, nil
 		},
 		ReviewPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
