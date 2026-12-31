@@ -3,6 +3,7 @@
 package contract
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"slices"
@@ -209,6 +210,67 @@ func ExitCodeFor(err error) int {
 	return ExitUnexpected
 }
 
+// Outcome is a closed high-level outcome vocabulary for downstream tools.
+type Outcome string
+
+const (
+	OutcomeOK             Outcome = "ok"
+	OutcomeInvalidRequest Outcome = "invalid_request"
+	OutcomeRefused        Outcome = "refused"
+	OutcomeCanceled       Outcome = "canceled"
+	OutcomeUncertain      Outcome = "uncertain"
+)
+
+// IsValidOutcome reports whether o is in the closed Outcome enum.
+func IsValidOutcome(o Outcome) bool {
+	switch o {
+	case OutcomeOK, OutcomeInvalidRequest, OutcomeRefused, OutcomeCanceled, OutcomeUncertain:
+		return true
+	default:
+		return false
+	}
+}
+
+// OutcomeFor maps a ReviewResult and error to a closed Outcome, failing closed
+// to OutcomeUncertain for unexpected errors or unknown refusal codes.
+func OutcomeFor(res *ReviewResult, err error) Outcome {
+	if err != nil {
+		if ref, ok := errors.AsType[*RefusalError](err); ok {
+			return outcomeForRefusal(ref.Code)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return OutcomeCanceled
+		}
+		return OutcomeUncertain
+	}
+	if res == nil {
+		return OutcomeUncertain
+	}
+	if res.OK {
+		return OutcomeOK
+	}
+	if res.RefusalCode != "" {
+		return outcomeForRefusal(res.RefusalCode)
+	}
+	return OutcomeRefused
+}
+
+func outcomeForRefusal(code RefusalCode) Outcome {
+	switch code {
+	case RefusalPublicationUncertain:
+		return OutcomeUncertain
+	case RefusalCancelled:
+		return OutcomeCanceled
+	case RefusalArgumentInvalid, RefusalRefInvalid, RefusalConfigInvalid:
+		return OutcomeInvalidRequest
+	default:
+		if IsValidRefusalCode(code) {
+			return OutcomeRefused
+		}
+		return OutcomeUncertain
+	}
+}
+
 // VerdictDecision is a closed enum of allowed review verdicts.
 type VerdictDecision string
 
@@ -362,6 +424,7 @@ type PromptInfo struct {
 type ReviewResult struct {
 	Schema           string              `json:"schema"`
 	OK               bool                `json:"ok"`
+	Outcome          Outcome             `json:"outcome,omitzero"`
 	RefusalCode      RefusalCode         `json:"refusal_code,omitzero"`
 	RefusalDetail    string              `json:"refusal_detail,omitzero"`
 	Repository       string              `json:"repository,omitzero"`

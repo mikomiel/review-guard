@@ -63,6 +63,9 @@ type Report struct {
 	MaxCalls     int                  `json:"max_calls"`
 	ModelCalls   int64                `json:"model_calls"`
 	Reviewers    []ReviewerReport     `json:"reviewers"`
+
+	// PrivateGlobsSHA256 is set when private globs filtered the git cases.
+	PrivateGlobsSHA256 string `json:"private_globs_sha256,omitzero"`
 }
 
 // ReviewerReport holds the score and every result of one reviewer.

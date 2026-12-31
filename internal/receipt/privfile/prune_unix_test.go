@@ -54,7 +54,9 @@ func churn(t *testing.T, root string) {
 	dir, key := filepath.Join(root, "state"), privfile.Key("one")
 
 	write := func(id string) error {
-		doc, err := privfile.Open(dir, key, 1024, 30*time.Second)
+		// The wait must be longer than a stall of the disk: each owner syncs its
+		// write, and on a loaded host the last writer waited more than 30 seconds.
+		doc, err := privfile.Open(dir, key, 1024, 5*time.Minute)
 		if err != nil {
 			return err
 		}

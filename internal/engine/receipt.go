@@ -14,6 +14,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/receipt/privfile"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/stoprule"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 // streakTries bounds how often a streak commit is decided again after another
@@ -103,7 +104,14 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 	}
 	switch s.State {
 	case receipt.StatePublicationUncertain:
-		p, found, err := e.findPostedForChange(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Base, id.Head, reviewBody(id.Base, id.Head, s.Receipt.Result))
+		canonical := reviewBodyWithOptions(id.Base, id.Head, s.Receipt.Result, false)
+		p, found, err := e.findPostedForChange(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Base, id.Head, canonical)
+		if err == nil && found && p == nil {
+			legacy := reviewBodyWithOptions(id.Base, id.Head, s.Receipt.Result, true)
+			if !verdict.SameBody(legacy, canonical) {
+				p, found, err = e.findPostedForChange(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Base, id.Head, legacy)
+			}
+		}
 		if err != nil {
 			return false, contract.WrapRefusal(contract.RefusalPublicationUncertain, "an earlier run may have posted this review, and the forge history cannot prove it", err)
 		}
@@ -260,6 +268,17 @@ func (e *Engine) commitStreak(req RunRequest, identity, head string, v *contract
 		}
 	}
 	return err
+}
+
+func reviewBodyWithOptions(base, head string, res *contract.ReviewResult, preserveOrder bool) string {
+	return verdict.FrameReviewBody(verdict.FrameOptions{
+		Base:                 base,
+		Head:                 head,
+		Verdict:              res.Verdict,
+		Demoted:              res.DemotedFindings,
+		Omitted:              res.FindingsOmitted,
+		PreserveFindingOrder: preserveOrder,
+	})
 }
 
 func reviewExists(head, identity string) error {

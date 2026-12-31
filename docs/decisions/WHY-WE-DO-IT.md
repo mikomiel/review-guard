@@ -214,6 +214,18 @@ An entry is never rewritten: a new entry supersedes it.
 - **Evidence:** The weights are a decision of the maintainer, not a measurement.
 - **Revisit when:** Reports hold confirmed labels for the findings.
 
+## WHY-016: The measuring tools are public, the test data is private
+
+- **Status:** active, 2026-12-31
+- **Decision:** This repository holds the evaluation commands, a synthetic example and
+  [how to prepare a test set](../eval-test-set.md). It holds no case, commit id, defect
+  text or finding from a private code base. Reports publish only totals.
+- **Why:** A diff or a defect text can identify a private code base. A result from
+  another code base does not transfer (WHY-007), so users need the method, not our cases.
+- **Rejected:** A sample of a private set with changed names.
+- **Evidence:** None. This is a privacy choice.
+- **Revisit when:** A licensed public set exists whose repairs are newer than the models.
+
 ## WHY-017: The configuration and the changed paths select an addon
 
 - **Status:** active, 2026-12-31

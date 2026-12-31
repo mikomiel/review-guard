@@ -9,7 +9,7 @@ reviews without merge authority, completing the AI SDLC triad alongside
 > `review`), `direct` and CLI reviewer adapters, tiered routing, review
 > receipts and the stop rule, MCP server, poller, webhook server, GitHub Action,
 > and the evaluation runner are implemented on `main`. The Forgejo adapter
-> exists as a package, but no command uses it yet. The classifier is planned.
+> exists as a package, but no command contacts Forgejo yet. The classifier is planned.
 > Nothing is released until a tagged release says so.
 
 ## Install
@@ -85,6 +85,7 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - [Self-hosting](docs/self-hosting.md) — webhook server (`serve`), poller (`poll`), Compose, and systemd.
 - [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
 - [Evaluation](docs/evals.md) - test reviewers, models, and stages on your own cases.
+- [Your own test set](docs/eval-test-set.md) - collect, prove, freeze, and compare cases from your code.
 - [Architecture](docs/architecture.md) — 10-step exact-head lifecycle, confinement, framing, and locking.
 - [Why we do it](docs/decisions/WHY-WE-DO-IT.md) and [why we won't do it](docs/decisions/WHY-WE-WONT-DO-IT.md) — design decisions, rejected ideas, and the evidence for both.
 - [Releases](docs/releases.md) — release channels, checksums, provenance attestations, and roadmap.

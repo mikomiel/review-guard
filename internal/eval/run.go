@@ -5,15 +5,20 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge/forgejo"
 	"github.com/mikomiel/review-guard/internal/gitproof"
 	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
@@ -49,6 +54,10 @@ type Options struct {
 	IncludeFindings bool
 	Version         string
 	Profile         prompt.Profile // zero value: built-in profile
+	// RepoRoot/Repository.git is the bare repository of the git cases. Both are
+	// required when a selected case uses git, and refused otherwise.
+	RepoRoot   string
+	Repository string
 }
 
 // Plan states what an evaluation can cost before anything is sent.
@@ -58,16 +67,23 @@ type Plan struct {
 	Runs          int      `json:"runs"`
 	Reviews       int      `json:"reviews"`
 	MaxModelCalls int      `json:"max_model_calls"`
+	// OutsideDiff lists defect cases whose defect path is not in the diff. This
+	// is a warning: a defect can show in an unchanged file.
+	OutsideDiff []string `json:"outside_diff,omitzero"`
 	// The digests and the prompt make the free plan a freeze record.
 	CorpusSHA256 string               `json:"corpus_sha256"`
 	Prompt       *contract.PromptInfo `json:"prompt,omitzero"`
 	ConfigSHA256 string               `json:"config_sha256"`
+	// PrivateGlobsSHA256 is set when private globs filtered the git cases.
+	PrivateGlobsSHA256 string `json:"private_globs_sha256,omitzero"`
 }
 
+// preparedCase holds diff and tarball only for an inline case. A git case is
+// read again for each review, so memory does not grow with their number.
 type preparedCase struct {
 	Case
+	tier    routing.Tier
 	diff    []byte
-	changed []string
 	tarball []byte
 }
 
@@ -78,6 +94,7 @@ type Evaluation struct {
 	cases  []preparedCase
 	meter  callMeter
 	router *routing.Router
+	reader *forgejo.LocalReader // nil without git cases
 }
 
 // Prepare validates the selection and builds every snapshot once, so that a
@@ -106,10 +123,28 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 	if ev.plan.ConfigSHA256, err = ev.router.Fingerprint(); err != nil {
 		return nil, err
 	}
+	var selected []Case
+	usesGit := false
 	for _, tc := range opts.Corpus.Cases {
-		if opts.Only != "" && tc.ID != opts.Only {
-			continue
+		if opts.Only == "" || tc.ID == opts.Only {
+			selected = append(selected, tc)
+			usesGit = usesGit || tc.Git != nil
 		}
+	}
+	switch {
+	case len(selected) == 0:
+		return nil, invalid("no case has the id %q", opts.Only)
+	case usesGit && (opts.RepoRoot == "" || opts.Repository == ""):
+		return nil, invalid("--repo-root and --repository are required, because a selected case uses git")
+	case usesGit:
+		if ev.reader, err = forgejo.NewLocalReader(opts.RepoRoot, opts.Config.Forge.Forgejo.PrivatePathGlobs); err != nil {
+			return nil, err
+		}
+		ev.plan.PrivateGlobsSHA256 = ev.privateGlobsDigest()
+	case opts.RepoRoot != "" || opts.Repository != "":
+		return nil, invalid("--repo-root and --repository are refused, because no selected case uses git")
+	}
+	for _, tc := range selected {
 		pc, err := ev.prepareCase(ctx, tc)
 		if ctx.Err() != nil {
 			return nil, contract.WrapRefusal(contract.RefusalCancelled, "evaluation cancelled", ctx.Err())
@@ -120,13 +155,10 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 		ev.cases = append(ev.cases, pc)
 		ev.plan.Cases = append(ev.plan.Cases, tc.ID)
 		for _, name := range opts.Reviewers {
-			for _, backend := range ev.backends(name, pc) {
+			for _, backend := range ev.backends(name, pc.tier) {
 				ev.plan.MaxModelCalls += opts.Runs * maxCalls(opts.Config.Reviewers[backend])
 			}
 		}
-	}
-	if len(ev.cases) == 0 {
-		return nil, invalid("no case has the id %q", opts.Only)
 	}
 	ev.plan.Reviews = len(ev.cases) * len(opts.Reviewers) * opts.Runs
 	return ev, nil
@@ -135,14 +167,14 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 // Plan returns the planned size of the evaluation.
 func (ev *Evaluation) Plan() Plan { return ev.plan }
 
-// backends lists every reviewer that one review of pc can use, with fallbacks
-// and the second stage.
-func (ev *Evaluation) backends(name string, pc preparedCase) []string {
+// backends lists every reviewer that one review in the tier can use, with
+// fallbacks and the second stage.
+func (ev *Evaluation) backends(name string, tier routing.Tier) []string {
 	if name != RoutingName {
 		return []string{name}
 	}
 	r := ev.opts.Config.Routing
-	switch routing.Classify(pc.changed, int64(len(pc.diff)), ev.opts.Config.Policy).Tier {
+	switch tier {
 	case routing.TierDocs:
 		return r.DocsChain()
 	case routing.TierProtected:
@@ -161,24 +193,56 @@ func maxCalls(rc config.ReviewerConfig) int {
 	return 1
 }
 
-func (ev *Evaluation) prepareCase(ctx context.Context, tc Case) (preparedCase, error) {
-	pc := preparedCase{Case: tc}
-	var err error
-	if pc.diff, err = gitproof.DiffTrees(ctx, tc.Base, tc.Head); err != nil {
-		return pc, err
-	}
-	if len(pc.diff) == 0 {
-		return pc, invalid("the change has an empty diff")
-	}
-	if pc.tarball, err = packTree(tc.Head); err != nil {
-		return pc, err
+func (ev *Evaluation) prepareCase(ctx context.Context, tc Case) (pc preparedCase, err error) {
+	pc.Case = tc
+	if tc.Git == nil {
+		if pc.diff, err = gitproof.DiffTrees(ctx, tc.Base, tc.Head); err != nil {
+			return pc, err
+		}
+		if pc.tarball, err = packTree(tc.Head); err != nil {
+			return pc, err
+		}
 	}
 	snap, err := ev.buildSnapshot(ctx, pc)
 	if err != nil {
 		return pc, err
 	}
-	pc.changed = snap.ChangedPaths
-	return pc, snap.Cleanup()
+	defer func() { err = errors.Join(err, snap.Cleanup()) }()
+	if snap.DiffBytes == 0 {
+		return pc, invalid("the change has an empty diff")
+	}
+	pc.tier = routing.Classify(snap.ChangedPaths, snap.DiffBytes, ev.opts.Config.Policy).Tier
+	if tc.Defect == nil {
+		return pc, nil
+	}
+	inDiff := slices.Contains(snap.ChangedPaths, tc.Defect.Path)
+	if tc.Kind == KindDefect && !inDiff {
+		ev.plan.OutsideDiff = append(ev.plan.OutsideDiff, tc.ID)
+	}
+	if tc.Git == nil {
+		return pc, nil // LoadCorpus checked the place.
+	}
+	text, inHead, err := readTreeFile(snap.RepositoryDir, tc.Defect.Path)
+	if err != nil {
+		return pc, err
+	}
+	// A path that is changed but not in the head tree was deleted.
+	return pc, tc.Defect.checkPlace(text, inDiff, inHead)
+}
+
+// readTreeFile reads a regular file of the built tree through os.Root. It
+// reports false when the tree has no such file.
+func readTreeFile(dir, name string) (string, bool, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", false, fmt.Errorf("open built tree: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	if info, err := root.Lstat(name); err != nil || !info.Mode().IsRegular() {
+		return "", false, nil
+	}
+	data, err := root.ReadFile(name)
+	return string(data), err == nil, err
 }
 
 func packTree(files map[string]string) ([]byte, error) {
@@ -210,7 +274,45 @@ func (ev *Evaluation) buildSnapshot(ctx context.Context, pc preparedCase) (*snap
 	if limit := ev.opts.Config.Policy.MaxDiffBytes; limit != nil {
 		opts.MaxDiffBytes = *limit
 	}
-	return snapshot.Build(ctx, opts)
+	if pc.Git == nil {
+		return snapshot.Build(ctx, opts)
+	}
+
+	if opts.MaxDiffBytes <= 0 {
+		opts.MaxDiffBytes = snapshot.DefaultMaxDiffBytes // the reader has a smaller default
+	}
+	change, err := ev.reader.CompareDiff(ctx, ev.opts.Repository, pc.Git.Base, pc.Git.Head, opts.MaxDiffBytes)
+	if err != nil {
+		return nil, err
+	}
+	opts.CandidateDiff, opts.ChangedPaths = change.Diff, change.ChangedPaths
+	tree, packed := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := ev.reader.DownloadTarball(ctx, ev.opts.Repository, pc.Git.Head, 0, packed)
+		_ = packed.CloseWithError(err)
+	}()
+	opts.TarballReader = tree
+	snap, err := snapshot.Build(ctx, opts)
+	// Stop the reader when Build failed before the end of the tree.
+	_ = tree.Close()
+	<-done
+	return snap, err
+}
+
+// privateGlobsDigest makes the private globs visible in the report, because the
+// commit ids do not fix the filtered tree. Order and repeats do not matter.
+func (ev *Evaluation) privateGlobsDigest() string {
+	globs := slices.Compact(slices.Sorted(slices.Values(ev.opts.Config.Forge.Forgejo.PrivatePathGlobs)))
+	if len(globs) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, glob := range globs {
+		_, _ = io.WriteString(h, glob+"\x00")
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // callMeter enforces the hard limit across all reviewers of an evaluation.
@@ -274,7 +376,7 @@ func (ev *Evaluation) Run(ctx context.Context) *Report {
 	report := &Report{
 		Schema: ReportSchema, Version: ev.opts.Version, CorpusSHA256: ev.opts.CorpusSHA256,
 		Cases: ev.plan.Cases, Runs: ev.opts.Runs, MaxCalls: ev.opts.MaxCalls,
-		Prompt: ev.plan.Prompt, ConfigSHA256: ev.plan.ConfigSHA256,
+		Prompt: ev.plan.Prompt, ConfigSHA256: ev.plan.ConfigSHA256, PrivateGlobsSHA256: ev.plan.PrivateGlobsSHA256,
 	}
 	for _, name := range ev.opts.Reviewers {
 		rc := ev.opts.Config.Reviewers[name] // zero for @routing

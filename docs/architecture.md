@@ -19,7 +19,7 @@
 | GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented (M4.2) | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
 | Evaluation runner (`review-guard eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
-| Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command uses it yet. |
+| Forgejo adapter (`internal/forge/forgejo`) | Implemented (M4.1), wired in `review`, `verify`, `doctor`, and `mcp` | Selected via `--forge github|forgejo` (auto-selected when only one forge is enabled). `eval` uses only its local repository reader. |
 | External classifiers & local `pre-review` | **Planned (M4.3)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
