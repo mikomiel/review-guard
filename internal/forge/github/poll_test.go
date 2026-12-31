@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -78,6 +79,8 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 									"id":                "PR_10",
 									"state":             "OPEN",
 									"isDraft":           false,
+									"mergeable":         "mergeable",
+									"mergeStateStatus":  " blocked ",
 									"baseRefName":       "main",
 									"baseRefOid":        strings.Repeat("a", 40),
 									"headRefName":       "feat",
@@ -162,6 +165,9 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 	if !pr.HasTargetLabel || pr.LabelActor != "maintainer" {
 		t.Fatalf("unexpected label provenance: %+v", pr)
 	}
+	if pr.Mergeable != "MERGEABLE" || pr.MergeStateStatus != "BLOCKED" {
+		t.Fatalf("unexpected mergeability: %q / %q", pr.Mergeable, pr.MergeStateStatus)
+	}
 	if pr.OwnReviewState != "APPROVED" || pr.OwnReviewID != 5 {
 		t.Fatalf("unexpected own review state: %+v", pr)
 	}
@@ -171,6 +177,41 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 	}
 	if !sawDelete.Load() {
 		t.Fatal("expected DELETE label request")
+	}
+}
+
+func TestListPolledPullRequestsMergeabilityVariants(t *testing.T) {
+	t.Parallel()
+	_, _, pkcs8 := getTestRSAKey(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app":
+			writeJSONResp(t, w, http.StatusOK, map[string]any{"id": testAppID, "slug": testAppSlug, "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+		case "/app/installations/67890/access_tokens":
+			writeJSONResp(t, w, http.StatusCreated, map[string]any{"token": "test-poll-m-tok", "expires_at": "2099-01-01T00:00:00Z", "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+		case "/graphql":
+			mk := func(num int, m, ms string) map[string]any {
+				return map[string]any{"number": num, "id": fmt.Sprintf("PR_%d", num), "state": "OPEN", "mergeable": m, "mergeStateStatus": ms, "baseRefOid": testBaseSHA, "headRefOid": testHeadSHA}
+			}
+			writeJSONResp(t, w, http.StatusOK, map[string]any{"data": map[string]any{"repo0": map[string]any{"nameWithOwner": "example-org/repo-a", "pullRequests": map[string]any{"nodes": []map[string]any{
+				mk(1, "CONFLICTING", "DIRTY"),
+				mk(2, "UNKNOWN", "UNKNOWN"),
+				mk(3, "MERGEABLE", "CLEAN"),
+			}}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	prs, err := newTestClientWithKeyFile(t, srv.URL, pkcs8).ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	if err != nil || len(prs) != 3 {
+		t.Fatalf("prs=%d err=%v, want 3", len(prs), err)
+	}
+	want := [][2]string{{"CONFLICTING", "DIRTY"}, {"UNKNOWN", "UNKNOWN"}, {"MERGEABLE", "CLEAN"}}
+	for i, w := range want {
+		if prs[i].Mergeable != w[0] || prs[i].MergeStateStatus != w[1] {
+			t.Fatalf("prs[%d] = %q/%q, want %q/%q", i, prs[i].Mergeable, prs[i].MergeStateStatus, w[0], w[1])
+		}
 	}
 }
 

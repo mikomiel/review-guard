@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -497,6 +499,13 @@ func TestVerifyCLI(t *testing.T) {
 	defaultAuthor := "contributor"
 	prAuthor.Store(&defaultAuthor)
 	var rateLimitPR atomic.Bool
+	var prStateVal atomic.Pointer[string]
+	defaultState := "open"
+	prStateVal.Store(&defaultState)
+	var prMergeable atomic.Pointer[bool]
+	var prMergeableState atomic.Pointer[string]
+	emptyMS := ""
+	prMergeableState.Store(&emptyMS)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON := func(status int, v any) {
 			data, _ := json.Marshal(v, json.Deterministic(true))
@@ -531,11 +540,13 @@ func TestVerifyCLI(t *testing.T) {
 				return
 			}
 			writeJSON(http.StatusOK, map[string]any{
-				"number": 42,
-				"state":  "open",
-				"user":   map[string]string{"login": *prAuthor.Load()},
-				"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
-				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+				"number":          42,
+				"state":           *prStateVal.Load(),
+				"mergeable":       prMergeable.Load(),
+				"mergeable_state": *prMergeableState.Load(),
+				"user":            map[string]string{"login": *prAuthor.Load()},
+				"base":            map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
+				"head":            map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
 			})
 		case "/repos/" + repo + "/compare/" + baseSHA + "..." + headSHA:
 			if r.Header.Get("Accept") == "application/vnd.github.diff" {
@@ -727,6 +738,42 @@ default_reviewer = "primary"
 			wantCode:       1,
 			wantStderrHas:  "write json output: broken pipe",
 		},
+		{
+			name:        "open mergeable false refused",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:       func() { f := false; prMergeable.Store(&f) },
+			wantCode:    2,
+			wantRefusal: contract.RefusalMergeConflict,
+		},
+		{
+			name:        "open mergeable_state dirty refused",
+			args:        []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:       func() { d := "dirty"; prMergeableState.Store(&d) },
+			wantCode:    2,
+			wantRefusal: contract.RefusalMergeConflict,
+		},
+		{
+			name:     "open blocked allowed",
+			args:     []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:    func() { tr := true; b := "blocked"; prMergeable.Store(&tr); prMergeableState.Store(&b) },
+			wantCode: 0,
+			checkResult: func(t *testing.T, res contract.ReviewResult) {
+				if !res.OK {
+					t.Fatalf("expected OK for blocked PR: %+v", res)
+				}
+			},
+		},
+		{
+			name:     "closed mergeable false allowed",
+			args:     []string{"verify", "--config", cfgPath, "--repository", repo, "--pull-request", "42"},
+			setup:    func() { st := "closed"; f := false; prStateVal.Store(&st); prMergeable.Store(&f) },
+			wantCode: 0,
+			checkResult: func(t *testing.T, res contract.ReviewResult) {
+				if !res.OK {
+					t.Fatalf("expected OK for closed PR: %+v", res)
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -736,6 +783,11 @@ default_reviewer = "primary"
 			okAuthor := "contributor"
 			prAuthor.Store(&okAuthor)
 			rateLimitPR.Store(false)
+			openState := "open"
+			prStateVal.Store(&openState)
+			prMergeable.Store(nil)
+			emptyState := ""
+			prMergeableState.Store(&emptyState)
 			if tc.setup != nil {
 				tc.setup()
 			}
@@ -1306,6 +1358,28 @@ allowed_requesters = ["maintainer"]
 		webhookSecret := "test-serve-hook-" + "secret-01"
 		t.Setenv(secretEnv, webhookSecret)
 		t.Setenv(keyEnv, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+		baseSHA := strings.Repeat("a", 40)
+		headSHA := strings.Repeat("b", 40)
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/app":
+				_, _ = w.Write([]byte(`{"id":123,"slug":"my-reviewer","permissions":{"contents":"read","metadata":"read","pull_requests":"write"}}`))
+			case "/app/installations/456/access_tokens":
+				var b struct {
+					Permissions map[string]string `json:"permissions"`
+				}
+				_ = json.UnmarshalRead(r.Body, &b)
+				data, _ := json.Marshal(map[string]any{"token": "test-serve-tok-1", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339), "permissions": b.Permissions})
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write(data)
+			case "/repos/example-org/example-repo/pulls/42":
+				_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","draft":false,"mergeable":false,"mergeable_state":"dirty","user":{"login":"contrib"},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"topic","sha":%q,"repo":{"full_name":"example-org/example-repo"}}}`, baseSHA, headSHA)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ghSrv.Close()
 
 		cfgPath := filepath.Join(dir, "serve.toml")
 		cfgTOML := fmt.Sprintf(`
@@ -1315,6 +1389,7 @@ app_id = 123
 installation_id = 456
 identity = "my-reviewer[bot]"
 private_key_env = %q
+api_base_url = %q
 
 [reviewers.primary]
 kind = "direct"
@@ -1331,7 +1406,7 @@ repositories = ["example-org/example-repo"]
 label = "review-guard"
 allowed_requesters = ["maintainer"]
 webhook_secret_env = %q
-`, keyEnv, secretEnv)
+`, keyEnv, ghSrv.URL, secretEnv)
 		if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
@@ -1377,20 +1452,28 @@ webhook_secret_env = %q
 			t.Fatalf("timed out waiting for listen_addr in stderr: %q", stderr.String())
 		}
 
-		client := &http.Client{Timeout: 2 * time.Second}
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Timeout: 2 * time.Second, Transport: tr}
 		healthResp, err := client.Get("http://" + listenAddr + "/healthz")
 		if err != nil {
 			cancel()
 			<-done
 			t.Fatalf("GET /healthz: %v", err)
 		}
-		defer func() { _ = healthResp.Body.Close() }()
-		if healthResp.StatusCode != http.StatusOK {
-			t.Fatalf("/healthz status = %d, want 200", healthResp.StatusCode)
-		}
 		var healthBody map[string]any
-		if err := json.UnmarshalRead(healthResp.Body, &healthBody); err != nil {
-			t.Fatalf("decode /healthz JSON: %v", err)
+		healthStatus := healthResp.StatusCode
+		var healthDecodeErr error
+		if healthStatus == http.StatusOK {
+			healthDecodeErr = json.UnmarshalRead(healthResp.Body, &healthBody)
+		}
+		_, _ = io.Copy(io.Discard, healthResp.Body)
+		_ = healthResp.Body.Close()
+		if healthStatus != http.StatusOK {
+			t.Fatalf("/healthz status = %d, want 200", healthStatus)
+		}
+		if healthDecodeErr != nil {
+			t.Fatalf("decode /healthz JSON: %v", healthDecodeErr)
 		}
 		if healthBody["status"] != "ok" {
 			t.Fatalf("/healthz body = %+v, want status=ok", healthBody)
@@ -1409,11 +1492,38 @@ webhook_secret_env = %q
 			<-done
 			t.Fatalf("POST /webhook: %v", err)
 		}
+		_, _ = io.Copy(io.Discard, hookResp.Body)
 		_ = hookResp.Body.Close()
 		if hookResp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unsigned POST /webhook status = %d, want 401", hookResp.StatusCode)
 		}
 
+		// Signed webhook hits FetchPRState -> mergeable:false is ignored cleanly.
+		prPayload := fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":42,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, baseSHA, headSHA)
+		mac := hmac.New(sha256.New, []byte(webhookSecret))
+		mac.Write([]byte(prPayload))
+		req2, err := http.NewRequest(http.MethodPost, "http://"+listenAddr+"/webhook", strings.NewReader(prPayload))
+		if err != nil {
+			t.Fatalf("build signed webhook request: %v", err)
+		}
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("X-GitHub-Event", "pull_request")
+		req2.Header.Set("X-GitHub-Delivery", "deliv-conflict-1")
+		req2.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		conflictResp, err := client.Do(req2)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("signed POST /webhook: %v", err)
+		}
+		conflictBody, _ := io.ReadAll(conflictResp.Body)
+		_, _ = io.Copy(io.Discard, conflictResp.Body)
+		_ = conflictResp.Body.Close()
+		if conflictResp.StatusCode != http.StatusOK || !strings.Contains(string(conflictBody), "merge conflicts") {
+			t.Fatalf("conflict POST /webhook = %d %s, want 200 merge conflicts", conflictResp.StatusCode, conflictBody)
+		}
+
+		tr.CloseIdleConnections()
 		cancel()
 		select {
 		case code := <-done:
@@ -1421,7 +1531,7 @@ webhook_secret_env = %q
 				t.Fatalf("serve exit = %d, want 0 (stderr=%q)", code, stderr.String())
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for serve shutdown")
+			t.Fatalf("timed out waiting for serve shutdown (stderr=%q)", stderr.String())
 		}
 
 		if strings.Contains(stderr.String(), webhookSecret) || strings.Contains(stdout.String(), webhookSecret) {
