@@ -66,17 +66,13 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04-arm
-            os: manylinux
-            arch: aarch64
+            wheel: manylinux_*_aarch64.whl
           - runner: macos-15-intel
-            os: macosx
-            arch: x86_64
+            wheel: macosx_*_x86_64.whl
           - runner: macos-15
-            os: macosx
-            arch: arm64
+            wheel: macosx_*_arm64.whl
           - runner: windows-2025
-            os: win
-            arch: amd64
+            wheel: win_amd64.whl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     permissions: {}
@@ -89,8 +85,7 @@ jobs:
         shell: bash
         env:
           VERSION: 0.0.1
-          WHEEL_OS: ${{ matrix.os }}
-          ARCH: ${{ matrix.arch }}
+          WHEEL_GLOB: ${{ matrix.wheel }}
         run: |
           python=python3 programs="$RUNNER_TEMP/venv/bin" suffix=""
           if [ "$RUNNER_OS" = Windows ]; then
@@ -98,6 +93,6 @@ jobs:
           fi
           "$python" -m venv "$RUNNER_TEMP/venv"
           "$programs/pip" install --disable-pip-version-check --no-index \
-            dist/*-"$WHEEL_OS"_*"$ARCH".whl
+            dist/*-"$WHEEL_GLOB"
           output="$("$programs/review-guard$suffix" --version)"
           "$python" -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["name"] == "review-guard" and d["version"] == sys.argv[2]' "$output" "$VERSION"
