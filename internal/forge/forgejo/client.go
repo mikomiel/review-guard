@@ -337,10 +337,6 @@ func (c *Client) newRequest(ctx context.Context, method, fullURL string, body io
 }
 
 func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.Values, reqBody any, out any) (http.Header, error) {
-	return c.doJSONWithOptions(ctx, method, apiPath, query, reqBody, out, false)
-}
-
-func (c *Client) doJSONWithOptions(ctx context.Context, method, apiPath string, query url.Values, reqBody any, out any, nonRecoverableAfter2xx bool) (http.Header, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -355,8 +351,15 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, apiPath string, 
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo request cancelled", ctx.Err())
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return nil, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo request timed out", ctxErr)
+			}
+			return nil, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo request cancelled", ctxErr)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, contract.NewRefusal(contract.RefusalForgeTimeout, "Forgejo request timed out: "+c.redactor.sanitize(err.Error()))
 		}
 		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo request failed: "+c.redactor.sanitize(err.Error()))
 	}
@@ -385,12 +388,6 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, apiPath string, 
 		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
 			return nil, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo API response cancelled", ctxErr)
 		}
-		if nonRecoverableAfter2xx {
-			if errors.Is(err, errBodyTooLarge) {
-				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo submission response exceeded %d bytes", c.maxAPIBodyBytes))
-			}
-			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "read Forgejo submission response body: "+c.redactor.sanitize(err.Error()))
-		}
 		if errors.Is(err, errBodyTooLarge) {
 			return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo API response exceeded %d bytes", c.maxAPIBodyBytes))
 		}
@@ -408,9 +405,6 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, apiPath string, 
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			if nonRecoverableAfter2xx {
-				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "decode Forgejo submission JSON response: "+c.redactor.sanitize(err.Error()))
-			}
 			return nil, contract.NewRefusal(contract.RefusalForgeInvalidJSON, "decode Forgejo JSON response: "+c.redactor.sanitize(err.Error()))
 		}
 	}
@@ -1017,6 +1011,30 @@ func mapOutgoingReviewEvent(event string) (apiEvent, normalized string, err erro
 	}
 }
 
+func (c *Client) normalizeSubmissionError(kind string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ref *contract.RefusalError
+	if errors.As(err, &ref) {
+		switch ref.Code {
+		case contract.RefusalForgeError, contract.RefusalForgeTimeout, contract.RefusalForgeInvalidJSON:
+			return contract.WrapRefusal(
+				contract.RefusalHistoryUnreadable,
+				fmt.Sprintf("Forgejo %s submission outcome unverifiable", kind),
+				errors.New(c.redactor.sanitize(err.Error())),
+			)
+		default:
+			return err
+		}
+	}
+	return contract.WrapRefusal(
+		contract.RefusalHistoryUnreadable,
+		fmt.Sprintf("Forgejo %s submission outcome unverifiable", kind),
+		errors.New(c.redactor.sanitize(err.Error())),
+	)
+}
+
 // PostReview submits a native Forgejo pull-request review bound to commit_id
 // and performs read-back verification via ListReviews to confirm visibility,
 // reviewer identity, commit SHA, and review state.
@@ -1044,8 +1062,8 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		Event:    apiEvent,
 		Body:     req.Body,
 	}
-	if _, err := c.doJSONWithOptions(ctx, http.MethodPost, apiPath, nil, payload, &created, true); err != nil {
-		return nil, err
+	if _, err := c.doJSON(ctx, http.MethodPost, apiPath, nil, payload, &created); err != nil {
+		return nil, c.normalizeSubmissionError("review", err)
 	}
 	if created.ID <= 0 {
 		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review submission returned invalid review ID")
@@ -1104,8 +1122,8 @@ func (c *Client) PostComment(ctx context.Context, req forge.PostCommentRequest) 
 	}
 	apiPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", url.PathEscape(owner), url.PathEscape(name), req.PullRequest)
 	var created forgejoComment
-	if _, err := c.doJSONWithOptions(ctx, http.MethodPost, apiPath, nil, forgejoPostCommentRequest{Body: req.Body}, &created, true); err != nil {
-		return nil, err
+	if _, err := c.doJSON(ctx, http.MethodPost, apiPath, nil, forgejoPostCommentRequest{Body: req.Body}, &created); err != nil {
+		return nil, c.normalizeSubmissionError("comment", err)
 	}
 	if created.ID <= 0 {
 		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo comment submission returned invalid ID")

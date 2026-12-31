@@ -75,7 +75,7 @@ field is set:
 | `base_url` | Required. `https://` or loopback `http://`. |
 | `identity` | Required. Matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(\[bot\])?$`. |
 | `token_env` | Exactly one of `token_env` or `token_file`. Env var name, no inline key material. |
-| `token_file` | Absolute path without `..`; `0600` regular non-symlink checks apply at runtime. |
+| `token_file` | Absolute path without `..`; subject to the platform-specific private file checks documented under **Private file checks (`LoadFile`)** above. |
 | `local_bare_repo_root` | Optional clean absolute path without `..`. Symlinks escaping this root and non-bare repositories are rejected; reads are strictly read-only with isolated Git env/args. Required for SHA-addressed `CompareDiff`, clean-refresh proofs, and filtered tarballs. |
 | `private_path_globs` | Optional non-empty glob list without NUL bytes. Matching paths are excluded before diffing, tree materialization, and tarball streaming. Setting `private_path_globs` without `local_bare_repo_root` fails closed on `DownloadTarball` (`CONFIG_INVALID`). |
 

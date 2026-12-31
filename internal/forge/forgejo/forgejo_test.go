@@ -2134,8 +2134,9 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 		}
 	})
 
-	// Engine recovery path: non-recoverable HTTP 200 POST failures (truncated JSON,
-	// interrupted body read, oversized body) return HISTORY_UNREADABLE with POST count == 1.
+	// Engine recovery path: non-recoverable POST failures (2xx body issues,
+	// transport drops/timeouts before headers, and 5xx) return HISTORY_UNREADABLE
+	// with POST count == 1.
 	for _, tc := range []struct {
 		name string
 		mode string
@@ -2143,6 +2144,10 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 		{name: "truncated_json", mode: "truncated"},
 		{name: "interrupted_read", mode: "reset"},
 		{name: "oversized_body", mode: "oversized"},
+		{name: "transport_drop_before_headers", mode: "drop"},
+		{name: "transport_timeout_before_headers", mode: "timeout"},
+		{name: "http_502_bad_gateway", mode: "502"},
+		{name: "http_500_internal_error", mode: "500"},
 	} {
 		t.Run("engine_post_2xx_failure_"+tc.name, func(t *testing.T) {
 			fix := setupFixtureBareRepo(t)
@@ -2185,6 +2190,22 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 								StatusCode: http.StatusOK,
 								Header:     make(http.Header),
 								Body:       errReadCloser{err: errors.New("connection reset by peer")},
+							}, nil
+						case "drop":
+							return nil, errors.New("unexpected EOF")
+						case "timeout":
+							return nil, timeoutNetError{msg: "i/o timeout"}
+						case "502":
+							return &http.Response{
+								StatusCode: http.StatusBadGateway,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(strings.NewReader("Bad Gateway")),
+							}, nil
+						case "500":
+							return &http.Response{
+								StatusCode: http.StatusInternalServerError,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(strings.NewReader(`{"message":"internal error"}`)),
 							}, nil
 						default:
 							return makeJSONResp(strings.Repeat("a", 2048)), nil
@@ -2252,6 +2273,31 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 			}
 		})
 	}
+
+	// PostComment HTTP 502 normalizes to HISTORY_UNREADABLE; PostReview HTTP 429 stays FORGE_RATE_LIMITED.
+	t.Run("submission_status_code_normalization", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/comments") {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("Bad Gateway"))
+				return
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(srv.Close)
+		c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_JSON_TOK"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = c.PostComment(context.Background(), forge.PostCommentRequest{
+			Repository: "example-org/example-repo", PullRequest: 7, Body: "note",
+		})
+		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		_, err = c.PostReview(context.Background(), forge.PostReviewRequest{
+			Repository: "example-org/example-repo", PullRequest: 7, CommitID: headSHA, Event: "APPROVE", Body: "ok",
+		})
+		assertRefusal(t, err, contract.RefusalForgeRateLimited)
+	})
 }
 
 func TestVerifyCommitObjectRejectsMutableHexRefsAndSHA256Prefixes(t *testing.T) {
