@@ -13,6 +13,7 @@ Usage: review-guard [options] [command]
 Commands:
   config init    Write a starter TOML configuration
   doctor         Validate configuration, local git, and optional forge probe
+  eval           Score reviewers on your own cases
   init-app       Generate a least-privilege GitHub App Manifest
   review         Run an exact-head pull request review
   verify         Verify forge identity, pull request SHAs, and compare diff
@@ -162,6 +163,26 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
 CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
+
+### `eval`
+
+Runs configured reviewers on a local corpus and scores the results. It never contacts a forge. See [Test reviewers on your own cases](evals.md).
+
+```text
+Usage: review-guard eval --corpus FILE --config FILE [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--corpus FILE` | required | JSON corpus file. |
+| `--config FILE` | required | Path to the TOML configuration file. |
+| `--reviewer NAMES` | `@routing` | Comma list of reviewer names. `@routing` runs the configured tiers, fallbacks, and stages. |
+| `--runs N` | `1` | Reviews of each case by each reviewer (1-100). |
+| `--only ID` | `""` | Run only the case with this id. |
+| `--output FILE` | `""` | Also write the JSON report to this new file. |
+| `--accept-cost` | `false` | Agree to paid model calls. Without it the command prints the plan and exits `2`. |
+| `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
+| `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
 
 ## `review-guard.v1` Result Schema
 

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"os"
@@ -94,6 +95,7 @@ type gitCommandSpec struct {
 	configEnv       []gitConfigEntry
 	redact          []string
 	timeout         time.Duration
+	stdin           io.Reader
 }
 
 type gitResult struct {
@@ -201,7 +203,7 @@ func runGit(ctx context.Context, spec gitCommandSpec) gitResult {
 
 	cmd := exec.CommandContext(runCtx, "git", buildGitArgs(spec.repoDir, spec.args)...)
 	cmd.Env = buildGitEnv(os.Environ(), spec.allowedProtocol, spec.configEnv)
-	cmd.Stdin = nil
+	cmd.Stdin = spec.stdin
 	cmd.WaitDelay = defaultWaitDelay
 	configureProcessGroup(cmd)
 

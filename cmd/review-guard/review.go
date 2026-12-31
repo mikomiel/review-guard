@@ -163,9 +163,7 @@ func executeReviewWithClient(
 		maxDiffBytes = *cfg.Policy.MaxDiffBytes
 	}
 
-	router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
-		return newReviewer(cfg, name)
-	})
+	router, err := routing.NewRouter(cfg, reviewerFactory(cfg))
 	if err != nil {
 		return result, err
 	}
@@ -188,6 +186,11 @@ func executeReviewWithClient(
 	}
 	req.Reviewer = overrideName
 	return eng.Review(ctx, req)
+}
+
+// reviewerFactory builds the configured reviewer backends by name.
+func reviewerFactory(cfg *config.Config) routing.Factory {
+	return func(name string) (reviewer.Reviewer, error) { return newReviewer(cfg, name) }
 }
 
 func writeReviewUsage(w io.Writer) error {
