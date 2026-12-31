@@ -11,8 +11,8 @@ If you have the result that "Revisit when" names, open an issue with the numbers
 - **Status:** active, 2026-12-30
 - **Decision:** review-guard refuses pull requests authored by its own reviewer App, and
   rejects a GitHub App installation token with any right that the step did not ask for.
-  No step asks for more than `contents: read`. The review token also has
-  `pull_requests: write`, and the token that posts a comment has `issues: write`.
+  `contents` is always `read`. The review token also has `pull_requests: write`, and the
+  token that posts a comment has `issues: write`.
 - **Why:** An independent review needs a different identity, and a leaked token should
   have a small effect.
 - **Rejected:** not recorded
