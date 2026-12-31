@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
@@ -36,7 +39,10 @@ const (
 	PostComment PostMode = "comment"
 	PostNone    PostMode = "none"
 
-	maxFocusBytes = 2000
+	maxFocusBytes           = 2000
+	maxSeverityFindings     = 10
+	maxSeveritySnippetBytes = 2 << 10
+	maxSeverityFileBytes    = 1 << 20
 )
 
 var (
@@ -56,6 +62,7 @@ type Options struct {
 	Reviewer             reviewer.Reviewer
 	ReviewerName         string
 	Router               *routing.Router
+	Classifier           *classifier.Client
 	Policy               *config.PolicyConfig
 	GitFetch             GitFetchOptionsProvider
 	ProveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
@@ -103,6 +110,7 @@ type Engine struct {
 	reviewer             reviewer.Reviewer
 	reviewerName         string
 	router               *routing.Router
+	classifier           *classifier.Client
 	policy               *config.PolicyConfig
 	gitFetch             GitFetchOptionsProvider
 	proveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
@@ -156,6 +164,7 @@ func New(opts Options) (*Engine, error) {
 		reviewer:             opts.Reviewer,
 		reviewerName:         opts.ReviewerName,
 		router:               opts.Router,
+		classifier:           opts.Classifier,
 		policy:               opts.Policy,
 		gitFetch:             opts.GitFetch,
 		proveCleanRefresh:    opts.ProveCleanRefresh,
@@ -385,10 +394,32 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	result.ChangedPaths = snap.ChangedPaths
 
 	// Step 9: build_prompt, run_reviewer, validate_verdict.
-	var promptTier string
+	var promptTier, forceProtectedReason string
+	var forceProtected bool
 	if e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
 		decision := routing.Classify(snap.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
 		promptTier = string(decision.Tier)
+		if e.classifier != nil {
+			t = time.Now()
+			tierRes := e.classifier.ClassifyTier(ctx, classifier.TierInput{
+				Repository:   req.Repository,
+				PullRequest:  req.PullRequest,
+				IsFork:       pr.IsFork,
+				DiffBytes:    diffRes.DiffBytes,
+				CountedFiles: len(snap.ChangedPaths),
+				Commits:      diffRes.TotalCommits,
+				ChangedPaths: snap.ChangedPaths,
+				DiffText:     string(diffRes.Diff),
+			}, string(decision.Tier))
+			if tierRes.Telemetry.Mode != "off" {
+				tel.stepAttrs("classify_tier", classifyStepStatus(tierRes.Telemetry.Decision), time.Since(t), "", tierRes.Telemetry.LogAttrs()...)
+			}
+			if tierRes.Escalate && decision.Tier != routing.TierProtected {
+				forceProtected = true
+				forceProtectedReason = "classifier_escalated"
+				promptTier = string(routing.TierProtected)
+			}
+		}
 	}
 
 	t = time.Now()
@@ -433,14 +464,16 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	if e.router != nil {
 		t = time.Now()
 		runRes, rerr := e.router.Run(ctx, routing.RunRequest{
-			SnapshotDir:      snap.Dir,
-			UserPrompt:       userPrompt,
-			ChangedPaths:     snap.ChangedPaths,
-			DiffBytes:        diffRes.DiffBytes,
-			IsFork:           pr.IsFork,
-			OverrideReviewer: req.Reviewer,
-			MaxTurns:         e.maxTurns,
-			Effort:           e.effort,
+			SnapshotDir:          snap.Dir,
+			UserPrompt:           userPrompt,
+			ChangedPaths:         snap.ChangedPaths,
+			DiffBytes:            diffRes.DiffBytes,
+			IsFork:               pr.IsFork,
+			OverrideReviewer:     req.Reviewer,
+			ForceProtected:       forceProtected,
+			ForceProtectedReason: forceProtectedReason,
+			MaxTurns:             e.maxTurns,
+			Effort:               e.effort,
 		})
 		status, code = stepStatus(rerr)
 		tel.step("run_reviewer", status, time.Since(t), code)
@@ -526,6 +559,10 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		}
 	}
 
+	if parsed != nil && e.classifier != nil {
+		e.classifyAdvisorySeverities(ctx, req.Repository, snap.RepositoryDir, parsed, tel)
+	}
+
 	if attempt != nil {
 		t = time.Now()
 		err := e.completeReceipt(req, receiptID, attempt, result)
@@ -559,6 +596,114 @@ func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string
 	}
 	result.OK = true
 	return result, nil
+}
+
+func classifyStepStatus(decision string) string {
+	switch decision {
+	case "fail_open":
+		return "fail_open"
+	case "already_protected", "off":
+		return "skipped"
+	default:
+		return "ok"
+	}
+}
+
+func (e *Engine) classifyAdvisorySeverities(ctx context.Context, repo, repoDir string, v *contract.Verdict, tel *telemetry) {
+	checked := 0
+	for _, f := range v.Findings {
+		if ctx.Err() != nil {
+			return
+		}
+		if checked >= maxSeverityFindings {
+			break
+		}
+		switch f.Severity {
+		case contract.SeverityOptional, contract.SeverityPreExisting, contract.SeverityRuntimeOnlyGap:
+		default:
+			continue
+		}
+		checked++
+		snippet := readBoundedSnippet(repoDir, f.Path, f.Line, maxSeveritySnippetBytes)
+		t := time.Now()
+		res := e.classifier.ClassifySeverity(ctx, classifier.SeverityInput{
+			Repository:   repo,
+			FindingPath:  f.Path,
+			FindingLine:  f.Line,
+			Severity:     string(f.Severity),
+			Summary:      f.Summary,
+			Detail:       f.Detail,
+			CodeFragment: snippet,
+		})
+		if res.Telemetry.Mode == "off" {
+			break
+		}
+		tel.stepAttrs("classify_severity", classifyStepStatus(res.Telemetry.Decision), time.Since(t), "", res.Telemetry.LogAttrs()...)
+	}
+}
+
+func readBoundedSnippet(repoDir, rawPath string, line, maxBytes int) string {
+	if repoDir == "" || maxBytes <= 0 || rawPath == "" || strings.ContainsRune(rawPath, 0) || strings.ContainsRune(rawPath, '\\') {
+		return ""
+	}
+	if strings.HasPrefix(rawPath, "/") || (len(rawPath) >= 2 && ((rawPath[0] >= 'A' && rawPath[0] <= 'Z') || (rawPath[0] >= 'a' && rawPath[0] <= 'z')) && rawPath[1] == ':') {
+		return ""
+	}
+	parts := strings.Split(rawPath, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return ""
+		}
+	}
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		info, err := root.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return ""
+		}
+	}
+	f, err := root.Open(rawPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSeverityFileBytes))
+	if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		return ""
+	}
+	if line <= 0 {
+		return truncateUTF8(string(data), maxBytes)
+	}
+	lines := strings.Split(string(data), "\n")
+	if line > len(lines) {
+		return ""
+	}
+	return truncateUTF8(strings.Join(lines[max(0, line-11):min(len(lines), line+10)], "\n"), maxBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func validateRunRequest(req *RunRequest) error {

@@ -768,3 +768,51 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 	_, err = rMixed.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true, OverrideReviewer: "cli_unconfined"})
 	assertRefusal(t, err, contract.RefusalForkReviewerRefused)
 }
+
+func TestForceProtectedEscalation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		paths      []string
+		reason     string
+		wantReason string
+	}{
+		{"ordinary_default_reason", []string{"main.go"}, "", "classifier_escalated"},
+		{"docs_custom_reason", []string{"README.md"}, "  custom_escalation  ", "custom_escalation"},
+		{"protected_keeps_deterministic_reason", []string{"internal/auth/login.go"}, "classifier_escalated", "protected_path"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := baseTestConfig()
+			cfg.Routing.TierDocsChain = []string{"forbidden-docs"}
+			var called []string
+			r, err := NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+				called = append(called, name)
+				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+					return approveVerdict("m-"+name, 10), nil
+				}), nil
+			})
+			if err != nil {
+				t.Fatalf("NewRouter: %v", err)
+			}
+			res, err := r.Run(context.Background(), RunRequest{
+				ChangedPaths:         tc.paths,
+				DiffBytes:            10,
+				ForceProtected:       true,
+				ForceProtectedReason: tc.reason,
+			})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if res.Tier != TierProtected || res.TierReason != tc.wantReason || res.Stage != "stage2" {
+				t.Fatalf("got tier=%s reason=%q stage=%q, want %s/%q/stage2", res.Tier, res.TierReason, res.Stage, TierProtected, tc.wantReason)
+			}
+			if !slices.Equal(called, []string{"primary", "stage2"}) {
+				t.Fatalf("called = %v, want [primary stage2]", called)
+			}
+		})
+	}
+}

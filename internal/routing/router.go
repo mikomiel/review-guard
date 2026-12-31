@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,16 +34,18 @@ type Factory func(name string) (reviewer.Reviewer, error)
 
 // RunRequest describes one routed review invocation.
 type RunRequest struct {
-	SnapshotDir      string
-	UserPrompt       string
-	SystemPrompt     string
-	ChangedPaths     []string
-	DiffBytes        int64
-	IsFork           bool
-	OverrideReviewer string
-	MaxTurns         int
-	Effort           string
-	MaxTokens        int
+	SnapshotDir          string
+	UserPrompt           string
+	SystemPrompt         string
+	ChangedPaths         []string
+	DiffBytes            int64
+	IsFork               bool
+	OverrideReviewer     string
+	ForceProtected       bool
+	ForceProtectedReason string
+	MaxTurns             int
+	Effort               string
+	MaxTokens            int
 }
 
 // RunResult summarizes the routed review outcome, fallback history, and stage metadata.
@@ -298,6 +301,10 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	decision := Classify(req.ChangedPaths, req.DiffBytes, r.cfg.Policy)
+	if req.ForceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+		decision.Reason = cmp.Or(strings.TrimSpace(req.ForceProtectedReason), "classifier_escalated")
+	}
 	out.Tier = decision.Tier
 	out.TierReason = decision.Reason
 
