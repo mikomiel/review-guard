@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -242,7 +243,12 @@ func (c *Client) ClassifySeverity(ctx context.Context, in SeverityInput) Severit
 	}
 	res := SeverityResult{Telemetry: tel}
 	if mode == "advise" {
-		res.Telemetry.Decision, res.AdvisedSeverity = condStr(above, "advise_blocking", "advise_below_threshold"), condStr(above, "IMPORTANT", "")
+		cur := strings.TrimSpace(in.Severity)
+		if above && (strings.EqualFold(cur, "BLOCKER") || strings.EqualFold(cur, "IMPORTANT")) {
+			res.Telemetry.Decision = "advise_already_blocking"
+		} else {
+			res.Telemetry.Decision, res.AdvisedSeverity = condStr(above, "advise_blocking", "advise_below_threshold"), condStr(above, "IMPORTANT", "")
+		}
 	} else {
 		res.Telemetry.Decision = condStr(above, "shadow_would_block", "shadow_below_threshold")
 	}
@@ -273,37 +279,47 @@ func (c *Client) classifyTask(ctx context.Context, task, mode, state, qName, ins
 		return tel, false, false, "no_backend"
 	}
 	start, last, attemptedFailover := c.now(), "unavailable", false
+	var lastAttempted *backend
+	finishFailOpen := func(reason string) (StepTelemetry, bool, bool, string) {
+		if lastAttempted != nil {
+			tel.Backend, tel.Model = lastAttempted.name, c.scrub(lastAttempted.model)
+		}
+		tel.Decision, tel.LatencyMS, tel.FallbackUsed = "fail_open", c.now().Sub(start).Milliseconds(), attemptedFailover
+		return tel, false, false, c.scrub(reason)
+	}
 	for i, b := range cands {
 		if ctx.Err() != nil {
-			tel.Decision, tel.FallbackUsed = "fail_open", attemptedFailover
-			return tel, false, false, "cancelled"
-		}
-		if i > 0 {
-			attemptedFailover = true
+			return finishFailOpen("cancelled")
 		}
 		if c.cooldownOp(b, false) {
 			last = "cooldown"
 			continue
 		}
+		lastAttempted = b
+		if i > 0 {
+			attemptedFailover = true
+		}
 		if b.healthCheck {
-			if ok, r := c.checkHealth(ctx, b); !ok {
+			ok, r := c.checkHealth(ctx, b)
+			if ctx.Err() != nil {
+				return finishFailOpen("cancelled")
+			}
+			if !ok {
 				last = r
 				continue
 			}
 		}
-		if noul, model, ok, r := c.callClassify(ctx, b, state, qName, instr); ok {
+		noul, model, ok, r := c.callClassify(ctx, b, state, qName, instr)
+		if ctx.Err() != nil {
+			return finishFailOpen("cancelled")
+		}
+		if ok {
 			tel.Backend, tel.Model, tel.Noul, tel.LatencyMS, tel.FallbackUsed = b.name, c.scrub(model), &noul, c.now().Sub(start).Milliseconds(), attemptedFailover
 			return tel, noul >= thresh, true, ""
-		} else {
-			last = r
 		}
+		last = r
 	}
-	if ctx.Err() != nil {
-		last = "cancelled"
-	}
-	end := cands[len(cands)-1]
-	tel.Backend, tel.Model, tel.Decision, tel.LatencyMS, tel.FallbackUsed = end.name, c.scrub(end.model), "fail_open", c.now().Sub(start).Milliseconds(), attemptedFailover
-	return tel, false, false, c.scrub(last)
+	return finishFailOpen(last)
 }
 
 func (c *Client) checkHealth(ctx context.Context, b *backend) (bool, string) {
@@ -361,17 +377,24 @@ func (c *Client) callClassify(ctx context.Context, b *backend, state, qName, ins
 
 func sanitizeModel(s string) string {
 	var b strings.Builder
-	for i := range len(s) {
-		c := s[i]
-		if c == '\n' || c == '\r' || c == '\t' {
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' {
 			b.WriteByte(' ')
-		} else if c >= 0x20 && c != 0x7f {
-			b.WriteByte(c)
+		} else if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
 		}
 	}
 	out := strings.Join(strings.Fields(b.String()), " ")
 	if len(out) > 128 {
-		out = out[:128]
+		n := 0
+		for _, r := range out {
+			rl := utf8.RuneLen(r)
+			if n+rl > 128 {
+				break
+			}
+			n += rl
+		}
+		out = strings.TrimSpace(out[:n])
 	}
 	return out
 }
@@ -399,9 +422,10 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			c.cooldownOp(b, true)
+		if ctx.Err() != nil {
+			return nil, pfx + "cancelled"
 		}
+		c.cooldownOp(b, true)
 		return nil, pfx + "transport_error"
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
@@ -409,6 +433,9 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 		return nil, pfx + "redirect_refused"
 	}
 	if resp.StatusCode >= 500 {
+		if ctx.Err() != nil {
+			return nil, pfx + "cancelled"
+		}
 		c.cooldownOp(b, true)
 		return nil, pfx + "http_5xx"
 	}
@@ -416,23 +443,33 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 		return nil, pfx + "http_error"
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
-	if err != nil || int64(len(data)) > maxBodyBytes {
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, pfx + "cancelled"
+		}
+		c.cooldownOp(b, true)
+		return nil, pfx + "transport_error"
+	}
+	if int64(len(data)) > maxBodyBytes {
 		return nil, pfx + "response_too_large"
 	}
 	return data, ""
 }
 
+func (b *backend) cooldownKey() string { return b.baseURL + b.classifyPath + "\x00" + b.model }
+
 func (c *Client) cooldownOp(b *backend, set bool) bool {
 	if b.cooldown <= 0 {
 		return false
 	}
+	key := b.cooldownKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if set {
-		c.cooldownUntil[b.baseURL] = c.now().Add(b.cooldown)
+		c.cooldownUntil[key] = c.now().Add(b.cooldown)
 		return true
 	}
-	return c.now().Before(c.cooldownUntil[b.baseURL])
+	return c.now().Before(c.cooldownUntil[key])
 }
 
 func (c *Client) scrub(s string) string {

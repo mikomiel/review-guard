@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -225,5 +226,109 @@ func TestClassifierValidationRedirectSeverityAndKeyRedaction(t *testing.T) {
 	}
 	if r := cc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); len(r.Telemetry.Model) > 128 || strings.ContainsAny(r.Telemetry.Model, "\n\x07") || !strings.HasPrefix(r.Telemetry.Model, "bad m") {
 		t.Fatalf("unsanitized model = %q (len=%d)", r.Telemetry.Model, len(r.Telemetry.Model))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+func TestClassifierReviewHardeningRegressions(t *testing.T) {
+	t.Parallel()
+
+	// #1: cancel ctx during a 500 response does not poison cooldown on immediate retry.
+	var cancel500Calls atomic.Int32
+	ctxCancel, doCancel := context.WithCancel(context.Background())
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if cancel500Calls.Add(1) == 1 {
+			doCancel()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(srv500.Close)
+	c500, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: srv500.URL, Model: "m", CooldownSeconds: new(60)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+	if err != nil {
+		t.Fatalf("NewClient c500: %v", err)
+	}
+	if r := c500.ClassifyTier(ctxCancel, TierInput{}, "tier_ordinary"); r.Reason != "cancelled" || r.Escalate {
+		t.Fatalf("cancel during 500 = %+v, want cancelled fail_open", r)
+	}
+	if r := c500.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !r.Escalate || cancel500Calls.Load() != 2 {
+		t.Fatalf("immediate retry after cancelled 500 failed: %+v calls=%d", r, cancel500Calls.Load())
+	}
+
+	// #2 & #4: same baseURL with distinct classify_path have separate cooldown keys; all-in-cooldown reports 0 HTTP calls and empty backend/model/fallback.
+	var p1, p2 atomic.Int32
+	shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/p1" {
+			p1.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		p2.Add(1)
+		if p2.Load() == 1 {
+			_, _ = w.Write([]byte(`{"model":"m2","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(shared.Close)
+	sc, err := NewClient(config.ClassifierConfig{
+		Primary:  config.ClassifierBackendConfig{Name: "p1", URL: shared.URL, ClassifyPath: "/p1", Model: "m1", CooldownSeconds: new(60)},
+		Failover: config.ClassifierBackendConfig{Name: "p2", URL: shared.URL, ClassifyPath: "/p2", Model: "m2", CooldownSeconds: new(60)},
+		Tier:     config.ClassifierTaskConfig{Mode: "escalate_only"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient sc: %v", err)
+	}
+	if r := sc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !r.Escalate || !r.Telemetry.FallbackUsed || r.Telemetry.Backend != "p2" {
+		t.Fatalf("distinct classify_path failover = %+v", r)
+	}
+	_ = sc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary") // p2 enters cooldown
+	b1, b2 := p1.Load(), p2.Load()
+	if r := sc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Telemetry.FallbackUsed || r.Telemetry.Backend != "" || r.Telemetry.Model != "" || p1.Load() != b1 || p2.Load() != b2 {
+		t.Fatalf("all-in-cooldown = %+v p1=%d->%d p2=%d->%d", r, b1, p1.Load(), b2, p2.Load())
+	}
+
+	// #3: raise-only severity advise never downgrades BLOCKER.
+	sevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"` + strings.Repeat("é", 80) + `","answers":{"is_blocking_severity":{"noul":0.99}}}`))
+	}))
+	t.Cleanup(sevSrv.Close)
+	sevC, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: sevSrv.URL}, Severity: config.ClassifierTaskConfig{Enabled: new(true), Mode: "advise", Threshold: new(0.5)}})
+	if err != nil {
+		t.Fatalf("NewClient sevC: %v", err)
+	}
+	if sr := sevC.ClassifySeverity(context.Background(), SeverityInput{Severity: " blocker "}); sr.AdvisedSeverity != "" || sr.Telemetry.Decision != "advise_already_blocking" {
+		t.Fatalf("blocker severity advise = %+v", sr)
+	} else if !utf8.ValidString(sr.Telemetry.Model) || len(sr.Telemetry.Model) > 128 {
+		// #6: multi-byte UTF-8 model truncated cleanly at rune boundary <= 128 bytes.
+		t.Fatalf("invalid UTF-8 or oversize model: len=%d valid=%v", len(sr.Telemetry.Model), utf8.ValidString(sr.Telemetry.Model))
+	}
+
+	// #5: body read error returns transport_error (not response_too_large) and records cooldown.
+	var rtCalls atomic.Int32
+	rtC, err := NewClient(config.ClassifierConfig{
+		Primary: config.ClassifierBackendConfig{URL: "https://classifier.example.test", CooldownSeconds: new(60)},
+		Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+	}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rtCalls.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Body: errReadCloser{err: errors.New("reset")}}, nil
+	})}))
+	if err != nil {
+		t.Fatalf("NewClient rtC: %v", err)
+	}
+	if r := rtC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Reason != "transport_error" || rtCalls.Load() != 1 {
+		t.Fatalf("read error = %+v calls=%d, want transport_error", r, rtCalls.Load())
+	}
+	if r := rtC.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); r.Reason != "cooldown" || rtCalls.Load() != 1 {
+		t.Fatalf("read error did not record cooldown: %+v calls=%d", r, rtCalls.Load())
 	}
 }
