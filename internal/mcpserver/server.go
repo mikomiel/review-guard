@@ -581,11 +581,11 @@ func (s *Server) normalizeStatusOutput(res *StatusOutput) StatusOutput {
 }
 
 func validateRepo(repo string) error {
-	if repo == "" || strings.Contains(repo, "..") || !repoSlugRe.MatchString(repo) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return contract.NewRefusal(contract.RefusalArgumentInvalid, "repository must be in OWNER/NAME form")
 	}
-	_, name, _ := strings.Cut(repo, "/")
-	if name == "." {
+	if owner == "." || owner == ".." || name == "." || name == ".." || !repoSlugRe.MatchString(repo) {
 		return contract.NewRefusal(contract.RefusalArgumentInvalid, "repository must be in OWNER/NAME form")
 	}
 	return nil

@@ -422,6 +422,36 @@ func TestNewRequiresDependencies(t *testing.T) {
 	}
 }
 
+func TestValidateRepoSegments(t *testing.T) {
+	cases := []struct {
+		repo   string
+		wantOK bool
+	}{
+		{"example-org/example-repo", true},
+		{"example-org/foo..bar", true},
+		{"example-org/..", false},
+		{"../repo", false},
+		{"example-org/.", false},
+		{"./repo", false},
+		{"a/b/c", false},
+		{"", false},
+		{"owner/", false},
+		{"/repo", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.repo, func(t *testing.T) {
+			err := validateRepo(tc.repo)
+			if tc.wantOK && err != nil {
+				t.Fatalf("validateRepo(%q) unexpected error: %v", tc.repo, err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("validateRepo(%q) succeeded, want error", tc.repo)
+			}
+		})
+	}
+}
+
 func firstText(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	if len(res.Content) == 0 {
