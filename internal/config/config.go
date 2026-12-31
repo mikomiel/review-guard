@@ -43,6 +43,10 @@ const (
 	defaultClassifierThresh  = 0.5
 	defaultClassifierChars   = 16384
 	defaultClassifierTimeout = 10
+	defaultMaxReviewsPerPass = 5
+	defaultMaxRetriesPerHead = 2
+	defaultPollIntervalSec   = 60
+	maxTriggerLabelLen       = 50
 )
 
 var (
@@ -225,10 +229,19 @@ type StateConfig struct {
 	Dir string `toml:"dir"`
 }
 
-// TriggersConfig configures webhook secret references for trigger listeners.
+// TriggersConfig configures webhook secret references and polling triggers.
 type TriggersConfig struct {
-	WebhookSecretEnv  string `toml:"webhook_secret_env"`
-	WebhookSecretFile string `toml:"webhook_secret_file"`
+	WebhookSecretEnv    string   `toml:"webhook_secret_env"`
+	WebhookSecretFile   string   `toml:"webhook_secret_file"`
+	Repositories        []string `toml:"repositories"`
+	Label               string   `toml:"label"`
+	AllowedRequesters   []string `toml:"allowed_requesters"`
+	AllowDrafts         bool     `toml:"allow_drafts"`
+	MaxReviewsPerPass   *int     `toml:"max_reviews_per_pass"`
+	MaxRetriesPerHead   *int     `toml:"max_retries_per_head"`
+	AutoRefreshApproved bool     `toml:"auto_refresh_approved"`
+	RemoveLabelOnPost   bool     `toml:"remove_label_on_post"`
+	PollIntervalSeconds *int     `toml:"poll_interval_seconds"`
 }
 
 // LoadFile reads a bounded TOML config file, parses and validates it, and
@@ -804,7 +817,7 @@ func (s StopRuleConfig) validate() error {
 	return nil
 }
 
-func (t TriggersConfig) validate() error {
+func (t *TriggersConfig) validate() error {
 	if t.WebhookSecretEnv != "" && t.WebhookSecretFile != "" {
 		return contract.NewRefusal(contract.RefusalConfigInvalid, "triggers allows only one of webhook_secret_env or webhook_secret_file")
 	}
@@ -812,10 +825,66 @@ func (t TriggersConfig) validate() error {
 		if isInlinePEM(t.WebhookSecretEnv) {
 			return contract.NewRefusal(contract.RefusalAppKeyInvalid, "triggers.webhook_secret_env must not contain inline key material")
 		}
-		return validateEnvVarName(t.WebhookSecretEnv, "triggers.webhook_secret_env")
+		if err := validateEnvVarName(t.WebhookSecretEnv, "triggers.webhook_secret_env"); err != nil {
+			return err
+		}
 	}
 	if t.WebhookSecretFile != "" {
-		return validatePrivateFilePath(t.WebhookSecretFile, "triggers.webhook_secret_file")
+		if err := validatePrivateFilePath(t.WebhookSecretFile, "triggers.webhook_secret_file"); err != nil {
+			return err
+		}
+	}
+	seenRepos := make(map[string]bool, len(t.Repositories))
+	for i, repo := range t.Repositories {
+		field := fmt.Sprintf("triggers.repositories[%d]", i)
+		if err := validateRepoSlug(repo, field); err != nil {
+			return err
+		}
+		key := strings.ToLower(repo)
+		if seenRepos[key] {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("duplicate repository %q in triggers.repositories", repo))
+		}
+		seenRepos[key] = true
+	}
+	if t.Label != "" {
+		if strings.TrimSpace(t.Label) != t.Label || len(t.Label) > maxTriggerLabelLen {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.label must be 1-%d characters without surrounding whitespace", maxTriggerLabelLen))
+		}
+		for i := range len(t.Label) {
+			c := t.Label[i]
+			if c < 0x20 || c == 0x7f {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, "triggers.label must not contain control characters")
+			}
+		}
+	}
+	seenActors := make(map[string]bool, len(t.AllowedRequesters))
+	for i, actor := range t.AllowedRequesters {
+		if actor == "" || strings.TrimSpace(actor) != actor || !identityRe.MatchString(actor) {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.allowed_requesters[%d] %q is not a valid identity", i, actor))
+		}
+		key := strings.ToLower(actor)
+		if seenActors[key] {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("duplicate requester %q in triggers.allowed_requesters", actor))
+		}
+		seenActors[key] = true
+	}
+	if t.MaxReviewsPerPass == nil {
+		v := defaultMaxReviewsPerPass
+		t.MaxReviewsPerPass = &v
+	} else if err := requirePositiveIntIfSet(t.MaxReviewsPerPass, "triggers.max_reviews_per_pass"); err != nil {
+		return err
+	}
+	if t.MaxRetriesPerHead == nil {
+		v := defaultMaxRetriesPerHead
+		t.MaxRetriesPerHead = &v
+	} else if err := requirePositiveIntIfSet(t.MaxRetriesPerHead, "triggers.max_retries_per_head"); err != nil {
+		return err
+	}
+	if t.PollIntervalSeconds == nil {
+		v := defaultPollIntervalSec
+		t.PollIntervalSeconds = &v
+	} else if err := requirePositiveIntIfSet(t.PollIntervalSeconds, "triggers.poll_interval_seconds"); err != nil {
+		return err
 	}
 	return nil
 }
