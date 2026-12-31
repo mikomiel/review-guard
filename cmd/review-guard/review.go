@@ -33,6 +33,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	cfgPath := fs.String("config", "", "path to TOML configuration file")
+	forgeName := fs.String("forge", "", "forge adapter: github or forgejo (auto-selected when only one is enabled)")
 	repo := fs.String("repository", "", "target repository in OWNER/NAME form")
 	prNum := fs.Int("pull-request", 0, "pull request number")
 	postMode := fs.String("post", string(engine.PostNone), "post mode: none, review, or comment")
@@ -90,7 +91,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		NoCleanRefresh: *noCleanRefresh,
 	}
 
-	result, err := executeReview(ctx, *cfgPath, *reviewerName, req, stderr)
+	result, err := executeReview(ctx, *cfgPath, *forgeName, *reviewerName, req, stderr)
 	if result == nil {
 		result = &contract.ReviewResult{
 			Schema:      contract.SchemaVersion,
@@ -110,7 +111,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	return writeJSON(stdout, stderr, result)
 }
 
-func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req engine.RunRequest, stderr io.Writer) (*contract.ReviewResult, error) {
+func executeReview(ctx context.Context, cfgPath, requestedForge, requestedReviewer string, req engine.RunRequest, stderr io.Writer) (*contract.ReviewResult, error) {
 	result := &contract.ReviewResult{
 		Schema:      contract.SchemaVersion,
 		Repository:  req.Repository,
@@ -125,27 +126,42 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 	if err != nil {
 		return result, err
 	}
-	ghCfg := cfg.Forge.GitHub
-	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
-		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
-	}
 
 	var maxDiffBytes int64
 	if cfg.Policy.MaxDiffBytes != nil {
 		maxDiffBytes = *cfg.Policy.MaxDiffBytes
 	}
 
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	sel, err := selectForge(cfg, requestedForge, maxDiffBytes)
 	if err != nil {
 		return result, err
 	}
-	return executeReviewWithClient(ctx, cfg, client, profile, requestedReviewer, req, stderr)
+	return executeReviewWithForge(ctx, cfg, sel, profile, requestedReviewer, req, stderr)
 }
 
 func executeReviewWithClient(
 	ctx context.Context,
 	cfg *config.Config,
 	client *github.Client,
+	profile prompt.Profile,
+	requestedReviewer string,
+	req engine.RunRequest,
+	stderr io.Writer,
+) (*contract.ReviewResult, error) {
+	sel := forgeSelection{
+		kind:         "github",
+		client:       client,
+		gitFetch:     client,
+		forgeURL:     cfg.Forge.GitHub.APIBaseURL,
+		githubClient: client,
+	}
+	return executeReviewWithForge(ctx, cfg, sel, profile, requestedReviewer, req, stderr)
+}
+
+func executeReviewWithForge(
+	ctx context.Context,
+	cfg *config.Config,
+	sel forgeSelection,
 	profile prompt.Profile,
 	requestedReviewer string,
 	req engine.RunRequest,
@@ -175,16 +191,17 @@ func executeReviewWithClient(
 	}
 
 	eng, err := engine.New(engine.Options{
-		Forge:                client,
+		Forge:                sel.client,
 		Router:               router,
 		Policy:               &cfg.Policy,
-		GitFetch:             client,
+		GitFetch:             sel.gitFetch,
+		ProveCleanRefresh:    sel.proveCleanRefresh,
 		MaxDiffBytes:         maxDiffBytes,
 		AllowFork:            cfg.Policy.AllowForkReviews,
 		ForkAllowedReviewers: cfg.Policy.ForkAllowedReviewers,
 		Stderr:               stderr,
 		StateDir:             cfg.State.Dir,
-		ForgeURL:             cfg.Forge.GitHub.APIBaseURL,
+		ForgeURL:             sel.forgeURL,
 		StopRule:             stoprule.Config{Enabled: cfg.StopRule.Enabled, MaxRejections: cfg.StopRule.MaxRejections},
 		Profile:              profile,
 	})
@@ -205,6 +222,7 @@ func writeReviewUsage(w io.Writer) error {
 		"Usage: %s review --config PATH --repository OWNER/NAME --pull-request N [options]\n\n"+
 			"Options:\n"+
 			"  --config PATH           Path to TOML configuration file\n"+
+			"  --forge NAME            Forge adapter: github or forgejo (auto-selected when unique)\n"+
 			"  --repository OWNER/NAME Target repository\n"+
 			"  --pull-request N        Pull request number\n"+
 			"  --post MODE             Post mode: none, review, or comment (default none)\n"+
