@@ -1,0 +1,66 @@
+# Safe example: run review-guard from a zero-permission pull request relay.
+#
+# SECURITY: Never run review-guard with secrets from a privileged target-branch
+# pull-request trigger that checks out untrusted fork code. Use a zero-permission
+# relay workflow paired with `workflow_run` on the default branch so the reviewer
+# config stays trusted and pull request contents are fetched only as an isolated
+# read-only snapshot tarball.
+#
+# Replace the pinned commit SHA below with the tagged release commit SHA once a
+# release is published.
+
+name: review-guard example
+
+on:
+  workflow_run:
+    workflows: ["review relay"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: review-guard-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  # Resolve the open pull request number safely from the relay run's head SHA.
+  target:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+      head: ${{ steps.find.outputs.head }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '[.[] | select(.state == "open")][0].number // empty')
+          if [[ -n "$pr" ]]; then
+            printf 'pr=%s\nhead=%s\n' "$pr" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+  review:
+    needs: target
+    if: needs.target.outputs.pr != ''
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: mikomiel/review-guard/.github/workflows/reusable-review.yml@d337d1c32fd062c0464e8db8de21d97e1e2ae1cf
+    with:
+      version: "0.1.0"
+      config: ".github/review-guard.toml"
+      repository: "example-org/example-repo"
+      pull-request: ${{ needs.target.outputs.pr }}
+      expected-head: ${{ needs.target.outputs.head }}
+      post: "review"
+      reviewer-api-key-env: "OPENAI_API_KEY"
+    secrets:
+      github-app-private-key: ${{ secrets.REVIEW_GUARD_APP_KEY }}
+      reviewer-api-key: ${{ secrets.OPENAI_API_KEY }}
