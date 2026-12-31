@@ -24,6 +24,8 @@ import (
 	"github.com/mikomiel/review-guard/internal/buildinfo"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/mcpserver"
 )
 
 type failingWriter struct {
@@ -790,5 +792,185 @@ tier_ordinary_chain = ["primary", "secondary"]
 	}
 	if !foundOrdinary {
 		t.Fatalf("expected tier_ordinary direct:api.example.test warning, got %v", report.Warnings)
+	}
+}
+
+func newTestGitHubKeyEnv(t *testing.T, envName string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	t.Setenv(envName, string(block))
+}
+
+func TestMCPSharedClientCachesIdentityAndToken(t *testing.T) {
+	const keyEnv = "REVIEW_GUARD_MCP_TEST_KEY"
+	newTestGitHubKeyEnv(t, keyEnv)
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	var appCalls atomic.Int32
+	var reviewTokenCalls atomic.Int32
+	var commentTokenCalls atomic.Int32
+	reviewTok := "test-review-tok-shared"
+	commentTok := "test-comment-tok-shared"
+	expiresAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app":
+			appCalls.Add(1)
+			_, _ = w.Write([]byte(`{"id":123,"slug":"my-reviewer","permissions":{"contents":"read","metadata":"read","pull_requests":"write","issues":"read"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/789/access_tokens":
+			var body struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			if err := json.UnmarshalRead(r.Body, &body); err != nil {
+				t.Errorf("decode token request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if _, isIssue := body.Permissions["issues"]; isIssue {
+				commentTokenCalls.Add(1)
+				_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":%q,"permissions":{"contents":"read","issues":"read","metadata":"read"}}`, commentTok, expiresAt)
+				return
+			}
+			reviewTokenCalls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":%q,"permissions":{"contents":"read","metadata":"read","pull_requests":"write"}}`, reviewTok, expiresAt)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"number":7,"state":"open","draft":false,"user":{"login":"contributor"},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feat","sha":%q,"repo":{"full_name":"example-org/example-repo"}}}`, baseSHA, headSHA)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/compare/"+baseSHA+"..."+headSHA:
+			if r.Header.Get("Accept") == "application/vnd.github.diff" {
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b\n"))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"ahead","merge_base_commit":{"sha":%q},"ahead_by":1,"behind_by":0,"total_commits":1,"files":[{"filename":"a.go"}]}`, baseSHA)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/pulls/7/reviews":
+			_, _ = w.Write([]byte(`[{"id":11,"user":{"login":"my-reviewer[bot]"},"state":"APPROVED","body":"<!-- review-guard:` + headSHA + ` -->\n<!-- review-guard-base:` + baseSHA + ` -->\n\nReviewed-Head: ` + headSHA + `","submitted_at":"2026-12-30T12:00:00Z"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/issues/7/comments":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(config.GitHubConfig{
+		AppID:          123,
+		InstallationID: 789,
+		Identity:       "my-reviewer[bot]",
+		PrivateKeyEnv:  keyEnv,
+		APIBaseURL:     srv.URL,
+	}, github.WithMaxDiffBytes(1<<20))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	var vRes contract.ReviewResult
+	if err := executeVerifyWithClient(context.Background(), client, 1<<20, "example-org/example-repo", 7, "", "", &vRes); err != nil {
+		t.Fatalf("executeVerifyWithClient: %v", err)
+	}
+	s1, err := executeStatusWithClient(context.Background(), client, mcpserver.StatusInput{Repository: "example-org/example-repo", PullRequest: 7})
+	if err != nil {
+		t.Fatalf("first executeStatusWithClient: %v", err)
+	}
+	s2, err := executeStatusWithClient(context.Background(), client, mcpserver.StatusInput{Repository: "example-org/example-repo", PullRequest: 7})
+	if err != nil {
+		t.Fatalf("second executeStatusWithClient: %v", err)
+	}
+	if len(s1.OwnReviews) != 1 || !s1.OwnReviews[0].MatchesHead || len(s2.MatchingMarkers) != 1 {
+		t.Fatalf("unexpected status outputs: s1=%+v s2=%+v", s1, s2)
+	}
+	if appCalls.Load() != 1 {
+		t.Fatalf("GET /app calls = %d, want 1", appCalls.Load())
+	}
+	if reviewTokenCalls.Load() != 1 {
+		t.Fatalf("review token mint calls = %d, want 1", reviewTokenCalls.Load())
+	}
+	if commentTokenCalls.Load() != 1 {
+		t.Fatalf("comment token mint calls = %d, want 1", commentTokenCalls.Load())
+	}
+}
+
+func TestExecuteStatusRejectsMalformedSubmittedAt(t *testing.T) {
+	const keyEnv = "REVIEW_GUARD_MCP_BAD_TS_KEY"
+	newTestGitHubKeyEnv(t, keyEnv)
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	reviewTok := "test-review-tok-badts"
+	commentTok := "test-comment-tok-badts"
+	expiresAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+
+	cases := []struct {
+		name        string
+		state       string
+		submittedAt string
+	}{
+		{"empty-approved", "APPROVED", ""},
+		{"malformed-changes-requested", "CHANGES_REQUESTED", "not-a-timestamp"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/app":
+					_, _ = w.Write([]byte(`{"id":123,"slug":"my-reviewer","permissions":{"contents":"read","metadata":"read","pull_requests":"write","issues":"read"}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/app/installations/789/access_tokens":
+					var body struct {
+						Permissions map[string]string `json:"permissions"`
+					}
+					_ = json.UnmarshalRead(r.Body, &body)
+					if _, isIssue := body.Permissions["issues"]; isIssue {
+						_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":%q,"permissions":{"contents":"read","issues":"read","metadata":"read"}}`, commentTok, expiresAt)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":%q,"permissions":{"contents":"read","metadata":"read","pull_requests":"write"}}`, reviewTok, expiresAt)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/pulls/7":
+					_, _ = fmt.Fprintf(w, `{"number":7,"state":"open","draft":false,"user":{"login":"contributor"},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feat","sha":%q,"repo":{"full_name":"example-org/example-repo"}}}`, baseSHA, headSHA)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/pulls/7/reviews":
+					_, _ = fmt.Fprintf(w, `[{"id":11,"user":{"login":"my-reviewer[bot]"},"state":%q,"body":"note","submitted_at":%q}]`, tc.state, tc.submittedAt)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/issues/7/comments":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			client, err := github.NewClient(config.GitHubConfig{
+				AppID:          123,
+				InstallationID: 789,
+				Identity:       "my-reviewer[bot]",
+				PrivateKeyEnv:  keyEnv,
+				APIBaseURL:     srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			_, err = executeStatusWithClient(context.Background(), client, mcpserver.StatusInput{
+				Repository:  "example-org/example-repo",
+				PullRequest: 7,
+			})
+			if err == nil {
+				t.Fatalf("expected HISTORY_UNREADABLE, got nil")
+			}
+			refErr, ok := errors.AsType[*contract.RefusalError](err)
+			if !ok || refErr.Code != contract.RefusalHistoryUnreadable {
+				t.Fatalf("err = %v, want %s", err, contract.RefusalHistoryUnreadable)
+			}
+		})
 	}
 }

@@ -65,6 +65,16 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return contract.ExitRefusal
 	}
 
+	var maxDiffBytes int64
+	if cfg.Policy.MaxDiffBytes != nil {
+		maxDiffBytes = *cfg.Policy.MaxDiffBytes
+	}
+	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+
 	allowed := make([]string, 0, len(cfg.Reviewers))
 	for name := range cfg.Reviewers {
 		allowed = append(allowed, name)
@@ -79,7 +89,7 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
 			}
-			err := executeVerify(callCtx, *cfgPath, req.Repository, req.PullRequest, req.ExpectedBase, req.ExpectedHead, &res)
+			err := executeVerifyWithClient(callCtx, client, maxDiffBytes, req.Repository, req.PullRequest, req.ExpectedBase, req.ExpectedHead, &res)
 			if err != nil {
 				return &res, err
 			}
@@ -101,10 +111,10 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Focus:          req.Focus,
 				NoCleanRefresh: req.NoCleanRefresh,
 			}
-			return executeReview(callCtx, *cfgPath, req.Reviewer, engReq, stderr)
+			return executeReviewWithClient(callCtx, cfg, client, req.Reviewer, engReq, stderr)
 		},
 		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
-			return executeStatus(callCtx, *cfgPath, req)
+			return executeStatusWithClient(callCtx, client, req)
 		},
 	}
 
@@ -127,25 +137,7 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return contract.ExitOK
 }
 
-func executeStatus(ctx context.Context, cfgPath string, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
-	cfg, err := config.LoadFile(cfgPath)
-	if err != nil {
-		return nil, err
-	}
-	ghCfg := cfg.Forge.GitHub
-	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
-		return nil, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
-	}
-
-	var maxDiffBytes int64
-	if cfg.Policy.MaxDiffBytes != nil {
-		maxDiffBytes = *cfg.Policy.MaxDiffBytes
-	}
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
-	if err != nil {
-		return nil, err
-	}
-
+func executeStatusWithClient(ctx context.Context, client *github.Client, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
 	identity, err := client.GetIdentity(ctx)
 	if err != nil {
 		return nil, err
@@ -199,8 +191,15 @@ func executeStatus(ctx context.Context, cfgPath string, req mcpserver.StatusInpu
 			HTMLURL:      r.HTMLURL,
 		})
 
-		ts, _ := time.Parse(time.RFC3339Nano, r.SubmittedAt)
-		switch strings.ToUpper(r.State) {
+		state := strings.ToUpper(r.State)
+		if state != "CHANGES_REQUESTED" && state != "APPROVED" {
+			continue
+		}
+		ts, parseErr := time.Parse(time.RFC3339Nano, r.SubmittedAt)
+		if parseErr != nil {
+			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("own review id=%d has invalid submitted_at timestamp", r.ID))
+		}
+		switch state {
 		case "CHANGES_REQUESTED":
 			if latestOwnCR == 0 || ts.After(latestOwnCRTime) || (ts.Equal(latestOwnCRTime) && r.ID > latestOwnCR) {
 				latestOwnCR = r.ID
