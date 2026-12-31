@@ -33,6 +33,31 @@
   non-Unix platforms (`!unix`), POSIX ownership/mode checks are a no-op while
   path, existence, regular-file, and non-symlink checks still run.
 
+## `prompts_file`
+
+A top-level key, so write it before the first `[section]`. It names a TOML file
+with your own texts for the review prompt.
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `prompts_file` | `""` (built-in profile) | A relative path starts at the directory of the configuration file. No `..` segments, NUL bytes, or surrounding whitespace. |
+
+The file holds one complete profile with the same keys as
+[`default.toml`](../internal/prompt/default.toml): `name`, `role`, `rubric`,
+and `phases.review.procedure`. Copy that file and edit it. Nothing is merged
+with the built-in texts, so a missing or empty text is `CONFIG_INVALID`.
+The name must match `^[a-z0-9][a-z0-9._-]{0,63}$`, because results show it.
+
+The file must be a regular file (not a symlink) of at most 64 KiB, without
+unknown keys, keys that differ only in case, or fence markers. On Unix it must
+not be group- or world-writable and must belong to the current user or root.
+Every refusal is `CONFIG_INVALID` and happens at start, before any forge or
+model call. `verify` runs no reviewer and does not read the file. The path comes
+only from your configuration, never from the pull request or its snapshot.
+
+You cannot configure the security notice, the untrusted-data fences, the output
+format, the verdict consistency rules, or the snapshot confinement.
+
 ## Implementation status by section
 
 | Section | Status |
@@ -195,8 +220,8 @@ not posted twice. A receipt holds the review result, findings included.
 - A stored result is reused only when these are all unchanged: forge URL,
   repository, pull request, base, head, reviewer identity, post mode,
   `--reviewer`, `--focus`, `--since-head`, the earlier review, the title and body
-  of the pull request, and the sections `[reviewers]`, `[routing]`, `[policy]`,
-  and `[stop_rule]`.
+  of the pull request, the prompt texts, and the sections `[reviewers]`,
+  `[routing]`, `[policy]`, and `[stop_rule]`.
 - A failed or interrupted review gets one more attempt. After that the run
   refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
   permit a new review.

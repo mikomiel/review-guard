@@ -351,6 +351,12 @@ type FallbackAttempt struct {
 	Detail   string      `json:"detail,omitzero"`
 }
 
+// PromptInfo identifies the prompt texts behind a result.
+type PromptInfo struct {
+	Profile string `json:"profile"`
+	Digest  string `json:"digest"`
+}
+
 // ReviewResult is the top-level structured output for a review-guard run.
 type ReviewResult struct {
 	Schema           string              `json:"schema"`
@@ -384,6 +390,7 @@ type ReviewResult struct {
 	FindingsOmitted  int                 `json:"findings_omitted,omitzero"` // cut off for storage
 	Usage            *Usage              `json:"usage,omitzero"`
 	Posted           *PostedReview       `json:"posted,omitzero"`
+	Prompt           *PromptInfo         `json:"prompt,omitzero"`
 	Seconds          float64             `json:"seconds,omitzero"`
 }
 

@@ -25,9 +25,9 @@ review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json 
 - **Stages:** the name `@routing` runs your configured tiers, fallback chains,
   and stages. `--reviewer strong,@routing` compares one model with the full
   route. `@routing` is the default.
-- **Prompts:** the review prompt is part of the program. Run the same corpus
-  with two builds and compare the two output files. The output holds the
-  program version.
+- **Prompts:** run the same corpus with two configurations that differ in
+  [`prompts_file`](configuration.md#prompts_file) and compare the two output
+  files. Each output holds the name and digest of its prompt profile.
 
 ## The call limit
 
@@ -114,7 +114,8 @@ corpus. It holds no code and no finding text. `--include-findings` adds the
 finding text, which can quote private code.
 
 Compare two reports only when `corpus_sha256`, `cases`, and `runs` are equal and
-`complete` is `true` in both. `corpus_sha256` is the digest of the corpus
+`complete` is `true` in both. `prompt.digest` tells you whether both used the
+same prompt texts. `corpus_sha256` is the digest of the corpus
 content without whitespace and key order, so it differs from the digest of the
 file.
 

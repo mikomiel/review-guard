@@ -23,6 +23,9 @@ const (
 
 // ReviewPromptOptions configures BuildReviewPrompt.
 type ReviewPromptOptions struct {
+	// Profile supplies the changeable texts; the zero value is the default.
+	Profile Profile
+
 	Repository       string
 	PullRequest      int
 	Base             string
@@ -136,7 +139,7 @@ func IndirectPrompt(promptRelPath string) string {
 // random-hex untrusted quotation fences, snapshot file guidance, blocking
 // rubric, and strict JSON output instructions matching contract.Verdict.
 func BuildReviewPrompt(opts ReviewPromptOptions) (string, error) {
-	profile, err := DefaultProfile()
+	profile, err := opts.Profile.Resolve()
 	if err != nil {
 		return "", err
 	}

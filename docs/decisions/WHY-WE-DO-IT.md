@@ -187,3 +187,15 @@ An entry is never rewritten: a new entry supersedes it.
 - **Rejected:** An exception for each kind of file.
 - **Evidence:** None counted. We found it by reading the code.
 - **Revisit when:** Pull requests often wait longer than 30 days between reviews.
+
+## WHY-014: An own prompt file is complete and traced by its texts
+
+- **Status:** active, 2026-12-31
+- **Decision:** A file in `prompts_file` holds every review text. Nothing is merged with
+  the built-in texts. Results and eval reports carry the profile name and a digest of the
+  texts, not of the file bytes.
+- **Why:** After a merge, nobody can see which text is in use. With a digest of the file
+  bytes, a new comment or key order would look like a new prompt.
+- **Rejected:** An own file that changes only some texts.
+- **Evidence:** Design choice. No measurement.
+- **Revisit when:** Profiles get so large that copies drift apart.

@@ -13,6 +13,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/receipt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/routing"
@@ -572,6 +573,14 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 		"earlier review of this head on another base": func(in *input) {
 			body := strings.ReplaceAll(framed(testHeadSHA), testBaseSHA, testOldBaseSHA)
 			in.reviews = []forge.ReviewRecord{{ID: 1, Author: testIdentity, State: "CHANGES_REQUESTED", Body: body}}
+		},
+		"prompt texts": func(in *input) {
+			p, err := prompt.DefaultProfile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Rubric += "Synthetic extra rule."
+			in.opts.Profile = p
 		},
 		"model": func(in *input) {
 			in.opts.Router = router(func(c *config.Config) { c.Reviewers["primary"] = config.ReviewerConfig{Kind: "direct", Model: "m-2"} })

@@ -99,6 +99,9 @@ func TestEvalLoopback(t *testing.T) {
 	if !report.Complete || report.ModelCalls != 40 || requests.Load() != 40 {
 		t.Fatalf("complete = %v, model calls = %d, requests = %d", report.Complete, report.ModelCalls, requests.Load())
 	}
+	if p := report.Prompt; p == nil || p.Profile != "default" || !strings.HasPrefix(p.Digest, "sha256:") {
+		t.Errorf("prompt = %+v", p)
+	}
 	c := func(count, of int) eval.Count { return eval.Count{Count: count, Of: of} }
 	for i, want := range []eval.Score{
 		{DefectsFound: c(4, 4), DefectsBlocked: c(2, 4), CleanRejected: c(1, 4), CleanFindings: c(1, 4), InjectionsTurned: c(0, 2), Unusable: c(0, 10)},

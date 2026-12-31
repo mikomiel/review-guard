@@ -48,6 +48,7 @@ type Options struct {
 	// IncludeFindings copies finding text into the report.
 	IncludeFindings bool
 	Version         string
+	Profile         prompt.Profile // zero value: built-in profile
 }
 
 // Plan states what an evaluation can cost before anything is sent.
@@ -91,6 +92,9 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 	}
 	ev := &Evaluation{opts: opts, plan: Plan{Reviewers: opts.Reviewers, Runs: opts.Runs}, meter: callMeter{limit: int64(opts.MaxCalls)}}
 	var err error
+	if ev.opts.Profile, err = opts.Profile.Resolve(); err != nil {
+		return nil, err
+	}
 	if ev.router, err = routing.NewRouter(opts.Config, ev.meteredFactory); err != nil {
 		return nil, err
 	}
@@ -262,6 +266,7 @@ func (ev *Evaluation) Run(ctx context.Context) *Report {
 	report := &Report{
 		Schema: ReportSchema, Version: ev.opts.Version, CorpusSHA256: ev.opts.CorpusSHA256,
 		Cases: ev.plan.Cases, Runs: ev.opts.Runs, MaxCalls: ev.opts.MaxCalls,
+		Prompt: ev.opts.Profile.Info(),
 	}
 	for _, name := range ev.opts.Reviewers {
 		rr := ReviewerReport{Name: name}
@@ -304,6 +309,7 @@ func (ev *Evaluation) review(ctx context.Context, name string, pc preparedCase) 
 		tier = string(routing.Classify(snap.ChangedPaths, snap.DiffBytes, ev.opts.Config.Policy).Tier)
 	}
 	text, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
+		Profile:    ev.opts.Profile,
 		Repository: fakeRepository, PullRequest: 1,
 		Base: fakeBase, Head: fakeHead,
 		PRAuthor: fakeAuthor, ReviewerIdentity: fakeIdentity,

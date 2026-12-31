@@ -153,6 +153,7 @@ type ReviewToolOutput struct {
 	FindingsOmitted  int                          `json:"findings_omitted,omitempty"`
 	Usage            *contract.Usage              `json:"usage,omitempty"`
 	Posted           *contract.PostedReview       `json:"posted,omitempty"`
+	Prompt           *contract.PromptInfo         `json:"prompt,omitempty"`
 	Seconds          float64                      `json:"seconds,omitempty"`
 }
 
@@ -552,6 +553,7 @@ func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOut
 		FindingsOmitted:  res.FindingsOmitted,
 		Usage:            usageCopy,
 		Posted:           postedCopy,
+		Prompt:           res.Prompt,
 		Seconds:          res.Seconds,
 	}
 }

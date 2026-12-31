@@ -73,6 +73,8 @@ var (
 
 // Config is the validated top-level configuration for review-guard.
 type Config struct {
+	PromptsFile string `toml:"prompts_file"`
+
 	Forge      ForgeConfig               `toml:"forge"`
 	Policy     PolicyConfig              `toml:"policy"`
 	Reviewers  map[string]ReviewerConfig `toml:"reviewers"`
@@ -301,6 +303,9 @@ func LoadFile(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.PromptsFile != "" && !filepath.IsAbs(cfg.PromptsFile) {
+		cfg.PromptsFile = filepath.Join(filepath.Dir(path), cfg.PromptsFile)
+	}
 	if err := cfg.ValidateRuntimeFiles(); err != nil {
 		return nil, err
 	}
@@ -315,17 +320,7 @@ func Parse(data []byte) (*Config, error) {
 	}
 
 	var cfg Config
-	dec := toml.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
-		return nil, contract.WrapRefusal(contract.RefusalConfigInvalid, "parse TOML config", err)
-	}
-
-	var raw map[string]any
-	if err := toml.Unmarshal(data, &raw); err != nil {
-		return nil, contract.WrapRefusal(contract.RefusalConfigInvalid, "validate TOML keys", err)
-	}
-	if err := checkNoCaseCollidingKeys(raw, ""); err != nil {
+	if err := DecodeStrict(data, &cfg, "TOML config"); err != nil {
 		return nil, err
 	}
 
@@ -333,6 +328,58 @@ func Parse(data []byte) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// DecodeStrict decodes TOML into v and refuses unknown keys and keys that
+// differ only in case. what names the document in the refusal.
+func DecodeStrict(data []byte, v any, what string) error {
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return contract.WrapRefusal(contract.RefusalConfigInvalid, "parse "+what, err)
+	}
+
+	var raw map[string]any
+	if err := toml.Unmarshal(data, &raw); err != nil {
+		return contract.WrapRefusal(contract.RefusalConfigInvalid, "validate TOML keys", err)
+	}
+	return checkNoCaseCollidingKeys(raw, "")
+}
+
+// ReadOperatorFile reads a non-secret file that the operator controls. It must
+// be a regular file, not a symlink, of at most limit bytes. On Unix it must not
+// be writable by others and must belong to the current user or root.
+func ReadOperatorFile(path string, limit int64) ([]byte, error) {
+	refuse := func(detail string, err error) ([]byte, error) {
+		return nil, contract.WrapRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%q %s", path, detail), err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		return refuse("cannot be inspected", err)
+	}
+	if !before.Mode().IsRegular() {
+		return refuse("must be a regular file, not a symlink or directory", nil)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return refuse("cannot be opened", err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(before, info) {
+		return refuse("changed while it was opened", err)
+	}
+	if err := validateOperatorFilePlatform(path, info); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return refuse("cannot be read", err)
+	}
+	if int64(len(data)) > limit {
+		return refuse(fmt.Sprintf("exceeds %d bytes", limit), nil)
+	}
+	return data, nil
 }
 
 // ValidateRuntimeFiles validates existence, file type, ownership, and
@@ -383,6 +430,9 @@ func ValidatePrivateFile(path string) error {
 }
 
 func (c *Config) validate() error {
+	if p := c.PromptsFile; strings.ContainsRune(p, 0) || strings.TrimSpace(p) != p || hasParentTraversal(p) {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, "prompts_file must not contain '..' segments, NUL bytes, or surrounding whitespace")
+	}
 	if err := c.Forge.GitHub.validate(); err != nil {
 		return err
 	}

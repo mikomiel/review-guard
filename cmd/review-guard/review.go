@@ -14,6 +14,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/reviewer/cli"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
@@ -120,6 +121,10 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 	if err != nil {
 		return result, err
 	}
+	profile, err := prompt.LoadProfile(cfg.PromptsFile)
+	if err != nil {
+		return result, err
+	}
 	ghCfg := cfg.Forge.GitHub
 	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
 		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
@@ -134,13 +139,14 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 	if err != nil {
 		return result, err
 	}
-	return executeReviewWithClient(ctx, cfg, client, requestedReviewer, req, stderr)
+	return executeReviewWithClient(ctx, cfg, client, profile, requestedReviewer, req, stderr)
 }
 
 func executeReviewWithClient(
 	ctx context.Context,
 	cfg *config.Config,
 	client *github.Client,
+	profile prompt.Profile,
 	requestedReviewer string,
 	req engine.RunRequest,
 	stderr io.Writer,
@@ -180,6 +186,7 @@ func executeReviewWithClient(
 		StateDir:             cfg.State.Dir,
 		ForgeURL:             cfg.Forge.GitHub.APIBaseURL,
 		StopRule:             stoprule.Config{Enabled: cfg.StopRule.Enabled, MaxRejections: cfg.StopRule.MaxRejections},
+		Profile:              profile,
 	})
 	if err != nil {
 		return result, err
