@@ -106,7 +106,7 @@ func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFor
 		return nil
 	}
 	if override := strings.TrimSpace(overrideReviewer); override != "" {
-		_, err := FilterForkChain([]string{override}, true, r.cfg.Policy)
+		_, err := r.filterForkChain([]string{override}, true)
 		return err
 	}
 	decision := Classify(changedPaths, diffBytes, r.cfg.Policy)
@@ -122,17 +122,35 @@ func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFor
 	if len(rawChain) == 0 {
 		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("no reviewers configured for %s", decision.Tier))
 	}
-	if _, err := FilterForkChain(rawChain, true, r.cfg.Policy); err != nil {
+	if _, err := r.filterForkChain(rawChain, true); err != nil {
 		return err
 	}
 	if decision.Tier == TierProtected {
 		if stage2Raw := r.cfg.Routing.ProtectedStage2Chain(); len(stage2Raw) > 0 {
-			if _, err := FilterForkChain(stage2Raw, true, r.cfg.Policy); err != nil {
+			if _, err := r.filterForkChain(stage2Raw, true); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (r *Router) filterForkChain(chain []string, isFork bool) ([]string, error) {
+	filtered, err := FilterForkChain(chain, isFork, r.cfg.Policy)
+	if err != nil || !isFork {
+		return filtered, err
+	}
+	confined := make([]string, 0, len(filtered))
+	for _, name := range filtered {
+		rev, ok := r.cfg.Reviewers[name]
+		if ok && (rev.Kind == "direct" || rev.Sandbox == "bwrap") {
+			confined = append(confined, name)
+		}
+	}
+	if len(confined) == 0 {
+		return nil, contract.NewRefusal(contract.RefusalForkReviewerRefused, "no confined reviewers (direct or bwrap) are allowed for fork pull requests")
+	}
+	return confined, nil
 }
 
 // CheckForkPolicy enforces fork PR enablement, deleted/unavailable source repo
@@ -248,7 +266,7 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	out := &RunResult{}
 
 	if override := strings.TrimSpace(req.OverrideReviewer); override != "" {
-		chain, err := FilterForkChain([]string{override}, req.IsFork, r.cfg.Policy)
+		chain, err := r.filterForkChain([]string{override}, req.IsFork)
 		if err != nil {
 			return out, err
 		}
@@ -282,7 +300,7 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return out, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("no reviewers configured for %s", decision.Tier))
 	}
 
-	chain, err := FilterForkChain(rawChain, req.IsFork, r.cfg.Policy)
+	chain, err := r.filterForkChain(rawChain, req.IsFork)
 	if err != nil {
 		return out, err
 	}
@@ -352,7 +370,7 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		out.Verdict = nil
 		return out, contract.NewRefusal(contract.RefusalReviewerTimeout, "insufficient budget remaining for protected stage 2 review")
 	}
-	stage2Chain, err := FilterForkChain(stage2Raw, req.IsFork, r.cfg.Policy)
+	stage2Chain, err := r.filterForkChain(stage2Raw, req.IsFork)
 	if err != nil {
 		out.Verdict = nil
 		return out, err
