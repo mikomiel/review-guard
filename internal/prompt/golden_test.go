@@ -64,21 +64,27 @@ func TestBuildReviewPromptGolden(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildReviewPrompt error = %v", err)
 			}
-			got = fenceNonce.ReplaceAllString(got, "${1}NONCE>>>")
-
-			path := filepath.Join("testdata", tc.name+".golden")
-			if *update {
-				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			want, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != string(want) {
-				t.Fatalf("prompt differs from %s:\n%s", path, got)
-			}
+			checkGolden(t, tc.name, got)
 		})
+	}
+}
+
+// checkGolden compares the prompt with testdata/NAME.golden without the random
+// nonces.
+func checkGolden(t *testing.T, name, got string) {
+	t.Helper()
+	got = fenceNonce.ReplaceAllString(got, "${1}NONCE>>>")
+	path := filepath.Join("testdata", name+".golden")
+	if *update {
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Fatalf("prompt differs from %s:\n%s", path, got)
 	}
 }

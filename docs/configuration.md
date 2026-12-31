@@ -52,7 +52,7 @@ Two more phases are optional:
 | --- | --- |
 | `[phases.review]` | The first review of a pull request. Required. |
 | `[phases.re_review]` | A review when an earlier head or an open change request of the reviewer is known. |
-| `[phases.pre_review]` | The local `pre-review` command, which is **planned**. The text is checked and is part of the digest, but no prompt uses it yet. |
+| `[phases.pre_review]` | The local `pre-review` command, which is **planned**. The text is checked and is part of the digest, but no command uses it yet. |
 
 Each phase holds its own `procedure`. A phase that is left out uses the text of
 `[phases.review]` from the same file. A phase that is present must hold a text.
