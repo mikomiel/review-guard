@@ -1,0 +1,144 @@
+name: reusable review
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Released review-guard version (MAJOR.MINOR.PATCH, without leading v).
+        type: string
+        required: true
+      config:
+        description: Path to review-guard.toml on the caller repository's default branch.
+        type: string
+        required: true
+      repository:
+        description: Target repository in OWNER/NAME form.
+        type: string
+        required: true
+      pull-request:
+        description: Positive integer pull request number.
+        type: string
+        required: true
+      post:
+        description: "Post mode: none, comment, or review."
+        type: string
+        required: false
+        default: "none"
+      reviewer:
+        description: Optional configured reviewer name override.
+        type: string
+        required: false
+        default: ""
+      expected-base:
+        description: Optional expected 40-character hex base commit SHA.
+        type: string
+        required: false
+        default: ""
+      expected-head:
+        description: Optional expected 40-character hex head commit SHA.
+        type: string
+        required: false
+        default: ""
+      since-head:
+        description: Optional prior reviewed 40-character hex head commit SHA.
+        type: string
+        required: false
+        default: ""
+      focus:
+        description: Optional narrow focus note (at most 2,000 bytes).
+        type: string
+        required: false
+        default: ""
+      no-clean-refresh:
+        description: Set to "true" to disable zero-LLM clean-refresh approval.
+        type: string
+        required: false
+        default: "false"
+      allow-existing-review:
+        description: Set to true to exit 0 (while keeping exit-code=2 and refusal-code=REVIEW_EXISTS outputs) on REVIEW_EXISTS.
+        type: boolean
+        required: false
+        default: false
+      reviewer-api-key-env:
+        description: Optional env var name matching api_key_env in review-guard.toml.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      github-app-private-key:
+        description: GitHub App PEM private key (masked).
+        required: false
+      reviewer-api-key:
+        description: Reviewer LLM API key (masked).
+        required: false
+    outputs:
+      result:
+        description: Deterministic review-guard.v1 JSON output.
+        value: ${{ jobs.review.outputs.result }}
+      exit-code:
+        description: Exit code returned by review-guard review (0, 1, or 2).
+        value: ${{ jobs.review.outputs.exit-code }}
+      ok:
+        description: '"true" if the review succeeded, otherwise "false".'
+        value: ${{ jobs.review.outputs.ok }}
+      refusal-code:
+        description: Structured RefusalCode when ok is "false".
+        value: ${{ jobs.review.outputs.refusal-code }}
+      verdict:
+        description: Structured verdict decision when present.
+        value: ${{ jobs.review.outputs.verdict }}
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.guard.outputs.result }}
+      exit-code: ${{ steps.guard.outputs.exit-code }}
+      ok: ${{ steps.guard.outputs.ok }}
+      refusal-code: ${{ steps.guard.outputs.refusal-code }}
+      verdict: ${{ steps.guard.outputs.verdict }}
+    steps:
+      # Check out only the caller repository's trusted default branch for config.
+      # Untrusted pull-request head code is fetched via API tarball into an
+      # isolated read-only snapshot, never checked out into the runner workspace.
+      - name: Checkout trusted caller default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Checkout pinned review-guard composite action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mikomiel/review-guard
+          # job.workflow_sha is the native GitHub Actions job-context SHA of the
+          # called reusable workflow (distinct from the caller's commit SHA).
+          ref: ${{ job.workflow_sha }}
+          path: .review-guard-action
+          persist-credentials: false
+
+      - id: guard
+        name: Run review-guard
+        uses: ./.review-guard-action
+        with:
+          version: ${{ inputs.version }}
+          config: ${{ inputs.config }}
+          repository: ${{ inputs.repository }}
+          pull-request: ${{ inputs.pull-request }}
+          post: ${{ inputs.post }}
+          reviewer: ${{ inputs.reviewer }}
+          expected-base: ${{ inputs.expected-base }}
+          expected-head: ${{ inputs.expected-head }}
+          since-head: ${{ inputs.since-head }}
+          focus: ${{ inputs.focus }}
+          no-clean-refresh: ${{ inputs.no-clean-refresh }}
+          allow-existing-review: ${{ inputs.allow-existing-review }}
+          github-app-private-key: ${{ secrets.github-app-private-key }}
+          reviewer-api-key: ${{ secrets.reviewer-api-key }}
+          reviewer-api-key-env: ${{ inputs.reviewer-api-key-env }}
