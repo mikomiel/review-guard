@@ -560,6 +560,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 		}
 
 	case "result":
+		out.noteRejection(ev["result"])
 		if isErr, _ := ev["is_error"].(bool); isErr {
 			return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer reported error result")
 		}
@@ -614,6 +615,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 			itype := strings.ToLower(firstString(item, "type"))
 			switch itype {
 			case "agent_message", "assistant_message":
+				out.noteRejection(item["content"])
 				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
 					out.noteAssistantText(s)
 				} else if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
@@ -621,6 +623,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				}
 			case "message":
 				if role, _ := item["role"].(string); strings.EqualFold(role, "assistant") {
+					out.noteRejection(item["content"])
 					if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
 						out.noteAssistantText(s)
 					} else if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {

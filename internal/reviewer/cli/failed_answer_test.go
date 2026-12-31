@@ -32,6 +32,8 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		answer    = `[{"type":"text","text":"` + rejection + `"}]`
 		remark    = `[{"type":"text","text":"I read the diff first."}]`
 
+		two = `[{"type":"text","text":"` + rejection + `"},{"type":"text","text":"I read on."}]`
+
 		piRemark = `{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":` + remark + `}}`
 		piTool   = `{"type":"tool_execution_start","toolCallId":"r","toolName":"read","args":{"path":"a.go"}}`
 		piCut    = `{"type":"message_end","message":{"role":"assistant","stopReason":"length",` + usage + `,"content":`
@@ -65,6 +67,8 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		codexZero = `{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}`
 		codexText = `{"type":"item.completed","item":{"type":"agent_message","text":"` + rejection + `"}}`
 		codexSay  = `{"type":"item.completed","item":{"type":"agent_message","text":"I read the diff first."}}`
+		codexTwo  = `{"type":"item.completed","item":{"type":"agent_message","content":` + two + `}}`
+		codexRole = `{"type":"item.completed","item":{"type":"message","role":"assistant","content":` + two + `}}`
 		codexTool = `{"type":"item.started","item":{"type":"command_execution","id":"r"}}`
 	)
 	for name, tc := range map[string]struct {
@@ -101,6 +105,9 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		"partial, zero usage, end":    {"pi", []string{piUpdate + answer + `}}`}, "ok", contract.RefusalReviewerNotStarted, false, 0},
 		"partial message, then hang":  {"pi", []string{`{"type":"message_update","message":{"role":"assistant","content":` + answer + `}}`}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"codex text, then a hang":     {"codex", []string{codexText}, "hang", contract.RefusalReviewerStalled, false, 0},
+		"codex two texts, tool, hang": {"codex", []string{codexTwo, codexTool}, "hang", contract.RefusalReviewerStalled, false, 0},
+		"codex message, tool, hang":   {"codex", []string{codexRole, codexTool}, "hang", contract.RefusalReviewerStalled, false, 0},
+		"claude rejection in error":   {"claude", []string{`{"type":"result","is_error":true,"result":"` + rejection + `"}`}, "fail", contract.RefusalReviewerError, false, 0},
 		"codex remark, tool, hang":    {"codex", []string{codexSay, codexTool}, "hang", contract.RefusalReviewerStalled, true, 0},
 		"codex rejection, tool, hang": {"codex", []string{codexText, codexTool}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"command answer, then exit 3": {"command", []string{strings.ReplaceAll(rejection, `\"`, `"`)}, "fail", contract.RefusalReviewerError, false, 0},
