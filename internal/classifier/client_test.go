@@ -483,4 +483,43 @@ func TestClassifierSecretScrubOrderAndURLQueryPreservation(t *testing.T) {
 		clsPath.Load() == nil || *clsPath.Load() != "/base/v1/systemone" || *clsQuery.Load() != "tenant=one" {
 		t.Fatalf("unexpected paths/queries: health=%v?%v classify=%v?%v", healthPath.Load(), healthQuery.Load(), clsPath.Load(), clsQuery.Load())
 	}
+
+	// 4. Query trailing slashes and percent-encoded path segments survive normalization without double-encoding.
+	for _, tc := range []struct {
+		name, baseSuffix, healthPath, classifyPath, wantHealthURI, wantClassifyURI string
+	}{
+		{"query_trailing_slash", "/base?next=/", "", "", "/base/health?next=/", "/base/v1/systemone?next=/"},
+		{"encoded_slashes", "/base%2Ftenant/?next=/", "/health%2Fcheck", "/v1/system%2Fone", "/base%2Ftenant/health%2Fcheck?next=/", "/base%2Ftenant/v1/system%2Fone?next=/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotHealthURI, gotClassifyURI atomic.Pointer[string]
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				uri := r.RequestURI
+				if r.Method == http.MethodGet {
+					gotHealthURI.Store(&uri)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
+				}
+				gotClassifyURI.Store(&uri)
+				_, _ = w.Write([]byte(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+			}))
+			t.Cleanup(srv.Close)
+			c, err := NewClient(config.ClassifierConfig{
+				Primary: config.ClassifierBackendConfig{URL: srv.URL + tc.baseSuffix, HealthCheck: new(true), HealthPath: tc.healthPath, ClassifyPath: tc.classifyPath},
+				Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			if r := c.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !r.Escalate {
+				t.Fatalf("classify = %+v, want escalate", r)
+			}
+			if gotHealthURI.Load() == nil || *gotHealthURI.Load() != tc.wantHealthURI {
+				t.Fatalf("health RequestURI = %v, want %q", gotHealthURI.Load(), tc.wantHealthURI)
+			}
+			if gotClassifyURI.Load() == nil || *gotClassifyURI.Load() != tc.wantClassifyURI {
+				t.Fatalf("classify RequestURI = %v, want %q", gotClassifyURI.Load(), tc.wantClassifyURI)
+			}
+		})
+	}
 }

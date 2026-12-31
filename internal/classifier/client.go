@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -138,7 +139,7 @@ func NewClient(cfg config.ClassifierConfig, opts ...Option) (*Client, error) {
 			c.secrets = append(c.secrets, key)
 		}
 		b := &backend{
-			name: cmp.Or(bc.Name, defName), baseURL: strings.TrimRight(bc.URL, "/"), model: bc.Model, apiKey: key,
+			name: cmp.Or(bc.Name, defName), baseURL: bc.URL, model: bc.Model, apiKey: key,
 			healthCheck: bc.HealthCheck != nil && *bc.HealthCheck,
 			healthPath:  cmp.Or(bc.HealthPath, defHealthPath), classifyPath: cmp.Or(bc.ClassifyPath, defClassifyPath),
 			maxQueued: defMaxQueued, healthTimeout: defHealthTimeout, cooldown: defCooldown, timeout: defReqTimeout,
@@ -477,12 +478,29 @@ func joinBackendURL(baseURL, endpointPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + endpointPath
-	u.RawPath = ""
+	ep, err := url.Parse(endpointPath)
+	if err != nil {
+		return "", err
+	}
+	if ep.Scheme != "" || ep.Host != "" || ep.RawQuery != "" || ep.Fragment != "" {
+		return "", errors.New("endpoint path must be a relative path")
+	}
+	joinedRaw := strings.TrimRight(u.EscapedPath(), "/") + ep.EscapedPath()
+	joinedPath, err := url.PathUnescape(joinedRaw)
+	if err != nil {
+		return "", err
+	}
+	u.Path = joinedPath
+	u.RawPath = joinedRaw
 	return u.String(), nil
 }
 
-func (b *backend) cooldownKey() string { return b.baseURL + "\x00" + b.classifyPath + "\x00" + b.model }
+func (b *backend) cooldownKey() string {
+	if u, err := joinBackendURL(b.baseURL, b.classifyPath); err == nil {
+		return u + "\x00" + b.model
+	}
+	return b.baseURL + "\x00" + b.classifyPath + "\x00" + b.model
+}
 
 func (c *Client) cooldownOp(b *backend, set bool) bool {
 	if b.cooldown <= 0 {
