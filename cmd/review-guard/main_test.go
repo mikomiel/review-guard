@@ -134,6 +134,24 @@ func TestRun(t *testing.T) {
 			wantStderrHas: "CONFIG_INVALID",
 		},
 		{
+			name:          "poll help flag",
+			args:          []string{"poll", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard poll",
+		},
+		{
+			name:          "poll missing config",
+			args:          []string{"poll"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "poll unexpected positional arg",
+			args:          []string{"poll", "--config", "cfg.toml", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for poll",
+		},
+		{
 			name:          "review help flag",
 			args:          []string{"review", "--help"},
 			wantCode:      0,
@@ -972,5 +990,179 @@ func TestExecuteStatusRejectsMalformedSubmittedAt(t *testing.T) {
 				t.Fatalf("err = %v, want %s", err, contract.RefusalHistoryUnreadable)
 			}
 		})
+	}
+}
+
+func TestPollCLIOnceDryRun(t *testing.T) {
+	const (
+		repo    = "example-org/example-repo"
+		envKey  = "REVIEW_GUARD_POLL_TEST_KEY"
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "2222222222222222222222222222222222222222"
+		oldHead = "3333333333333333333333333333333333333333"
+	)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	t.Setenv(envKey, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+
+	var mutations atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch {
+		case r.URL.Path == "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":          123,
+				"slug":        "my-reviewer",
+				"permissions": map[string]string{"contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write"},
+			})
+		case r.URL.Path == "/app/installations/456/access_tokens":
+			var req struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       "test-poll-cli-" + "tok-01",
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": req.Permissions,
+			})
+		case r.URL.Path == "/graphql":
+			writeResp(http.StatusOK, map[string]any{
+				"data": map[string]any{
+					"repo0": map[string]any{
+						"nameWithOwner": repo,
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]bool{"hasNextPage": false},
+							"nodes": []map[string]any{
+								{
+									"number":      1,
+									"state":       "OPEN",
+									"baseRefName": "main",
+									"baseRefOid":  baseSHA,
+									"headRefName": "feat-1",
+									"headRefOid":  headSHA,
+									"labels": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false},
+										"nodes":    []map[string]string{{"name": "review-guard"}},
+									},
+									"timelineItems": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+										"nodes": []map[string]any{{
+											"__typename": "LabeledEvent",
+											"createdAt":  "2026-01-01T10:00:00Z",
+											"actor":      map[string]string{"login": "maintainer"},
+											"label":      map[string]string{"name": "review-guard"},
+										}},
+									},
+									"reviews": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+										"nodes":    []any{},
+									},
+								},
+								{
+									"number":      2,
+									"state":       "OPEN",
+									"baseRefName": "main",
+									"baseRefOid":  baseSHA,
+									"headRefName": "feat-2",
+									"headRefOid":  headSHA,
+									"labels": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false},
+										"nodes":    []any{},
+									},
+									"timelineItems": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+										"nodes":    []any{},
+									},
+									"reviews": map[string]any{
+										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+										"nodes": []map[string]any{{
+											"databaseId":  9,
+											"id":          "PRR_9",
+											"state":       "APPROVED",
+											"body":        "<!-- review-guard:" + oldHead + " -->",
+											"submittedAt": "2026-01-01T09:00:00Z",
+											"author":      map[string]string{"login": "my-reviewer[bot]"},
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		default:
+			mutations.Add(1)
+			t.Errorf("unexpected request during dry-run: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "poll.toml")
+	cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = %q
+api_base_url = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.example.test/v1"
+model = "model-a"
+api_key_env = "REVIEW_GUARD_POLL_LLM_KEY"
+
+[routing]
+default_reviewer = "primary"
+
+[triggers]
+repositories = [%q]
+label = "review-guard"
+allowed_requesters = ["maintainer"]
+auto_refresh_approved = true
+remove_label_on_post = true
+`, envKey, srv.URL, repo)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"poll", "--config", cfgPath, "--once", "--dry-run"}, &stdout, &stderr)
+	if code != contract.ExitOK {
+		t.Fatalf("poll --dry-run exit = %d, stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if mutations.Load() != 0 {
+		t.Fatalf("expected 0 mutations during dry-run, got %d", mutations.Load())
+	}
+	var report struct {
+		DryRun    bool `json:"dry_run"`
+		Decisions []struct {
+			PullRequest int    `json:"pull_request"`
+			Action      string `json:"action"`
+		} `json:"decisions"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal poll JSON %q: %v", stdout.String(), err)
+	}
+	if !report.DryRun || len(report.Decisions) != 2 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if report.Decisions[0].Action != "would_review" || report.Decisions[1].Action != "would_refresh" {
+		t.Fatalf("unexpected actions: %+v", report.Decisions)
 	}
 }
