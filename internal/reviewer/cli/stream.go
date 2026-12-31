@@ -137,10 +137,8 @@ func (out *streamResult) noteAssistantText(s string) {
 }
 
 func (out *streamResult) noteRejection(content any) {
-	blocks, ok := content.([]any)
-	if !ok {
-		out.rejected = out.rejected || verdict.IsRejection(extractContentText(content))
-	}
+	out.rejected = out.rejected || verdict.IsRejection(extractContentText(content))
+	blocks, _ := content.([]any)
 	for _, block := range blocks {
 		out.rejected = out.rejected || verdict.IsRejection(extractContentText([]any{block}))
 	}

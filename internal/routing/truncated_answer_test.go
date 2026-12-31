@@ -38,6 +38,7 @@ func TestTruncatedAnswerReachesTheNextReviewerOnlyWithoutText(t *testing.T) {
 		"openai tool call":    {"openai", []string{openaiRead, `{"choices":[{"finish_reason":"length","message":{"content":"","tool_calls":[{"id":"d","function":{"name":"","arguments":"{\"pa"}}]}}],` + openaiUsage + `}`}, true},
 		"openai early reject": {"openai", []string{strings.Replace(openaiRead, `"I read the diff first."`, rejects, 1), `{"choices":[{"finish_reason":"length","message":{"content":""}}],` + openaiUsage + `}`}, false},
 		"openai later text":   {"openai", []string{openaiRead, `{"choices":[{"finish_reason":"length","message":{"content":` + rejection + `}}],` + openaiUsage + `}`}, false},
+		"anthropic two texts": {"anthropic", []string{strings.Replace(anthRead, `{"type":"tool_use"`, `{"type":"text","text":`+rejects+`},{"type":"tool_use"`, 1), `{"stop_reason":"max_tokens","content":[],` + anthUsage + `}`}, false},
 		"anthropic text":      {"anthropic", []string{`{"stop_reason":"max_tokens","content":[{"type":"text","text":` + rejection + `}],` + anthUsage + `}`}, false},
 		"anthropic reasoning": {"anthropic", []string{`{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"The lock"}],` + anthUsage + `}`}, true},
 		"anthropic tool call": {"anthropic", []string{anthRead, `{"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"d","name":"read","input":{}}],` + anthUsage + `}`}, true},

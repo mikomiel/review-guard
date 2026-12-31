@@ -163,7 +163,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			modelUsed = comp.Model
 		}
 
-		rejected = rejected || verdict.IsRejection(comp.Text)
+		rejected = rejected || verdict.IsRejection(comp.Text) || slices.ContainsFunc(comp.TextParts, verdict.IsRejection)
 		messages = append(messages, Message{
 			Role:      "assistant",
 			Text:      comp.Text,
