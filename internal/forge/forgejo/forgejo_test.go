@@ -938,6 +938,42 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 	assertRefusal(t, err, contract.RefusalConfigInvalid)
 }
 
+// TestLocalReader needs no configuration, token, or forge.
+func TestLocalReader(t *testing.T) {
+	t.Parallel()
+	fixture := setupFixtureBareRepo(t)
+	const repo = "example-org/example-repo"
+	for _, tc := range []struct {
+		globs       []string
+		wantPrivate bool
+	}{{nil, true}, {[]string{"private/**"}, false}} {
+		r, err := NewLocalReader(fixture.bareRoot, tc.globs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.c.httpClient != nil || r.c.token != "" || r.c.baseURL != nil {
+			t.Error("the local reader has forge access")
+		}
+		res, err := r.CompareDiff(t.Context(), repo, fixture.reviewedBase, fixture.reviewedHead, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(res.ChangedPaths, "app.go") || strings.Contains(string(res.Diff), "SYNTHETIC_VAL") != tc.wantPrivate {
+			t.Errorf("globs %v: paths = %v, diff:\n%s", tc.globs, res.ChangedPaths, res.Diff)
+		}
+		var buf bytes.Buffer
+		if _, err := r.DownloadTarball(t.Context(), repo, fixture.reviewedHead, 0, &buf); err != nil || buf.Len() == 0 {
+			t.Errorf("tarball: %d bytes, err = %v", buf.Len(), err)
+		}
+	}
+	for _, root := range []string{"", "relative", fixture.bareRoot + "/../bare-root"} {
+		_, err := NewLocalReader(root, nil)
+		assertRefusal(t, err, contract.RefusalArgumentInvalid)
+	}
+	_, err := NewLocalReader(fixture.bareRoot, []string{" "})
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
 func TestDownloadTarballWithPrivateGlobsWithoutLocalRepoRefused(t *testing.T) {
 	t.Setenv("TEST_TAR_REFUSE_TOK", "tok-abcdef123456")
 	c, err := New(config.ForgejoConfig{

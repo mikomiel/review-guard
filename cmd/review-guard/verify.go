@@ -11,6 +11,7 @@ import (
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/forge/github"
 )
 
@@ -25,6 +26,7 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	cfgPath := fs.String("config", "", "path to TOML configuration file")
+	forgeName := fs.String("forge", "", "forge adapter: github or forgejo (auto-selected when only one is enabled)")
 	repo := fs.String("repository", "", "target repository in OWNER/NAME form")
 	prNum := fs.Int("pull-request", 0, "pull request number")
 	expectedBase := fs.String("expected-base", "", "optional expected base commit SHA")
@@ -64,7 +66,7 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		PullRequest: *prNum,
 	}
 
-	err := executeVerify(ctx, *cfgPath, *repo, *prNum, *expectedBase, *expectedHead, &result)
+	err := executeVerify(ctx, *cfgPath, *forgeName, *repo, *prNum, *expectedBase, *expectedHead, &result)
 	result.Seconds = time.Since(start).Seconds()
 	if err != nil {
 		return writeVerifyError(stdout, stderr, &result, err)
@@ -89,7 +91,7 @@ func validateVerifySHA(raw, field string) error {
 	return nil
 }
 
-func executeVerify(ctx context.Context, cfgPath, repo string, prNum int, expectedBase, expectedHead string, result *contract.ReviewResult) error {
+func executeVerify(ctx context.Context, cfgPath, requestedForge, repo string, prNum int, expectedBase, expectedHead string, result *contract.ReviewResult) error {
 	if err := validateVerifySHA(expectedBase, "--expected-base"); err != nil {
 		return err
 	}
@@ -100,21 +102,28 @@ func executeVerify(ctx context.Context, cfgPath, repo string, prNum int, expecte
 	if err != nil {
 		return err
 	}
-	ghCfg := cfg.Forge.GitHub
-	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
-		return contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
-	}
-
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(*cfg.Policy.MaxDiffBytes))
+	sel, err := selectForge(cfg, requestedForge, *cfg.Policy.MaxDiffBytes)
 	if err != nil {
 		return err
 	}
-	return executeVerifyWithClient(ctx, client, *cfg.Policy.MaxDiffBytes, repo, prNum, expectedBase, expectedHead, result)
+	return executeVerifyWithForge(ctx, sel.client, *cfg.Policy.MaxDiffBytes, repo, prNum, expectedBase, expectedHead, result)
 }
 
 func executeVerifyWithClient(
 	ctx context.Context,
 	client *github.Client,
+	maxDiffBytes int64,
+	repo string,
+	prNum int,
+	expectedBase, expectedHead string,
+	result *contract.ReviewResult,
+) error {
+	return executeVerifyWithForge(ctx, client, maxDiffBytes, repo, prNum, expectedBase, expectedHead, result)
+}
+
+func executeVerifyWithForge(
+	ctx context.Context,
+	client forge.Forge,
 	maxDiffBytes int64,
 	repo string,
 	prNum int,
@@ -183,9 +192,10 @@ func writeVerifyError(stdout, stderr io.Writer, result *contract.ReviewResult, e
 
 func writeVerifyUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
-		"Usage: %s verify --config PATH --repository OWNER/NAME --pull-request N [--expected-base SHA] [--expected-head SHA]\n\n"+
+		"Usage: %s verify --config PATH --repository OWNER/NAME --pull-request N [--forge NAME] [--expected-base SHA] [--expected-head SHA]\n\n"+
 			"Options:\n"+
 			"  --config PATH           Path to TOML configuration file\n"+
+			"  --forge NAME            Forge adapter: github or forgejo (auto-selected when unique)\n"+
 			"  --repository OWNER/NAME Target repository\n"+
 			"  --pull-request N        Pull request number\n"+
 			"  --expected-base SHA     Expected base commit SHA\n"+

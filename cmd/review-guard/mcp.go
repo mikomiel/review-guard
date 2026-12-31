@@ -18,6 +18,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/engine"
+	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/forge/github"
 	"github.com/mikomiel/review-guard/internal/gitproof"
 	"github.com/mikomiel/review-guard/internal/mcpserver"
@@ -35,6 +36,7 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	cfgPath := fs.String("config", "", "path to TOML configuration file")
+	forgeName := fs.String("forge", "", "forge adapter: github or forgejo (auto-selected when only one is enabled)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -65,17 +67,11 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitCodeFor(err)
 	}
-	ghCfg := cfg.Forge.GitHub
-	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
-		_, _ = fmt.Fprintf(stderr, "%s: %s: forge.github is not enabled in configuration\n", binaryName, contract.RefusalAppConfigMissing)
-		return contract.ExitRefusal
-	}
-
 	var maxDiffBytes int64
 	if cfg.Policy.MaxDiffBytes != nil {
 		maxDiffBytes = *cfg.Policy.MaxDiffBytes
 	}
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	sel, err := selectForge(cfg, *forgeName, maxDiffBytes)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitCodeFor(err)
@@ -95,7 +91,7 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
 			}
-			err := executeVerifyWithClient(callCtx, client, maxDiffBytes, req.Repository, req.PullRequest, req.ExpectedBase, req.ExpectedHead, &res)
+			err := executeVerifyWithForge(callCtx, sel.client, maxDiffBytes, req.Repository, req.PullRequest, req.ExpectedBase, req.ExpectedHead, &res)
 			if err != nil {
 				return &res, err
 			}
@@ -117,10 +113,10 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Focus:          req.Focus,
 				NoCleanRefresh: req.NoCleanRefresh,
 			}
-			return executeReviewWithClient(callCtx, cfg, client, profile, req.Reviewer, engReq, stderr)
+			return executeReviewWithForge(callCtx, cfg, sel, profile, req.Reviewer, engReq, stderr)
 		},
 		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
-			return executeStatusWithClient(callCtx, client, req)
+			return executeStatusWithForge(callCtx, sel.client, req)
 		},
 	}
 
@@ -144,6 +140,10 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func executeStatusWithClient(ctx context.Context, client *github.Client, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
+	return executeStatusWithForge(ctx, client, req)
+}
+
+func executeStatusWithForge(ctx context.Context, client forge.Forge, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
 	identity, err := client.GetIdentity(ctx)
 	if err != nil {
 		return nil, err
@@ -286,9 +286,10 @@ func collectConfiguredSecrets(cfg *config.Config) []string {
 
 func writeMCPUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
-		"Usage: %s mcp --config PATH\n\n"+
+		"Usage: %s mcp --config PATH [--forge NAME]\n\n"+
 			"Options:\n"+
 			"  --config PATH   Path to TOML configuration file\n"+
+			"  --forge NAME    Forge adapter: github or forgejo (auto-selected when unique)\n"+
 			"  -h, --help      Print this usage message\n",
 		binaryName,
 	)
