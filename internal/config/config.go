@@ -987,7 +987,7 @@ func (cl *ClassifierConfig) validate() error {
 		}
 	}
 	if cl.Primary.isConfigured() {
-		if err := validateClassifierBackend(cl.Primary, "classifier.primary"); err != nil {
+		if err := validateClassifierBackend(cl.EffectivePrimary(), "classifier.primary"); err != nil {
 			return err
 		}
 	}

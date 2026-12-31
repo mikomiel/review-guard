@@ -1061,6 +1061,14 @@ func TestClassifierExtendedConfigAndRuntimeFiles(t *testing.T) {
 		t.Fatalf("unexpected legacy classifier: %+v", legacy.Classifier)
 	}
 
+	mixed, err := Parse([]byte(minimalValidTOML + "\n[classifier]\nprimary_url = \"https://classifier.example.test\"\n[classifier.primary]\nhealth_path = \"/health\"\n[classifier.tier]\nmode = \"shadow\"\n"))
+	if err != nil {
+		t.Fatalf("mixed Parse: %v", err)
+	}
+	if got := mixed.Classifier.EffectivePrimary(); got.URL != "https://classifier.example.test" || got.HealthPath != "/health" {
+		t.Fatalf("unexpected mixed EffectivePrimary: %+v", got)
+	}
+
 	fullTOML := minimalValidTOML + `
 [classifier.primary]
 name = "primary"
