@@ -558,6 +558,13 @@ func TestSecretInSuccessfulOutputRefused(t *testing.T) {
 		if got != want {
 			t.Fatalf("redactText = %q, want %q", got, want)
 		}
+
+		// Credentials that the run does not know are found by their header.
+		got = redactText(`Authorization: Basic b3Bh, {"authorization":"Bearer opaque-1","x-api-key":"opaque-2"} bearer opaque-3`, nil)
+		want = `Authorization: Basic [REDACTED], {"authorization":"Bearer [REDACTED]","x-api-key":"[REDACTED]"} bearer [REDACTED]`
+		if got != want {
+			t.Fatalf("redactText = %q, want %q", got, want)
+		}
 	})
 }
 

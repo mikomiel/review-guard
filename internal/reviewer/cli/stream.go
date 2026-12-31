@@ -150,6 +150,13 @@ func (out *streamResult) noteToolCall(id string) {
 	out.answered = false
 }
 
+// takeAnswer makes the last text the final answer, unless it is only a remark.
+func (out *streamResult) takeAnswer() {
+	if out.answered {
+		out.finalText = out.lastAssistantText
+	}
+}
+
 // settleUsage prefers the totals of a terminal event over the sum of messages.
 func (out *streamResult) settleUsage() {
 	toolCalls := out.usage.ToolCalls
@@ -287,7 +294,11 @@ func extractUsage(lowerType string, ev map[string]any, out *streamResult) {
 func addUsageMap(u map[string]any, dst *contract.Usage, saw *bool) {
 	in := readInt64(u, "input_tokens", "prompt_tokens")
 	outTok := readInt64(u, "output_tokens", "completion_tokens")
-	cacheRead := readInt64(u, "cache_read_input_tokens", "cache_read_tokens", "cached_input_tokens")
+	cacheRead := readInt64(u, "cache_read_input_tokens", "cache_read_tokens")
+	if cached := readInt64(u, "cached_input_tokens"); cached.present { // codex counts it as input too
+		cacheRead = cached
+		in.val = max(0, in.val-cached.val)
+	}
 	cacheWrite := readInt64(u, "cache_creation_input_tokens", "cache_write_tokens")
 
 	if in.present || outTok.present || cacheRead.present || cacheWrite.present {
@@ -591,9 +602,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 		if out.lastStopReason != "" && out.lastStopReason != "stop" {
 			return contract.NewRefusal(contract.RefusalReviewerMalformed, fmt.Sprintf("CLI reviewer ended with stop reason %q", out.lastStopReason))
 		}
-		if strings.TrimSpace(out.lastAssistantText) != "" {
-			out.finalText = out.lastAssistantText
-		}
+		out.takeAnswer()
 		out.sawTerminal = true
 
 	case "item.completed":
@@ -627,8 +636,8 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				}
 			}
 		}
-		if strings.TrimSpace(out.finalText) == "" && strings.TrimSpace(out.lastAssistantText) != "" {
-			out.finalText = out.lastAssistantText
+		if strings.TrimSpace(out.finalText) == "" {
+			out.takeAnswer()
 		}
 		out.sawTerminal = true
 	}

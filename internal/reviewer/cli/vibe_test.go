@@ -135,21 +135,23 @@ func TestVibeRefusals(t *testing.T) {
 		answered bool
 		tokens   int64
 	}{
-		"API failure":             {[]string{vibeUser}, failed("infrastructure_failure", "Invalid model: nope, key API_KEY"), 2, contract.RefusalReviewerError, "Invalid model: nope, key [REDACTED]", false, 7},
-		"long error message":      {[]string{vibeUser}, failed("infrastructure_failure", strings.Repeat("x", 5000)), 2, contract.RefusalReviewerError, "...", false, 7},
-		"answer, then a failure":  {[]string{answer}, down, 2, contract.RefusalReviewerError, "down", true, 7},
-		"remark, then a failure":  {[]string{vibeText("I read.", "committed"), call}, down, 2, contract.RefusalReviewerError, "down", false, 7},
-		"discarded, then failure": {[]string{vibeText(vibeApprove, "discarded")}, down, 2, contract.RefusalReviewerError, "down", false, 7},
-		"deadline":                {[]string{vibeReasoning}, failed("deadline", ""), 3, contract.RefusalReviewerTimeout, "", false, 7},
-		"length":                  {[]string{answer}, failed("length", ""), 3, contract.RefusalReviewerTruncated, "", true, 7},
-		"turn limit":              {[]string{vibeReasoning}, failed("turn_limit", ""), 3, contract.RefusalReviewerError, "turn_limit", false, 7},
-		"other outcome, status 0": {[]string{answer}, failed("refusal", ""), 0, contract.RefusalReviewerMalformed, "refusal", true, 7},
-		"no export":               {[]string{answer}, "", 0, contract.RefusalReviewerMalformed, "export.json", true, 0},
-		"no export, status 5":     {[]string{answer}, "", 5, contract.RefusalReviewerError, "status 5", true, 0},
-		"broken export":           {[]string{answer}, "{", 0, contract.RefusalReviewerMalformed, "export.json", true, 0},
-		"finished, but status 5":  {[]string{answer}, vibeOK, 5, contract.RefusalReviewerError, "status 5", true, 40},
-		"no activity, zero usage": {[]string{vibeUser}, vibeZero, 0, contract.RefusalReviewerNotStarted, "", false, 0},
-		"finished without text":   {[]string{vibeUser, vibeReasoning}, vibeOK, 0, contract.RefusalReviewerNotStarted, "", false, 40},
+		"API failure":              {[]string{vibeUser}, failed("infrastructure_failure", "Invalid model: nope, key API_KEY"), 2, contract.RefusalReviewerError, "Invalid model: nope, key [REDACTED]", false, 7},
+		"long error message":       {[]string{vibeUser}, failed("infrastructure_failure", strings.Repeat("x", 5000)), 2, contract.RefusalReviewerError, "...", false, 7},
+		"answer, then a failure":   {[]string{answer}, down, 2, contract.RefusalReviewerError, "down", true, 7},
+		"remark, then a failure":   {[]string{vibeText("I read.", "committed"), call}, down, 2, contract.RefusalReviewerError, "down", false, 7},
+		"discarded, then failure":  {[]string{vibeText(vibeApprove, "discarded")}, down, 2, contract.RefusalReviewerError, "down", false, 7},
+		"deadline":                 {[]string{vibeReasoning}, failed("deadline", ""), 3, contract.RefusalReviewerTimeout, "", false, 7},
+		"length":                   {[]string{answer}, failed("length", ""), 3, contract.RefusalReviewerTruncated, "", true, 7},
+		"turn limit":               {[]string{vibeReasoning}, failed("turn_limit", ""), 3, contract.RefusalReviewerError, "turn_limit", false, 7},
+		"other outcome, status 0":  {[]string{answer}, failed("refusal", ""), 0, contract.RefusalReviewerMalformed, "refusal", true, 7},
+		"no export":                {[]string{answer}, "", 0, contract.RefusalReviewerMalformed, "export.json", true, 0},
+		"no export, status 5":      {[]string{answer}, "", 5, contract.RefusalReviewerError, "status 5", true, 0},
+		"broken export":            {[]string{answer}, "{", 0, contract.RefusalReviewerMalformed, "export.json", true, 0},
+		"finished, but status 5":   {[]string{answer}, vibeOK, 5, contract.RefusalReviewerError, "status 5", true, 40},
+		"no activity, zero usage":  {[]string{vibeUser}, vibeZero, 0, contract.RefusalReviewerNotStarted, "", false, 0},
+		"API failure with headers": {[]string{vibeUser}, failed("infrastructure_failure", "sent Authorization: Bearer opaque-1"), 2, contract.RefusalReviewerError, "sent Authorization: Bearer [REDACTED]", false, 7},
+		"finished after a remark":  {[]string{answer, call}, vibeOK, 0, contract.RefusalReviewerNotStarted, "verdict message", false, 40},
+		"finished without text":    {[]string{vibeUser, vibeReasoning}, vibeOK, 0, contract.RefusalReviewerNotStarted, "", false, 40},
 	} {
 		t.Run(name, func(t *testing.T) {
 			res, _, err := reviewWithVibe(t, t.TempDir(), tc.stream, tc.export, tc.status)

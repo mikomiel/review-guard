@@ -201,10 +201,9 @@ func (v vibeRun) finish(out *streamResult, exitErr error, secrets []string) erro
 		if exitErr != nil {
 			return nil
 		}
-		if strings.TrimSpace(out.lastAssistantText) == "" {
+		if out.takeAnswer(); strings.TrimSpace(out.finalText) == "" {
 			return contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without producing a verdict message")
 		}
-		out.finalText = out.lastAssistantText
 		return nil
 	case "deadline":
 		return contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer reached its time limit")

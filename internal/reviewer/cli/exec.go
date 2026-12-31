@@ -33,6 +33,7 @@ var (
 	ansiOtherRegex = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 	pemBlockRegex  = regexp.MustCompile(`(?s)-----BEG` + `IN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	jwtRegex       = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	authValueRegex = regexp.MustCompile(`(?i)((?:\b(?:authorization|x-api-key)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+)[^\s"',;}\[\]]+`)
 	tokenLikeRegex = regexp.MustCompile(`\b(?:ghs|ghp|gho|ghu|ghr)_[A-Za-z0-9_]{8,}\b|\bgithub_pat_[A-Za-z0-9_]{8,}\b|\bsk-[A-Za-z0-9_-]{8,}\b`)
 )
 
@@ -295,6 +296,7 @@ func redactText(s string, secrets []string) string {
 	out = pemBlockRegex.ReplaceAllString(out, redactedText)
 	out = jwtRegex.ReplaceAllString(out, redactedText)
 	out = tokenLikeRegex.ReplaceAllString(out, redactedText)
+	out = authValueRegex.ReplaceAllString(out, "${1}"+redactedText)
 
 	var b strings.Builder
 	b.Grow(len(out))
