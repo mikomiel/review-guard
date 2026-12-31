@@ -184,13 +184,13 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
+	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected} // it was paid for too
 	if err != nil {
-		return reviewer.Result{}, err
+		return refused, err
 	}
 
 	parsed, verr := verdict.ParseAndValidate([]byte(streamRes.finalText))
 	if verr != nil {
-		refused := reviewer.Result{Usage: streamRes.usage} // it was paid for too
 		if ref, ok := errors.AsType[*contract.RefusalError](verr); ok {
 			return refused, contract.NewRefusal(ref.Code, redactText(ref.Detail, spec.secrets))
 		}
@@ -216,7 +216,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 		model = a.cfg.Model
 	}
 	if verdictContainsConfiguredSecret(&v, model, streamRes.finalText, spec.secrets) {
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
+		return refused, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
 	}
 
 	if scrubbedModel := redactGenericPatterns(model); scrubbedModel != model {
@@ -233,7 +233,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 	}
 	reEncoded, merr := contract.MarshalDeterministicJSON(v)
 	if merr != nil {
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "failed to encode reviewer output")
+		return refused, contract.NewRefusal(contract.RefusalReviewerError, "failed to encode reviewer output")
 	}
 	rawOut := string(reEncoded)
 
@@ -246,6 +246,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 		Model:     model,
 		Usage:     usage,
 		FilesRead: filesRead,
+		Answered:  true,
 	}, nil
 }
 
@@ -347,9 +348,8 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 	var args []string
 	var stdin io.Reader
 	extraEnv := map[string]string{"TMPDIR": runDir}
-	streamFn := func(ctx context.Context, r io.Reader, limit int64, onProg, onTurn func()) (streamResult, error) {
-		return reduceNDJSONStream(ctx, r, limit, false, onProg, onTurn)
-	}
+	streamFn := reduceNDJSONStream
+	var finishFn func(*streamResult, error, []string) error
 
 	switch a.cfg.Kind {
 	case "pi":
@@ -375,25 +375,31 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		stdin = strings.NewReader(req.UserPrompt)
 
 	case "vibe":
-		vibeHome := filepath.Join(runDir, "vibe-home")
-		if err := os.Mkdir(vibeHome, 0o700); err != nil {
+		run, err := prepareVibe(cleanSnap, runDir, a.sandbox == "bwrap")
+		if err != nil {
 			return processSpec{}, contract.WrapRefusal(contract.RefusalReviewerNotStarted, "create isolated VIBE_HOME", err)
 		}
-		extraEnv["VIBE_HOME"] = vibeHome
-		extraEnv["HOME"] = vibeHome
+		extraEnv["VIBE_HOME"] = run.home
+		extraEnv["HOME"] = run.home
 		args = []string{
 			"--output", "streaming",
+			"--output-dir", run.exportDir,
 			"--system-prompt-file", sysPath,
 			"--prompt-file", userPath,
-			"--enabled-tools", "read_file,grep,find,list_dir",
+			"--approval-policy", "ask",
+			"--enabled-tools", vibeReadTool, // a second tool needs its own flag
 		}
 		if a.cfg.Model != "" {
 			args = append(args, "--model", a.cfg.Model)
 		}
-		args = append(args, a.cfg.Args...)
-		streamFn = func(ctx context.Context, r io.Reader, limit int64, onProg, onTurn func()) (streamResult, error) {
-			return reduceNDJSONStream(ctx, r, limit, true, onProg, onTurn)
+		if effort != "" {
+			args = append(args, "--thinking", effort)
 		}
+		if maxTurns > 0 {
+			args = append(args, "--max-turns", strconv.Itoa(maxTurns))
+		}
+		args = append(args, a.cfg.Args...)
+		streamFn, finishFn = run.readStream, run.finish
 
 	case "claude":
 		args = []string{
@@ -454,5 +460,6 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		onProgress:  req.OnProgress,
 		onTurnStart: req.OnTurnStart,
 		streamFn:    streamFn,
+		finishFn:    finishFn,
 	}, nil
 }

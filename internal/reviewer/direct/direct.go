@@ -70,9 +70,11 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 // returns a validated structured verdict with accumulated usage and files read.
 func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
 	var usage contract.Usage
+	rejected := false // a complete rejection together with a tool call
 	defer func() {
 		if err != nil {
 			res.Usage = usage // a refused run was paid for too
+			res.Answered = res.Answered || rejected
 		}
 		err = scrubRefusal(err, r.apiKey)
 	}()
@@ -144,11 +146,15 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			req.OnTurnStart()
 		}
 		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
+		usage.InputTokens += comp.Usage.InputTokens
+		usage.OutputTokens += comp.Usage.OutputTokens
+		usage.CacheReadTokens += comp.Usage.CacheReadTokens
+		usage.CacheWriteTokens += comp.Usage.CacheWriteTokens
 		if cerr != nil {
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
-			return reviewer.Result{}, cerr
+			return reviewer.Result{Answered: strings.TrimSpace(comp.Text) != ""}, cerr
 		}
 		if req.OnProgress != nil {
 			req.OnProgress()
@@ -156,11 +162,8 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if comp.Model != "" {
 			modelUsed = comp.Model
 		}
-		usage.InputTokens += comp.Usage.InputTokens
-		usage.OutputTokens += comp.Usage.OutputTokens
-		usage.CacheReadTokens += comp.Usage.CacheReadTokens
-		usage.CacheWriteTokens += comp.Usage.CacheWriteTokens
 
+		rejected = rejected || verdict.IsRejection(comp.Text) || slices.ContainsFunc(comp.TextParts, verdict.IsRejection)
 		messages = append(messages, Message{
 			Role:      "assistant",
 			Text:      comp.Text,
@@ -201,6 +204,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 				Model:     modelUsed,
 				Usage:     usage,
 				FilesRead: filesRead,
+				Answered:  true,
 			}, nil
 		}
 

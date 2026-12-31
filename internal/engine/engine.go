@@ -519,6 +519,24 @@ func normalizeSHA40(raw, field string) (string, error) {
 	return strings.ToLower(raw), nil
 }
 
+func hasOpenMergeConflict(pr *forge.PullRequest) bool {
+	return pr != nil && (pr.State == "" || strings.EqualFold(pr.State, "open")) && pr.HasMergeConflict()
+}
+
+func mergeConflictDetail(pr *forge.PullRequest) string {
+	var parts []string
+	if pr.Mergeable != nil && !*pr.Mergeable {
+		parts = append(parts, "mergeable=false")
+	}
+	if strings.EqualFold(strings.TrimSpace(pr.MergeableState), "dirty") {
+		parts = append(parts, "mergeable_state=dirty")
+	}
+	if len(parts) == 0 {
+		return "pull request has a merge conflict"
+	}
+	return "pull request has a merge conflict (" + strings.Join(parts, ", ") + ")"
+}
+
 func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, result *contract.ReviewResult) (*forge.PullRequest, error) {
 	pr, err := e.forge.GetPullRequest(ctx, req.Repository, req.PullRequest)
 	if err != nil {
@@ -552,6 +570,9 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	}
 	if req.ExpectedHead != "" && headSHA != req.ExpectedHead {
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", headSHA, req.ExpectedHead))
+	}
+	if hasOpenMergeConflict(&prCopy) {
+		return nil, contract.NewRefusal(contract.RefusalMergeConflict, mergeConflictDetail(&prCopy))
 	}
 	if err := e.checkForkAccess(req.Repository, &prCopy, req.Reviewer, nil, 0, false); err != nil {
 		return nil, err
@@ -1040,6 +1061,9 @@ func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig
 	}
 	if baseSHA != orig.BaseSHA || headSHA != orig.HeadSHA {
 		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request moved from %s..%s to %s..%s before posting", orig.BaseSHA, orig.HeadSHA, baseSHA, headSHA))
+	}
+	if hasOpenMergeConflict(cur) {
+		return contract.NewRefusal(contract.RefusalMergeConflict, mergeConflictDetail(cur))
 	}
 	if err := e.checkForkAccess(repo, cur, overrideReviewer, changedPaths, diffBytes, true); err != nil {
 		return err

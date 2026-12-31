@@ -138,11 +138,17 @@ fail-closed at config load and routing time.
 | `binary` | — | Required for `command`; optional for others. Absolute path without `..` or bare binary name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`); no whitespace, NUL, or shell metacharacters. Missing binaries fail closed with `REVIEWER_UNAVAILABLE`. |
 | `args` | `[]` | Optional string slice; no NUL bytes. |
 | `model` | `""` | Optional model identifier forwarded via `--model` (`pi`, `vibe`, `claude`) or `-m` (`codex`). |
-| `effort` | `""` | Optional lowercase token matching `^[a-z0-9_-]{1,32}$`; forwarded via `--thinking` (`pi`) or `--effort` (`claude`). |
+| `effort` | `""` | Optional lowercase token matching `^[a-z0-9_-]{1,32}$`; forwarded via `--thinking` (`pi`, `vibe`) or `--effort` (`claude`). `codex` and `command` ignore it. |
 | `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. |
 | `sandbox` | `""` (`"none"`) | Optional: `""`, `"none"`, or `"bwrap"` (rejected on `kind = "direct"`). `"bwrap"` requires Linux Bubblewrap on `PATH` and fails closed with `REVIEWER_UNAVAILABLE` otherwise. |
-| `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded to `claude`; ignored by other CLI adapters. |
+| `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded via `--max-turns` to `claude` and `vibe`; ignored by other CLI adapters. |
 | `max_tokens` | `0` | Applies to `kind = "direct"` only. |
+
+`kind = "vibe"` is written for the stream format of Mistral Vibe 3.2.10. Each
+run gets a private `VIBE_HOME`, so your own `config.toml` and login are not used.
+Set `api_key_env` (normally `MISTRAL_API_KEY`) and use a built-in model alias.
+[WHY-012](decisions/WHY-WE-DO-IT.md#why-012-vibe-gets-one-read-tool-and-a-private-configuration)
+gives the reasons.
 
 ## `[routing]`
 

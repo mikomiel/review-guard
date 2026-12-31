@@ -221,7 +221,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `diff_bytes` | `int64` | Byte length of the authoritative compare diff. |
 | `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
-| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
+| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
 | `prompt` | `object` | Prompt texts used: `{profile, digest}`; `digest` is `sha256:` over the profile name and texts. Omitted when no prompt was built. |
@@ -300,13 +300,15 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 
 ### Reviewer Execution (8)
 
+"Retryable" means that a fallback chain goes on to its next reviewer. It does not go on when the model already wrote answer text, because that text can be a rejection. See [architecture](architecture.md) for what counts as answer text.
+
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
 | `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
 | `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
-| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
+| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`, or a CLI message with one of these stop reasons). *(Retryable for fallback only when the cut turn has no answer text.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |

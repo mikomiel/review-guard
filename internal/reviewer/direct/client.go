@@ -54,9 +54,11 @@ type Message struct {
 	IsError    bool       `json:"is_error,omitzero"`
 }
 
-// Completion holds one normalized turn response from an LLM API.
+// Completion holds one normalized turn response from an LLM API. Next to an
+// error it holds what the paid response still contained.
 type Completion struct {
 	Text      string
+	TextParts []string // the blocks of Text, when the API sends more than one
 	Model     string
 	ToolCalls []ToolCall
 	Usage     contract.Usage
@@ -427,18 +429,28 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode openai response: "+scrub(err.Error(), c.apiKey))
 	}
-	if len(parsed.Choices) == 0 {
-		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai response contained no choices")
+	cached := parsed.Usage.PromptTokensDetails.CachedTokens // is part of PromptTokens
+	comp := Completion{
+		Model: parsed.Model,
+		Usage: contract.Usage{
+			InputTokens:     max(0, parsed.Usage.PromptTokens-cached),
+			OutputTokens:    parsed.Usage.CompletionTokens,
+			CacheReadTokens: cached,
+		},
 	}
+	if len(parsed.Choices) == 0 {
+		return comp, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai response contained no choices")
+	}
+	msg := parsed.Choices[0].Message
+	comp.Text = msg.Content
 	if parsed.Choices[0].FinishReason == "length" {
-		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "openai completion truncated at token limit")
+		return comp, contract.NewRefusal(contract.RefusalReviewerTruncated, "openai completion truncated at token limit")
 	}
 
-	msg := parsed.Choices[0].Message
 	calls := make([]ToolCall, 0, len(msg.ToolCalls))
 	for _, tc := range msg.ToolCalls {
 		if strings.TrimSpace(tc.Function.Name) == "" {
-			return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai tool call missing function name")
+			return comp, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai tool call missing function name")
 		}
 		args := strings.TrimSpace(tc.Function.Arguments)
 		if args == "" {
@@ -450,16 +462,8 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 			Args: jsontext.Value(args),
 		})
 	}
-	return Completion{
-		Text:      msg.Content,
-		Model:     parsed.Model,
-		ToolCalls: calls,
-		Usage: contract.Usage{
-			InputTokens:     parsed.Usage.PromptTokens,
-			OutputTokens:    parsed.Usage.CompletionTokens,
-			CacheReadTokens: parsed.Usage.PromptTokensDetails.CachedTokens,
-		},
-	}, nil
+	comp.ToolCalls = calls
+	return comp, nil
 }
 
 func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
@@ -598,21 +602,32 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode anthropic response: "+scrub(err.Error(), c.apiKey))
 	}
+	textParts := make([]string, 0)
+	for _, blk := range parsed.Content {
+		if blk.Type == "text" && blk.Text != "" {
+			textParts = append(textParts, blk.Text)
+		}
+	}
+	comp := Completion{
+		Text:      strings.Join(textParts, "\n"),
+		TextParts: textParts,
+		Model:     parsed.Model,
+		Usage: contract.Usage{
+			InputTokens:      parsed.Usage.InputTokens,
+			OutputTokens:     parsed.Usage.OutputTokens,
+			CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
+			CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
+		},
+	}
 	if parsed.StopReason == "max_tokens" {
-		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "anthropic completion truncated at max_tokens")
+		return comp, contract.NewRefusal(contract.RefusalReviewerTruncated, "anthropic completion truncated at max_tokens")
 	}
 
-	textParts := make([]string, 0)
 	calls := make([]ToolCall, 0)
 	for _, blk := range parsed.Content {
-		switch blk.Type {
-		case "text":
-			if blk.Text != "" {
-				textParts = append(textParts, blk.Text)
-			}
-		case "tool_use":
+		if blk.Type == "tool_use" {
 			if strings.TrimSpace(blk.Name) == "" {
-				return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "anthropic tool_use block missing name")
+				return comp, contract.NewRefusal(contract.RefusalReviewerMalformed, "anthropic tool_use block missing name")
 			}
 			in := bytes.TrimSpace(blk.Input)
 			if len(in) == 0 {
@@ -626,17 +641,8 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 		}
 	}
 
-	return Completion{
-		Text:      strings.Join(textParts, "\n"),
-		Model:     parsed.Model,
-		ToolCalls: calls,
-		Usage: contract.Usage{
-			InputTokens:      parsed.Usage.InputTokens,
-			OutputTokens:     parsed.Usage.OutputTokens,
-			CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
-			CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
-		},
-	}, nil
+	comp.ToolCalls = calls
+	return comp, nil
 }
 
 // scrub removes the resolved API key, Authorization/x-api-key/Bearer token
