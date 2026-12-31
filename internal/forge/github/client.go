@@ -430,16 +430,18 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	}
 
 	var resp struct {
-		Number    int    `json:"number"`
-		NodeID    string `json:"node_id"`
-		State     string `json:"state"`
-		Draft     bool   `json:"draft"`
-		Title     string `json:"title"`
-		Body      string `json:"body"`
-		HTMLURL   string `json:"html_url"`
-		CreatedAt string `json:"created_at"`
-		UpdatedAt string `json:"updated_at"`
-		User      struct {
+		Number         int    `json:"number"`
+		NodeID         string `json:"node_id"`
+		State          string `json:"state"`
+		Draft          bool   `json:"draft"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
+		Title          string `json:"title"`
+		Body           string `json:"body"`
+		HTMLURL        string `json:"html_url"`
+		CreatedAt      string `json:"created_at"`
+		UpdatedAt      string `json:"updated_at"`
+		User           struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Base struct {
@@ -471,6 +473,11 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	}
 	canonRepo := owner + "/" + name
 	isFork := resp.Head.Repo.FullName == "" || !strings.EqualFold(resp.Head.Repo.FullName, resp.Base.Repo.FullName)
+	var mergeable *bool
+	if resp.Mergeable != nil {
+		m := *resp.Mergeable
+		mergeable = &m
+	}
 
 	return &forge.PullRequest{
 		Number:           resp.Number,
@@ -486,6 +493,8 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 		IsFork:           isFork,
 		State:            resp.State,
 		Draft:            resp.Draft,
+		Mergeable:        mergeable,
+		MergeableState:   strings.ToLower(strings.TrimSpace(resp.MergeableState)),
 		Title:            resp.Title,
 		Body:             resp.Body,
 		HTMLURL:          resp.HTMLURL,
