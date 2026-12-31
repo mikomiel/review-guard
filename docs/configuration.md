@@ -52,8 +52,8 @@ The file must be a regular file (not a symlink) of at most 64 KiB, without
 unknown keys, keys that differ only in case, or fence markers. On Unix it must
 not be group- or world-writable and must belong to the current user or root.
 Every refusal is `CONFIG_INVALID` and happens at start, before any forge or
-model call. It is read only from your configuration, never from the pull
-request or its snapshot.
+model call. `verify` runs no reviewer and does not read the file. The path comes
+only from your configuration, never from the pull request or its snapshot.
 
 You cannot configure the security notice, the untrusted-data fences, the output
 format, the verdict consistency rules, or the snapshot confinement.

@@ -107,7 +107,7 @@ Usage: review-guard doctor --config PATH [--probe]
 |---|---|---|
 | `schema` | `string` | Always `"review-guard.v1"`. |
 | `ok` | `bool` | `true` only when config validation succeeds, `git` is available, and `--probe` (if enabled) passes. |
-| `config_valid` | `bool` | `true` after `config.LoadFile` succeeds. |
+| `config_valid` | `bool` | `true` when the configuration and its `prompts_file` are valid. |
 | `github_enabled` | `bool` | `true` when `forge.github` is enabled and `app_id > 0`. |
 | `key_source` | `string` | `"file"`, `"env"`, `"cmd"`, or `"none"`. |
 | `key_env_set` | `bool` | Present only when `key_source == "env"`. Boolean only; never prints the key value. |

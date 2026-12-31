@@ -15,6 +15,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/routing"
 )
 
@@ -129,6 +130,9 @@ func executeDoctor(ctx context.Context, cfgPath string, doProbe bool, report *do
 
 	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
+		return err
+	}
+	if _, err := prompt.LoadProfile(cfg.PromptsFile); err != nil {
 		return err
 	}
 	report.ConfigValid = true

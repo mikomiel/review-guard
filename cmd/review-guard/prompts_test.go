@@ -74,6 +74,7 @@ allowed_requesters = ["maintainer"]
 		{"poll", "--once"},
 		{"serve", "--listen", "127.0.0.1:0"},
 		{"mcp"},
+		{"doctor", "--probe"},
 		{"eval", "--corpus", "../../examples/eval-corpus.json"},
 	} {
 		t.Run(args[0], func(t *testing.T) {
