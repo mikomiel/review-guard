@@ -8,9 +8,9 @@
 |---|---|---|
 | Go module (`go install`) | Current release workflow | Available once a `v*.*.*` tag is published. |
 | GitHub Release archives (`*.tar.gz`) + checksums + attestations | Current release workflow | Defined in `.github/workflows/release.yml` for 5 targets. |
-| PyPI wheels | **Planned (M2.3)** | Not yet published. |
-| GHCR OCI image | **Planned (M3.3)** | Not yet published. |
-| Composite GitHub Action | **Planned (M3.1)** | Not yet published. |
+| PyPI wheels | Wired in workflow | Defined in `.github/workflows/release.yml` + `scripts/build_wheels.py`; unreleased until tagged. |
+| GHCR OCI image (`ghcr.io/mikomiel/review-guard`) | Wired in workflow | Multi-arch `linux/amd64` + `linux/arm64` scratch image; unreleased until tagged. |
+| Composite GitHub Action (`action.yml`) | On `main` | Pin action SHA and release `version` once tagged. |
 | Official MCP Registry | Deferred | Not scheduled for M1–M4. |
 | Homebrew tap | Deferred | Not scheduled for M1–M4. |
 
@@ -60,6 +60,21 @@ tar -xzf review-guard_<VERSION>_linux_amd64.tar.gz
 
 On Windows, verify the archive checksum with `certutil -hashfile <archive> SHA256` (or PowerShell `Get-FileHash`), verify attestation with `gh attestation verify`, extract the archive, and run `review-guard.exe --version`.
 
+## GHCR Container Image
+
+Each tagged release publishes a multi-arch (`linux/amd64`, `linux/arm64`)
+minimal `scratch` image to `ghcr.io/mikomiel/review-guard` (`X.Y.Z` and
+`latest`) with non-root user `65532:65532`, `git`, CA certificates, and no
+shell. Releases include an SBOM, build provenance attestation, and an anonymous
+pull check performed by `mikomiel/merge-guard/actions/release-image`:
+
+```bash
+gh attestation verify oci://ghcr.io/mikomiel/review-guard:<VERSION> \
+  --repo mikomiel/review-guard
+```
+
+See [Self-hosting](self-hosting.md) for hardened Compose and systemd setups.
+
 ## Release Workflow
 
 Releases are automated by `.github/workflows/release.yml` on `push` of `v*.*.*` tags (and `workflow_dispatch` on an existing tag to resume a partially failed release). The workflow runs with empty default permissions (`permissions: {}`) and serializes concurrent runs per ref (`cancel-in-progress: false`).
@@ -67,6 +82,9 @@ Releases are automated by `.github/workflows/release.yml` on `push` of `v*.*.*` 
 1. **`verify`** (`ubuntu-24.04`, `contents: read`): validates the release tag and exports `version` via `mikomiel/merge-guard/actions/release-verify`.
 2. **`binaries`** (`ubuntu-24.04`, `contents: read`): checks out the tag with full history (`fetch-depth: 0`, `persist-credentials: false`), installs the exact Go toolchain from `go.mod`, builds all five archives via `mikomiel/merge-guard/actions/release-go`, **uploads the `release-binaries` artifact before running the built binary**, and then extracts and executes `review-guard --version` checking `.name == "review-guard"` and `.version == $VERSION`.
 3. **`windows`** (`windows-2025`, `permissions: {}`): downloads `release-binaries`, extracts the Windows archive, and runs `review-guard.exe --version` to verify the cross-built Windows executable starts cleanly and reports the exact release version.
-4. **`finalize`** (`ubuntu-24.04`, `contents: write`, `id-token: write`, `attestations: write`): waits for `verify`, `binaries`, and `windows`, then publishes the release archives, `SHA256SUMS`, and Sigstore/GitHub artifact attestations via `mikomiel/merge-guard/actions/release-finalize`.
+4. **`wheels`** (`ubuntu-24.04`, `contents: read`): builds the 5-platform wheels via `scripts/build_wheels.py`, uploads `release-wheels` before execution, and smoke-tests `review-guard --version` from the `linux/amd64` wheel in a clean venv.
+5. **`image`** (`ubuntu-24.04`, `contents: read`, `packages: write`, `id-token: write`, `attestations: write`): builds, pushes, signs/attests, generates an SBOM for, and verifies anonymous pull of `ghcr.io/mikomiel/review-guard` via `mikomiel/merge-guard/actions/release-image`.
+6. **`pypi`** (`ubuntu-24.04`, `environment: pypi`, `id-token: write`): waits for `verify`, `binaries`, `windows`, `wheels`, and `image`, then publishes wheels via OIDC trusted publishing (`skip-existing: true`).
+7. **`finalize`** (`ubuntu-24.04`, `contents: write`, `id-token: write`, `attestations: write`): waits for `verify`, `binaries`, `windows`, `wheels`, `image`, and `pypi`, then publishes release archives, `SHA256SUMS`, and attestations via `mikomiel/merge-guard/actions/release-finalize`.
 
 Release versions and tags follow the repository's Release Please workflow as documented in `CONTRIBUTING.md`. All reusable actions in `.github/workflows/release.yml` are pinned by full commit SHA.
