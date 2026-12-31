@@ -356,15 +356,50 @@ func (c *Client) verifyCommitObject(ctx context.Context, bareDir, ref string) (s
 		return "", contract.NewRefusal(contract.RefusalRefInvalid, "bare repository ref must be a full commit SHA")
 	}
 	norm := strings.ToLower(ref)
-	out, err := c.runLocalGit(ctx, bareDir, []string{"cat-file", "-t", norm}, maxGitStdoutBytes)
+
+	fmtOut, err := c.runLocalGit(ctx, bareDir, []string{"rev-parse", "--show-object-format"}, 64)
 	if err != nil {
-		var ref *contract.RefusalError
-		if errors.As(err, &ref) {
+		var rerr *contract.RefusalError
+		if errors.As(err, &rerr) {
+			return "", err
+		}
+		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "determine bare repository object format", err)
+	}
+	objFmt := strings.TrimSpace(string(fmtOut))
+	var wantLen int
+	switch objFmt {
+	case "sha1":
+		wantLen = 40
+	case "sha256":
+		wantLen = 64
+	default:
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("unsupported bare repository object format %q", objFmt))
+	}
+	if len(norm) != wantLen {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref length %d does not match %s object format", len(norm), objFmt))
+	}
+
+	oidOut, err := c.runLocalGit(ctx, bareDir, []string{"rev-parse", "--verify", "--end-of-options", norm + "^{commit}"}, 128)
+	if err != nil {
+		var rerr *contract.RefusalError
+		if errors.As(err, &rerr) {
 			return "", err
 		}
 		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", err)
 	}
-	typ := strings.TrimSpace(string(out))
+	if strings.ToLower(strings.TrimSpace(string(oidOut))) != norm {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, "bare repository ref did not resolve to the exact commit object ID")
+	}
+
+	typOut, err := c.runLocalGit(ctx, bareDir, []string{"cat-file", "-t", norm}, 64)
+	if err != nil {
+		var rerr *contract.RefusalError
+		if errors.As(err, &rerr) {
+			return "", err
+		}
+		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", err)
+	}
+	typ := strings.TrimSpace(string(typOut))
 	if typ != "commit" {
 		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref %s is %q, want commit", norm, typ))
 	}

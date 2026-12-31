@@ -2253,3 +2253,119 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyCommitObjectRejectsMutableHexRefsAndSHA256Prefixes(t *testing.T) {
+	t.Setenv("TEST_OID_TOK", "oid-tok-placeholder")
+
+	// 1. SHA-1 repo with mutable 64-hex and 40-hex branch names pointing to a real commit.
+	t.Run("sha1_rejects_64hex_and_40hex_branch_names", func(t *testing.T) {
+		fix := setupFixtureBareRepo(t)
+		branch64 := strings.Repeat("b", 64)
+		branch40 := strings.Repeat("a", 40)
+		runTestGit(t, fix.bareDir, "update-ref", "refs/heads/"+branch64, fix.headSHA)
+		runTestGit(t, fix.bareDir, "update-ref", "refs/heads/"+branch40, fix.headSHA)
+
+		c, err := New(config.ForgejoConfig{
+			BaseURL:           "https://forge.example.test",
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_OID_TOK",
+			LocalBareRepoRoot: fix.bareRoot,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, badRef := range []string{branch64, branch40} {
+			_, err = c.CompareDiff(context.Background(), "example-org/example-repo", fix.baseSHA, badRef, 0)
+			assertRefusal(t, err, contract.RefusalRefInvalid)
+			var buf bytes.Buffer
+			_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", badRef, 1<<20, &buf)
+			assertRefusal(t, err, contract.RefusalRefInvalid)
+			_, err = c.MaterializeSnapshot(context.Background(), SnapshotOptions{
+				Repository:  "example-org/example-repo",
+				BaseSHA:     fix.baseSHA,
+				HeadSHA:     badRef,
+				TempBaseDir: t.TempDir(),
+			})
+			assertRefusal(t, err, contract.RefusalRefInvalid)
+		}
+	})
+
+	// 2. SHA-256 bare repo rejects 40-hex prefix and accepts full 64-hex SHAs.
+	t.Run("sha256_repo_prefix_refused_full_oid_allowed", func(t *testing.T) {
+		tmp := t.TempDir()
+		bareRoot := filepath.Join(tmp, "bare-root")
+		bareDir := filepath.Join(bareRoot, "example-org", "sha256-repo.git")
+		workDir := filepath.Join(tmp, "work")
+		if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		runTestGit(t, bareRoot, "init", "--quiet", "--bare", "--object-format=sha256", "--initial-branch=main", bareDir)
+		runTestGit(t, workDir, "init", "--quiet", "--object-format=sha256", "--initial-branch=main")
+		runTestGit(t, workDir, "remote", "add", "origin", bareDir)
+
+		writeTestFile(t, workDir, "app.go", "package app\nfunc One() int { return 1 }\n")
+		runTestGit(t, workDir, "add", "-A")
+		runTestGit(t, workDir, "commit", "-q", "-m", "base")
+		baseSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+		writeTestFile(t, workDir, "app.go", "package app\nfunc One() int { return 2 }\n")
+		runTestGit(t, workDir, "add", "-A")
+		runTestGit(t, workDir, "commit", "-q", "-m", "head")
+		headSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+		if len(baseSHA) != 64 || len(headSHA) != 64 {
+			t.Fatalf("expected 64-hex SHA-256 commits, got base=%d head=%d", len(baseSHA), len(headSHA))
+		}
+		pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main")
+		if out, err := pushCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git push failed: %v\n%s", err, out)
+		}
+
+		c, err := New(config.ForgejoConfig{
+			BaseURL:           "https://forge.example.test",
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_OID_TOK",
+			LocalBareRepoRoot: bareRoot,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		prefix40 := headSHA[:40]
+		_, err = c.CompareDiff(context.Background(), "example-org/sha256-repo", baseSHA, prefix40, 0)
+		assertRefusal(t, err, contract.RefusalRefInvalid)
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(context.Background(), "example-org/sha256-repo", prefix40, 1<<20, &buf)
+		assertRefusal(t, err, contract.RefusalRefInvalid)
+		_, err = c.MaterializeSnapshot(context.Background(), SnapshotOptions{
+			Repository:  "example-org/sha256-repo",
+			BaseSHA:     baseSHA,
+			HeadSHA:     prefix40,
+			TempBaseDir: t.TempDir(),
+		})
+		assertRefusal(t, err, contract.RefusalRefInvalid)
+
+		cmp, err := c.CompareDiff(context.Background(), "example-org/sha256-repo", baseSHA, headSHA, 0)
+		if err != nil {
+			t.Fatalf("CompareDiff(sha256 full OID) error = %v", err)
+		}
+		if cmp.AheadBy != 1 || cmp.TotalCommits != 1 || !strings.Contains(string(cmp.Diff), "return 2") {
+			t.Fatalf("unexpected sha256 CompareDiff result: ahead=%d total=%d diff=%q", cmp.AheadBy, cmp.TotalCommits, cmp.Diff)
+		}
+		snap, err := c.MaterializeSnapshot(context.Background(), SnapshotOptions{
+			Repository:  "example-org/sha256-repo",
+			BaseSHA:     baseSHA,
+			HeadSHA:     headSHA,
+			TempBaseDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MaterializeSnapshot(sha256 full OID) error = %v", err)
+		}
+		t.Cleanup(func() { _ = snap.Cleanup() })
+		got, err := os.ReadFile(filepath.Join(snap.RepositoryDir, "app.go"))
+		if err != nil || !strings.Contains(string(got), "return 2") {
+			t.Fatalf("sha256 snapshot app.go = (%q, %v)", got, err)
+		}
+	})
+}
