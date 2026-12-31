@@ -206,7 +206,8 @@ not posted twice. A receipt holds the review result, findings included.
   request got HTTP `401`, `402`, `403`, or `429`. If any reviewer of the
   chain did run, or there is no such proof, the attempt counts.
 - A receipt keeps at most 500 findings or 512 KiB of findings, blocking ones
-  first. For a larger review the result has `findings_omitted`. The posted text
+  first. For a larger review the result has `findings_omitted`. The first one
+  always stays: when it is too large alone, its texts are cut. The posted text
   holds at most 60,000 bytes. The findings come first, so any other text is cut
   before them. If they still do not fit, whole findings are left out, blocking
   ones last, and the text says how many are missing in total. One finding always

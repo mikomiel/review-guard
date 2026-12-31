@@ -275,6 +275,9 @@ func TestFindingsBounds(t *testing.T) {
 		"complete": {testResult(many[1:]...), receipt.FindingsComplete, receipt.MaxFindings, receipt.MaxFindings},
 		"count":    {testResult(many...), receipt.FindingsOverflow, receipt.MaxFindings, receipt.MaxFindings + 1},
 		"bytes":    {testResult(important("a"), big), receipt.FindingsOverflow, 1, 2},
+		// The first one is never dropped: its texts are cut.
+		"one too large":   {testResult(big), receipt.FindingsComplete, 1, 1},
+		"first too large": {testResult(many[0], big, important("a")), receipt.FindingsComplete, 3, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "state")
@@ -295,7 +298,12 @@ func TestFindingsBounds(t *testing.T) {
 			if tc.stored < tc.total && r.Result.Verdict.Findings[0].Severity != contract.SeverityImportant {
 				t.Fatal("a blocking finding was dropped before the others")
 			}
-			if len(tc.result.Verdict.Findings) != tc.total {
+			for _, f := range r.Result.Verdict.Findings {
+				if f.Summary == "" || f.Summary == big.Summary && !strings.HasSuffix(f.Detail, "d\n[text cut]") {
+					t.Fatalf("stored finding %q does not show that it was cut", f.Summary)
+				}
+			}
+			if len(tc.result.Verdict.Findings) != tc.total || len(big.Detail) != receipt.MaxFindingsBytes {
 				t.Fatal("Complete changed the caller result")
 			}
 			a = acquire(t, dir)

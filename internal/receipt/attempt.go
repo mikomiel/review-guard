@@ -2,6 +2,7 @@ package receipt
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -111,7 +112,8 @@ func (a *Attempt) FailUncalled(code contract.RefusalCode) error {
 // or REQUEST_CHANGES), and not be posted yet. For any other review call Fail,
 // which keeps the retry count.
 // Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy,
-// the blocking ones last; the verdict decision and the total count are kept.
+// the blocking ones last; the verdict decision and the total count are kept. The
+// first finding always stays: when it is too large alone, its texts are cut.
 // Publish the stored copy from Status, never the argument, because only a stored
 // review can be recognized on the forge later.
 func (a *Attempt) Complete(result *contract.ReviewResult) error {
@@ -140,16 +142,35 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	next.Result, next.FindingsStatus, next.FindingsTotal = &res, FindingsComplete, len(v.Findings)
 	if keep < len(v.Findings) {
 		sorted := contract.BlockingFirst(v.Findings)
-		if keep, err = boundedFindings(sorted); err != nil {
+		if keep, err = boundedFindings(sorted); err == nil && keep == 0 {
+			sorted[0] = cutTexts(sorted[0])
+			keep, err = boundedFindings(sorted)
+		}
+		if err != nil {
 			return err
 		}
-		next.FindingsStatus = FindingsOverflow
+		if keep < len(sorted) {
+			next.FindingsStatus = FindingsOverflow
+		}
 		v.Findings = sorted[:keep]
 	}
 	res.FindingsOmitted = next.FindingsTotal - keep
 	return a.store(next)
 }
 
+// cutTexts shortens the texts of f, so that it fits in MaxFindingsBytes even
+// when JSON needs six bytes for each character.
+func cutTexts(f contract.Finding) contract.Finding {
+	const limit = MaxFindingsBytes / 32
+	for _, text := range []*string{&f.Path, &f.Summary, &f.Detail, &f.Suggestion} {
+		if len(*text) > limit {
+			*text = strings.ToValidUTF8((*text)[:limit], "") + "\n[text cut]"
+		}
+	}
+	return f
+}
+
+// boundedFindings returns how many findings from the start fit in the bounds.
 func boundedFindings(findings []contract.Finding) (int, error) {
 	size := 0
 	for i, f := range findings {
