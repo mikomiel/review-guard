@@ -51,7 +51,7 @@ jobs:
             ~/.cache/go-build
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-
-      - uses: mikomiel/merge-guard/actions/go-check@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
+      - uses: mikomiel/merge-guard/actions/go-check@96261e998ba27040ed259fe26b9905816675f151 # v0.26.3
         with:
           targets: |
             linux/amd64
@@ -74,7 +74,7 @@ jobs:
       # The tag exists only on this runner. Go reads the program version from it.
       - run: git tag v0.0.1
       - name: Build the release archives
-        uses: mikomiel/merge-guard/actions/release-go@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
+        uses: mikomiel/merge-guard/actions/release-go@96261e998ba27040ed259fe26b9905816675f151 # v0.26.3
         with:
           version: 0.0.1
           packages: ./cmd/review-guard
@@ -169,7 +169,7 @@ jobs:
   shared-scan:
     permissions:
       contents: read
-    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
+    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@96261e998ba27040ed259fe26b9905816675f151 # v0.26.3
     with:
       check-identifiers: true
       allow-go-sum-blob-grammar: true
