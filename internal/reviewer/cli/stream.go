@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -31,6 +32,15 @@ type streamResult struct {
 	sawProgressEvnt   bool
 	sawTerminal       bool
 	notStarted        bool // set with an error when no process was started
+	// answered is true while the last assistant text has no tool call after it.
+	// Text before a tool call is a remark: a run that ends well ignores it too.
+	answered bool
+	// notedCalls holds the ids of the tool calls that noteToolCall already saw.
+	notedCalls map[string]struct{}
+	// sawSchemaAnswer stays true after a call of StructuredOutput, the tool that
+	// claude uses to give the answer for --json-schema.
+	sawSchemaAnswer bool
+	lastUsageID     string // message whose usage was added last
 }
 
 func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgress, _ func()) (streamResult, error) {
@@ -39,7 +49,7 @@ func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgr
 	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return streamResult{}, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stdout", err)
+		return streamResult{answered: len(bytes.TrimSpace(data)) > 0}, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stdout", err)
 	}
 	if int64(len(data)) > limit {
 		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer output exceeded %d bytes", limit))
@@ -51,41 +61,42 @@ func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgr
 	if onProgress != nil {
 		onProgress()
 	}
-	return streamResult{finalText: string(trimmed), sawProgressEvnt: true}, nil
+	return streamResult{finalText: string(trimmed), sawProgressEvnt: true, answered: true}, nil
 }
 
 // reduceNDJSONStream processes NDJSON events line-by-line in constant memory,
 // bounding both single-line length and total stdout bytes, extracting tool
 // files_read entries, accumulating usage, signaling OnProgress only on real
 // tool/message events, and capturing the latest final verdict text.
-func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUsage bool, onProgress, onTurnStart func()) (streamResult, error) {
+func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUsage bool, onProgress, onTurnStart func()) (out streamResult, err error) {
 	br := bufio.NewReaderSize(r, 32<<10)
-	var out streamResult
 	var totalBytes int64
 	seenFiles := make(map[contract.FileRead]struct{})
 	seenCalls := make(map[string]struct{})
 	pendingReads := make(map[string]contract.FileRead)
 
+	defer out.settleUsage() // a refused run was paid for too
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return streamResult{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", err)
+			return out, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", err)
 		}
 		line, eof, lineOverflow, err := readBoundedLine(br, maxNDJSONLineBytes)
 		if err != nil {
-			return streamResult{}, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stream", err)
+			return out, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stream", err)
 		}
 		if lineOverflow {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer NDJSON line exceeded %d bytes", maxNDJSONLineBytes))
+			return out, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer NDJSON line exceeded %d bytes", maxNDJSONLineBytes))
 		}
 		totalBytes += int64(len(line))
 		if totalBytes > limit {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer stream exceeded %d bytes", limit))
+			return out, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer stream exceeded %d bytes", limit))
 		}
 
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart); err != nil {
-				return streamResult{}, err
+				return out, err
 			}
 		}
 		if eof {
@@ -93,6 +104,52 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 		}
 	}
 
+	out.settleUsage()
+	totalTokens := out.usage.InputTokens + out.usage.OutputTokens + out.usage.CacheReadTokens + out.usage.CacheWriteTokens
+	out.sawPositiveUse = totalTokens > 0
+	if totalBytes == 0 {
+		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer produced no output")
+	}
+	if out.sawUsageField && totalTokens == 0 {
+		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer reported zero token usage")
+	}
+	if requireUsage && !out.sawPositiveUse {
+		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer did not report positive token usage")
+	}
+	if !out.sawTerminal {
+		if !out.sawProgressEvnt && strings.TrimSpace(out.lastAssistantText) == "" {
+			return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without reaching a terminal event")
+		}
+		return out, contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer exited without a terminal completion event")
+	}
+	if strings.TrimSpace(out.finalText) == "" {
+		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without producing a verdict message")
+	}
+	return out, nil
+}
+
+func (out *streamResult) noteAssistantText(s string) {
+	out.lastAssistantText, out.answered = s, true
+}
+
+// noteToolCall turns the text before a new tool call into a remark. The same
+// call can come again when it starts to run: text after the call then stays.
+// This is the only place that clears answered. A tool result never does.
+func (out *streamResult) noteToolCall(id string) {
+	if id != "" {
+		if _, dup := out.notedCalls[id]; dup {
+			return
+		}
+		if out.notedCalls == nil {
+			out.notedCalls = make(map[string]struct{})
+		}
+		out.notedCalls[id] = struct{}{}
+	}
+	out.answered = false
+}
+
+// settleUsage prefers the totals of a terminal event over the sum of messages.
+func (out *streamResult) settleUsage() {
 	toolCalls := out.usage.ToolCalls
 	if out.sawTermUsage {
 		out.usage = out.termUsage
@@ -102,28 +159,6 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 		out.sawUsageField = out.sawMsgUsage
 	}
 	out.usage.ToolCalls = toolCalls
-
-	totalTokens := out.usage.InputTokens + out.usage.OutputTokens + out.usage.CacheReadTokens + out.usage.CacheWriteTokens
-	out.sawPositiveUse = totalTokens > 0
-	if totalBytes == 0 {
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer produced no output")
-	}
-	if out.sawUsageField && totalTokens == 0 {
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer reported zero token usage")
-	}
-	if requireUsage && !out.sawPositiveUse {
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer did not report positive token usage")
-	}
-	if !out.sawTerminal {
-		if !out.sawProgressEvnt && strings.TrimSpace(out.lastAssistantText) == "" {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without reaching a terminal event")
-		}
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer exited without a terminal completion event")
-	}
-	if strings.TrimSpace(out.finalText) == "" {
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without producing a verdict message")
-	}
-	return out, nil
 }
 
 func readBoundedLine(br *bufio.Reader, maxLen int64) (line []byte, eof bool, overflow bool, err error) {
@@ -179,7 +214,11 @@ func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.File
 		}
 	}
 
-	return applyTerminalState(lowerType, ev, out)
+	err := applyTerminalState(lowerType, ev, out)
+	if out.sawSchemaAnswer || strings.TrimSpace(out.finalText) != "" {
+		out.answered = true
+	}
+	return err
 }
 
 func isProgressEvent(lowerType string, ev map[string]any) bool {
@@ -231,7 +270,10 @@ func extractUsage(lowerType string, ev map[string]any, out *streamResult) {
 		addUsageMap(u, dst, saw)
 	}
 	if msg, ok := ev["message"].(map[string]any); ok {
-		if u, ok := msg["usage"].(map[string]any); ok {
+		// claude prints one event for each content block and repeats the usage.
+		id := firstString(msg, "id")
+		if u, ok := msg["usage"].(map[string]any); ok && (id == "" || id != out.lastUsageID) {
+			out.lastUsageID = id
 			addUsageMap(u, dst, saw)
 		}
 	}
@@ -276,6 +318,7 @@ func readInt64(m map[string]any, keys ...string) intField {
 func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead) {
 	switch lowerType {
 	case "tool_execution_start", "tool_call", "tool_use":
+		out.noteToolCall(firstString(ev, "toolCallId", "tool_call_id", "call_id", "id"))
 		if name := firstString(ev, "toolName", "tool_name", "tool"); isInspectionTool(name) {
 			id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
 			recordToolCallInit(id, out, seenCalls)
@@ -290,6 +333,11 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 
 	case "item.started":
 		if item, ok := ev["item"].(map[string]any); ok {
+			switch strings.ToLower(firstString(item, "type")) {
+			case "agent_message", "assistant_message", "message", "reasoning", "error":
+			default:
+				out.noteToolCall(firstString(item, "id", "call_id", "tool_call_id", "toolCallId"))
+			}
 			if name := firstString(item, "tool", "tool_name", "name"); isInspectionTool(name) {
 				id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
 				recordToolCallInit(id, out, seenCalls)
@@ -326,7 +374,11 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 				if bType != "tool_use" && bType != "toolCall" && bType != "tool_call" {
 					continue
 				}
+				out.noteToolCall(firstString(block, "id", "toolCallId", "tool_call_id", "call_id"))
 				name := firstString(block, "name", "toolName", "tool_name")
+				if name == "StructuredOutput" {
+					out.sawSchemaAnswer = true
+				}
 				if !isInspectionTool(name) {
 					continue
 				}
@@ -478,6 +530,21 @@ func buildFileRead(args map[string]any) (contract.FileRead, bool) {
 // promotes finalText strictly on explicit terminal events.
 func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) error {
 	switch lowerType {
+	case "assistant", "message_update":
+		if msg, ok := ev["message"].(map[string]any); ok && hasAnswerText(msg["content"], firstString(msg, "stopReason", "stop_reason")) {
+			// Only claude sends "assistant" events. With a usage of zero tokens
+			// the text is a notice of the CLI itself. The partial messages of pi
+			// can have zero tokens too, but the model wrote them.
+			var used contract.Usage
+			var saw bool
+			if u, ok := msg["usage"].(map[string]any); ok && lowerType == "assistant" {
+				addUsageMap(u, &used, &saw)
+			}
+			if !saw || used != (contract.Usage{}) {
+				out.answered = true
+			}
+		}
+
 	case "result":
 		if isErr, _ := ev["is_error"].(bool); isErr {
 			return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer reported error result")
@@ -494,6 +561,12 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				if stopReason == "" {
 					stopReason = strings.ToLower(firstString(ev, "stopReason", "stop_reason"))
 				}
+				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
+					out.lastAssistantText = s
+				}
+				if hasAnswerText(msg["content"], stopReason) {
+					out.answered = true
+				}
 				switch stopReason {
 				case "error":
 					return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer assistant message stopped with error")
@@ -502,9 +575,6 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				}
 				if stopReason != "" {
 					out.lastStopReason = stopReason
-				}
-				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-					out.lastAssistantText = s
 				}
 			}
 		}
@@ -530,16 +600,16 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 			switch itype {
 			case "agent_message", "assistant_message":
 				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
-					out.lastAssistantText = s
+					out.noteAssistantText(s)
 				} else if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
-					out.lastAssistantText = s
+					out.noteAssistantText(s)
 				}
 			case "message":
 				if role, _ := item["role"].(string); strings.EqualFold(role, "assistant") {
 					if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
-						out.lastAssistantText = s
+						out.noteAssistantText(s)
 					} else if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
-						out.lastAssistantText = s
+						out.noteAssistantText(s)
 					}
 				}
 			}
@@ -602,6 +672,30 @@ func extractContentText(raw any) string {
 	default:
 		return ""
 	}
+}
+
+// hasAnswerText reports whether a message has text with no tool call after it.
+// In a message that was cut, any text counts.
+func hasAnswerText(content any, stopReason string) bool {
+	blocks, ok := content.([]any)
+	if !ok {
+		return strings.TrimSpace(extractContentText(content)) != ""
+	}
+	switch strings.ToLower(stopReason) {
+	case "length", "max_tokens", "error":
+		return strings.TrimSpace(extractContentText(content)) != ""
+	}
+	for _, elem := range slices.Backward(blocks) {
+		block, _ := elem.(map[string]any)
+		switch bType, _ := block["type"].(string); bType {
+		case "tool_use", "toolCall", "tool_call":
+			return false
+		}
+		if extractContentText([]any{elem}) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func firstString(m map[string]any, keys ...string) string {

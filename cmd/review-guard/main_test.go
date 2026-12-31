@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,6 +169,30 @@ func TestRun(t *testing.T) {
 			args:          []string{"review", "--config", "cfg.toml", "--repository", "example-org/example-repo", "--pull-request", "1", "--post", "merge"},
 			wantCode:      2,
 			wantStderrHas: "invalid review --post mode",
+		},
+		{
+			name:          "serve help flag",
+			args:          []string{"serve", "--help"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard serve",
+		},
+		{
+			name:          "serve missing config",
+			args:          []string{"serve"},
+			wantCode:      2,
+			wantStderrHas: "--config is required",
+		},
+		{
+			name:          "serve unexpected positional arg",
+			args:          []string{"serve", "--config", "cfg.toml", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for serve",
+		},
+		{
+			name:          "serve invalid listen override",
+			args:          []string{"serve", "--config", "cfg.toml", "--listen", "badaddr"},
+			wantCode:      2,
+			wantStderrHas: "invalid serve --listen",
 		},
 		{
 			name:          "no arguments prints usage to stderr",
@@ -1200,4 +1225,207 @@ func TestNewReviewerNeedsNamedAPIKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServeCLIMissingSecretAndLoopback(t *testing.T) {
+	const (
+		secretEnv = "REVIEW_GUARD_SERVE_TEST_SECRET"
+		keyEnv    = "REVIEW_GUARD_SERVE_TEST_KEY"
+	)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "app.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	t.Run("missing webhook secret returns APP_CONFIG_MISSING", func(t *testing.T) {
+		cfgPath := filepath.Join(dir, "no-secret.toml")
+		cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_file = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.example.test/v1"
+model = "model-a"
+api_key_env = "REVIEW_GUARD_SERVE_LLM_KEY"
+
+[routing]
+default_reviewer = "primary"
+
+[triggers]
+repositories = ["example-org/example-repo"]
+label = "review-guard"
+allowed_requesters = ["maintainer"]
+`, keyPath)
+		if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"serve", "--config", cfgPath}, &stdout, &stderr)
+		if code != contract.ExitCodeFor(contract.NewRefusal(contract.RefusalAppConfigMissing, "")) {
+			t.Fatalf("exit code = %d, want %d (stderr=%q)", code, contract.ExitRefusal, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), string(contract.RefusalAppConfigMissing)) {
+			t.Fatalf("stderr = %q, want %s", stderr.String(), contract.RefusalAppConfigMissing)
+		}
+	})
+
+	t.Run("live loopback healthz unsigned webhook 401 and clean cancel", func(t *testing.T) {
+		webhookSecret := "test-serve-hook-" + "secret-01"
+		t.Setenv(secretEnv, webhookSecret)
+		t.Setenv(keyEnv, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+
+		cfgPath := filepath.Join(dir, "serve.toml")
+		cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = "https://api.example.test/v1"
+model = "model-a"
+api_key_env = "REVIEW_GUARD_SERVE_LLM_KEY"
+
+[routing]
+default_reviewer = "primary"
+
+[triggers]
+repositories = ["example-org/example-repo"]
+label = "review-guard"
+allowed_requesters = ["maintainer"]
+webhook_secret_env = %q
+`, keyEnv, secretEnv)
+		if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout syncBuffer
+		var stderr syncBuffer
+		done := make(chan int, 1)
+		go func() {
+			done <- run(ctx, []string{"serve", "--config", cfgPath, "--listen", "127.0.0.1:0"}, &stdout, &stderr)
+		}()
+
+		var listenAddr string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+			for _, line := range lines {
+				if line == "" {
+					continue
+				}
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err == nil {
+					if addr, ok := entry["listen_addr"].(string); ok && addr != "" {
+						listenAddr = addr
+						break
+					}
+				}
+			}
+			if listenAddr != "" {
+				break
+			}
+			select {
+			case code := <-done:
+				t.Fatalf("serve exited early with code %d (stderr=%q)", code, stderr.String())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if listenAddr == "" {
+			cancel()
+			<-done
+			t.Fatalf("timed out waiting for listen_addr in stderr: %q", stderr.String())
+		}
+
+		client := &http.Client{Timeout: 2 * time.Second}
+		healthResp, err := client.Get("http://" + listenAddr + "/healthz")
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		defer func() { _ = healthResp.Body.Close() }()
+		if healthResp.StatusCode != http.StatusOK {
+			t.Fatalf("/healthz status = %d, want 200", healthResp.StatusCode)
+		}
+		var healthBody map[string]any
+		if err := json.UnmarshalRead(healthResp.Body, &healthBody); err != nil {
+			t.Fatalf("decode /healthz JSON: %v", err)
+		}
+		if healthBody["status"] != "ok" {
+			t.Fatalf("/healthz body = %+v, want status=ok", healthBody)
+		}
+
+		req, err := http.NewRequest(http.MethodPost, "http://"+listenAddr+"/webhook", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("build webhook request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-GitHub-Event", "ping")
+		req.Header.Set("X-GitHub-Delivery", "deliv-unsigned-1")
+		hookResp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("POST /webhook: %v", err)
+		}
+		_ = hookResp.Body.Close()
+		if hookResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unsigned POST /webhook status = %d, want 401", hookResp.StatusCode)
+		}
+
+		cancel()
+		select {
+		case code := <-done:
+			if code != contract.ExitOK {
+				t.Fatalf("serve exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for serve shutdown")
+		}
+
+		if strings.Contains(stderr.String(), webhookSecret) || strings.Contains(stdout.String(), webhookSecret) {
+			t.Fatal("serve output leaked webhook secret")
+		}
+	})
 }

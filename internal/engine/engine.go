@@ -92,6 +92,8 @@ type RunRequest struct {
 	Focus          string
 	NoCleanRefresh bool
 	RefreshOnly    bool
+	RequireOpen    bool
+	DisallowDraft  bool
 }
 
 // Engine executes exact-head reviews with fail-closed invariants.
@@ -219,7 +221,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	wantCleanRefresh := req.RefreshOnly || (req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh)
 	reviews, issueComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment || wantCleanRefresh)
 	duplicate := err == nil && req.Post != PostNone &&
-		hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes)
+		hasOwnDuplicateForChange(reviews, issueComments, identity, pr.BaseSHA, pr.HeadSHA, req.Post, e.legacyPrefixes)
 	if duplicate && !e.writesReceipt(req, pr) {
 		err = reviewExists(pr.HeadSHA, identity)
 	}
@@ -615,6 +617,13 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	result.Head = headSHA
 	result.Author = prCopy.Author
 
+	if req.RequireOpen && !strings.EqualFold(prCopy.State, "open") {
+		return nil, contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request is not open (state=%q)", prCopy.State))
+	}
+	if req.DisallowDraft && prCopy.Draft {
+		return nil, contract.NewRefusal(contract.RefusalHeadMoved, "pull request is a draft")
+	}
+
 	if req.ExpectedBase != "" && baseSHA != req.ExpectedBase {
 		return nil, contract.NewRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("pull request base %s does not match expected %s", baseSHA, req.ExpectedBase))
 	}
@@ -689,15 +698,22 @@ func (e *Engine) fetchHistory(ctx context.Context, repo string, prNum int, inclu
 	return reviews, comments, nil
 }
 
-func hasOwnDuplicateForHead(reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity, headSHA string, post PostMode, legacyPrefixes []string) bool {
+func bodyMatchesChange(body, baseSHA, headSHA string, legacyPrefixes []string) bool {
+	if recBase, recHead, ok := verdict.ExtractRecordedChange(body, legacyPrefixes...); ok {
+		return strings.EqualFold(recHead, headSHA) && (baseSHA == "" || strings.EqualFold(recBase, baseSHA))
+	}
+	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
+}
+
+func hasOwnDuplicateForChange(reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity, baseSHA, headSHA string, post PostMode, legacyPrefixes []string) bool {
 	for _, r := range reviews {
-		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, legacyPrefixes...) {
+		if strings.EqualFold(r.Author, identity) && bodyMatchesChange(r.Body, baseSHA, headSHA, legacyPrefixes) {
 			return true
 		}
 	}
 	if post == PostComment {
 		for _, c := range comments {
-			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, legacyPrefixes...) {
+			if strings.EqualFold(c.Author, identity) && bodyMatchesChange(c.Body, baseSHA, headSHA, legacyPrefixes) {
 				return true
 			}
 		}
@@ -833,14 +849,11 @@ func (e *Engine) tryCleanRefresh(
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes); err != nil {
-		return nil, err
-	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, true)
 	if err != nil {
 		return nil, err
 	}
-	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, PostReview, e.legacyPrefixes) {
+	if hasOwnDuplicateForChange(curReviews, curComments, identity, pr.BaseSHA, pr.HeadSHA, PostReview, e.legacyPrefixes) {
 		return nil, reviewExists(pr.HeadSHA, identity)
 	}
 	recheck, stillOK := e.evaluateRefreshCandidate(ctx, curReviews, curComments, identity)
@@ -866,7 +879,7 @@ func (e *Engine) tryCleanRefresh(
 		ReviewedHead: cand.reviewedHead,
 		ReviewID:     cand.elig.ReviewID,
 	})
-	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, func() (*contract.PostedReview, error) {
+	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1065,15 +1078,20 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes); err != nil {
-		return nil, err
-	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment)
 	if err != nil {
 		return nil, err
 	}
-	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
+	if hasOwnDuplicateForChange(curReviews, curComments, identity, pr.BaseSHA, pr.HeadSHA, req.Post, e.legacyPrefixes) {
 		return nil, reviewExists(pr.HeadSHA, identity)
+	}
+
+	// A refusal here keeps the receipt completed. Inside publish, where
+	// postAndRecover checks again, it would leave the receipt uncertain.
+	if attempt != nil {
+		if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
+			return nil, err
+		}
 	}
 
 	return e.publish(req, identity, pr.HeadSHA, attempt, v, func() (*contract.PostedReview, error) {
@@ -1083,7 +1101,7 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 
 func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body, ownBody string, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
 	if req.Post == PostComment {
-		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 			return e.forge.PostComment(ctx, forge.PostCommentRequest{
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
@@ -1092,7 +1110,7 @@ func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, 
 		})
 	}
 
-	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1103,7 +1121,7 @@ func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, 
 	})
 }
 
-func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64) error {
+func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64, requireOpen, disallowDraft bool) error {
 	cur, err := e.forge.GetPullRequest(ctx, repo, prNum)
 	if err != nil {
 		return err
@@ -1115,6 +1133,12 @@ func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig
 	headSHA, err := normalizeSHA40(cur.HeadSHA, "pull request head_sha")
 	if err != nil {
 		return err
+	}
+	if requireOpen && !strings.EqualFold(cur.State, "open") {
+		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request is no longer open before posting (state=%q)", cur.State))
+	}
+	if disallowDraft && cur.Draft {
+		return contract.NewRefusal(contract.RefusalHeadMoved, "pull request converted to draft before posting")
 	}
 	if baseSHA != orig.BaseSHA || headSHA != orig.HeadSHA {
 		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request moved from %s..%s to %s..%s before posting", orig.BaseSHA, orig.HeadSHA, baseSHA, headSHA))
@@ -1139,8 +1163,13 @@ func (e *Engine) postAndRecover(
 	ownBody string,
 	changedPaths []string,
 	diffBytes int64,
+	requireOpen bool,
+	disallowDraft bool,
 	doPost func() (*contract.PostedReview, error),
 ) (*contract.PostedReview, error) {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
+		return nil, moveErr
+	}
 	posted, err := doPost()
 	if err == nil {
 		return posted, nil
@@ -1155,7 +1184,7 @@ func (e *Engine) postAndRecover(
 		return nil, err
 	}
 
-	recovered, found, recErr := e.findPostedForHead(ctx, mode, repo, prNum, identity, pr.HeadSHA, ownBody)
+	recovered, found, recErr := e.findPostedForChange(ctx, mode, repo, prNum, identity, pr.BaseSHA, pr.HeadSHA, ownBody)
 	if recErr != nil {
 		return nil, err
 	}
@@ -1168,18 +1197,18 @@ func (e *Engine) postAndRecover(
 	if ref.Code == contract.RefusalForgeInvalidJSON {
 		return nil, err
 	}
-	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes); moveErr != nil {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
 		return nil, moveErr
 	}
 	return doPost()
 }
 
-// findPostedForHead looks for a review of headSHA by identity. When ownBody is
-// not empty, only a review with that body is returned; found with a nil review
-// then means that the head has a review from another run.
-func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo string, prNum int, identity, headSHA, ownBody string) (posted *contract.PostedReview, found bool, err error) {
+// findPostedForChange looks for a review of baseSHA..headSHA by identity. When
+// ownBody is not empty, only a review with that body is returned; found with a
+// nil review then means that the change has a review from another run.
+func (e *Engine) findPostedForChange(ctx context.Context, mode PostMode, repo string, prNum int, identity, baseSHA, headSHA, ownBody string) (posted *contract.PostedReview, found bool, err error) {
 	matches := func(author, body string) bool {
-		if !strings.EqualFold(author, identity) || !verdict.NamesHead(body, headSHA, e.legacyPrefixes...) {
+		if !strings.EqualFold(author, identity) || !bodyMatchesChange(body, baseSHA, headSHA, e.legacyPrefixes) {
 			return false
 		}
 		found = true

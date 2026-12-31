@@ -187,13 +187,13 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
 	started = !streamRes.notStarted
+	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered} // it was paid for too
 	if err != nil {
-		return reviewer.Result{}, err
+		return refused, err
 	}
 
 	parsed, verr := verdict.ParseAndValidate([]byte(streamRes.finalText))
 	if verr != nil {
-		refused := reviewer.Result{Usage: streamRes.usage} // it was paid for too
 		if ref, ok := errors.AsType[*contract.RefusalError](verr); ok {
 			return refused, contract.NewRefusal(ref.Code, redactText(ref.Detail, spec.secrets))
 		}
@@ -219,7 +219,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		model = a.cfg.Model
 	}
 	if verdictContainsConfiguredSecret(&v, model, streamRes.finalText, spec.secrets) {
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
+		return refused, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
 	}
 
 	if scrubbedModel := redactGenericPatterns(model); scrubbedModel != model {
@@ -236,7 +236,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 	}
 	reEncoded, merr := contract.MarshalDeterministicJSON(v)
 	if merr != nil {
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "failed to encode reviewer output")
+		return refused, contract.NewRefusal(contract.RefusalReviewerError, "failed to encode reviewer output")
 	}
 	rawOut := string(reEncoded)
 
@@ -249,6 +249,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		Model:     model,
 		Usage:     usage,
 		FilesRead: filesRead,
+		Answered:  true,
 	}, nil
 }
 

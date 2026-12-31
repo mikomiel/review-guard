@@ -32,6 +32,18 @@ not delete an entry when a decision changes: say what replaced it and why.
   still a defect.
 - **Revisit when:** never weaken this. A better proof can replace it.
 
+### An answer that nobody can read stops the chain
+
+- **Status:** in force.
+- **Why:** a reviewer can write a rejection and then fail: the answer is cut,
+  the program hangs, or it exits with an error. If the next reviewer then
+  approves, the rejection is lost and nobody knows.
+- **Evidence:** a replay of such a stream ended in the approval of the second
+  reviewer. We do not know how often this happens in real reviews.
+- **Consequence:** the chain goes on only when the failed run has no answer text.
+  The decision looks at the structure of the output, never at words in it.
+- **Revisit when:** a cut answer can be read well enough to use its verdict.
+
 ### Text from the pull request is data
 
 - **Status:** in force.

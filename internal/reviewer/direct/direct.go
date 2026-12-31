@@ -147,6 +147,10 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		}
 		called = true
 		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
+		usage.InputTokens += comp.Usage.InputTokens
+		usage.OutputTokens += comp.Usage.OutputTokens
+		usage.CacheReadTokens += comp.Usage.CacheReadTokens
+		usage.CacheWriteTokens += comp.Usage.CacheWriteTokens
 		if cerr != nil {
 			if _, ok := errors.AsType[notRunError](cerr); ok && turn == 0 {
 				called = false
@@ -154,7 +158,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
-			return reviewer.Result{}, cerr
+			return reviewer.Result{Answered: strings.TrimSpace(comp.Text) != ""}, cerr
 		}
 		if req.OnProgress != nil {
 			req.OnProgress()
@@ -162,10 +166,6 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if comp.Model != "" {
 			modelUsed = comp.Model
 		}
-		usage.InputTokens += comp.Usage.InputTokens
-		usage.OutputTokens += comp.Usage.OutputTokens
-		usage.CacheReadTokens += comp.Usage.CacheReadTokens
-		usage.CacheWriteTokens += comp.Usage.CacheWriteTokens
 
 		messages = append(messages, Message{
 			Role:      "assistant",
@@ -207,6 +207,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 				Model:     modelUsed,
 				Usage:     usage,
 				FilesRead: filesRead,
+				Answered:  true,
 			}, nil
 		}
 

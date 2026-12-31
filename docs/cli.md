@@ -280,7 +280,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `IDENTITY_IS_AUTHOR` | Authenticated reviewer identity matches the pull request author (checked in `verify`, initial `verify_pr`, and inside the posting lock). |
 | `FORK_HEAD` | Pull request comes from a fork while `allow_fork_reviews` is `false`. |
 | `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |
-| `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this head SHA, or clean refresh did not return `APPROVED`. |
+| `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this base and head SHA, or clean refresh did not return `APPROVED`. |
 | `RECEIPT_BUSY` | Another process runs this exact review now. No model call was made. Wait for it, then run again. |
 | `RECEIPT_BLOCKED` | The receipt permits no automatic step: both attempts failed or were interrupted, the failure cannot be retried, or the forge no longer shows a review that was posted. The detail names the file in `state.dir`; remove it to permit a new review. |
 | `PUBLICATION_UNCERTAIN` | An earlier run may have posted this review, and the forge history could not be read to prove it. Nothing was posted. Run again when the forge answers. |
@@ -300,13 +300,15 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 
 ### Reviewer Execution (8)
 
+"Retryable" means that a fallback chain goes on to its next reviewer. It does not go on when the model already wrote answer text, because that text can be a rejection. See [architecture](architecture.md) for what counts as answer text.
+
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
 | `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, its binary was not found, its `api_key_env` variable is not set, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
 | `REVIEWER_NOT_STARTED` | CLI reviewer did not start, or ended without a usable result (no output, no reported token usage, or no final message). *(Retryable for fallback.)* |
-| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
+| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`, or a CLI message with one of these stop reasons). *(Retryable for fallback only when the cut turn has no answer text.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |

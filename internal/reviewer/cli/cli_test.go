@@ -192,6 +192,16 @@ func runHelperProcess(mode string, args []string) {
 	case "empty":
 		os.Exit(0)
 
+	case "replay": // <stdout text> ok|fail|hang
+		_, _ = os.Stdout.WriteString(args[0])
+		if args[1] == "hang" {
+			time.Sleep(10 * time.Second)
+		}
+		if args[1] == "fail" {
+			os.Exit(3)
+		}
+		os.Exit(0)
+
 	case "ndjson-stream":
 		_, _ = os.Stdout.WriteString(`{"type":"system","subtype":"init"}` + "\n")
 		_, _ = os.Stdout.WriteString(`{"type":"session_start"}` + "\n")

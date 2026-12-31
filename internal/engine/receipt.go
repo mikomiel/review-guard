@@ -14,7 +14,6 @@ import (
 	"github.com/mikomiel/review-guard/internal/receipt/privfile"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/stoprule"
-	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 // streakTries bounds how often a streak commit is decided again after another
@@ -37,10 +36,10 @@ func (e *Engine) usesStopRule(req RunRequest) bool {
 // change the review besides the commits, so that a stored result is reused only
 // for the same question.
 func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.PullRequest, reviews []forge.ReviewRecord) (receipt.Identity, error) {
-	// A posted review of this head must not change the identity of the run that
-	// posted it, so only reviews of other heads count as earlier.
+	// A posted review of this change must not change the identity of the run that
+	// posted it, so only reviews of other changes count as earlier.
 	earlier := slices.DeleteFunc(slices.Clone(reviews), func(r forge.ReviewRecord) bool {
-		return verdict.NamesHead(r.Body, pr.HeadSHA, e.legacyPrefixes...)
+		return bodyMatchesChange(r.Body, pr.BaseSHA, pr.HeadSHA, e.legacyPrefixes)
 	})
 	sinceHead, earlierReview := e.resolveSinceHead(req.SinceHead, earlier, identity)
 	route := e.reviewerName
@@ -103,7 +102,7 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 	var posted *contract.PostedReview
 	switch s.State {
 	case receipt.StatePublicationUncertain:
-		p, found, err := e.findPostedForHead(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Head, reviewBody(id.Base, id.Head, s.Receipt.Result))
+		p, found, err := e.findPostedForChange(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Base, id.Head, reviewBody(id.Base, id.Head, s.Receipt.Result))
 		if err != nil {
 			return false, contract.WrapRefusal(contract.RefusalPublicationUncertain, "an earlier run may have posted this review, and the forge history cannot prove it", err)
 		}

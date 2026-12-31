@@ -251,6 +251,7 @@ func TestOnlyFailuresWithoutModelCallAreFree(t *testing.T) {
 	down := contract.NewRefusal(contract.RefusalReviewerUnavailable, "synthetic")
 	free := stepReviewer(func() (reviewer.Result, error) { return reviewer.Result{NoModelCall: true}, down })
 	paid := stepReviewer(func() (reviewer.Result, error) { return reviewer.Result{}, down })
+	answered := stepReviewer(func() (reviewer.Result, error) { return reviewer.Result{Answered: true}, down })
 	works := stepReviewer(func() (reviewer.Result, error) { return approveResult(), nil })
 
 	for name, tc := range map[string]struct {
@@ -264,6 +265,7 @@ func TestOnlyFailuresWithoutModelCallAreFree(t *testing.T) {
 		"paid then free":   {[]stepReviewer{paid, free}, true},
 		"free then paid":   {[]stepReviewer{free, paid}, true},
 		"paid not built":   {[]stepReviewer{paid, nil}, true},
+		"answered":         {[]stepReviewer{answered, works}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, approveResult())
@@ -453,6 +455,37 @@ func TestOwnReviewIsFoundAfterForgeChanges(t *testing.T) {
 	}
 }
 
+// One head on two bases is two changes: neither a review nor a receipt of one
+// blocks the other or passes for it.
+func TestSameHeadOnAnotherBaseIsAnotherReview(t *testing.T) {
+	h := newHarness(t, approveResult())
+	h.req.NoCleanRefresh = true
+	if _, _, crashed := h.run(func(f *landingForge) { f.beforePost = func() { panic(crash{}) } }); !crashed {
+		t.Fatal("run did not crash")
+	}
+	h.wantState(receipt.StatePublicationUncertain)
+
+	h.forge.pr.BaseSHA = testOldBaseSHA
+	if res, err, _ := h.run(); err != nil || !res.OK || res.Base != testOldBaseSHA {
+		t.Fatalf("review on another base = %+v, %v", res, err)
+	}
+	h.want(2, 1)
+
+	// The other review proves nothing about the stored one, which is posted now.
+	h.forge.pr.BaseSHA = testBaseSHA
+	if res, err, _ := h.run(); err != nil || !res.OK || res.Posted == nil || res.Base != testBaseSHA {
+		t.Fatalf("resumed review = %+v, %v", res, err)
+	}
+	h.want(2, 2)
+
+	for _, base := range []string{testBaseSHA, testOldBaseSHA} {
+		h.forge.pr.BaseSHA = base
+		_, err, _ := h.run()
+		assertRefusal(t, err, contract.RefusalReviewExists)
+	}
+	h.want(2, 2)
+}
+
 func TestHeadMovedBeforePostKeepsResult(t *testing.T) {
 	h := newHarness(t, approveResult())
 	moved := *h.forge.pr
@@ -535,6 +568,10 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 		"body":              func(in *input) { in.pr.Body = "other" },
 		"earlier review": func(in *input) {
 			in.reviews = []forge.ReviewRecord{{ID: 1, Author: testIdentity, State: "CHANGES_REQUESTED", Body: framed(testOldHeadSHA)}}
+		},
+		"earlier review of this head on another base": func(in *input) {
+			body := strings.ReplaceAll(framed(testHeadSHA), testBaseSHA, testOldBaseSHA)
+			in.reviews = []forge.ReviewRecord{{ID: 1, Author: testIdentity, State: "CHANGES_REQUESTED", Body: body}}
 		},
 		"model": func(in *input) {
 			in.opts.Router = router(func(c *config.Config) { c.Reviewers["primary"] = config.ReviewerConfig{Kind: "direct", Model: "m-2"} })

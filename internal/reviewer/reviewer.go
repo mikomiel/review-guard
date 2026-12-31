@@ -38,4 +38,7 @@ type Result struct {
 	// NoModelCall is set only together with an error, and only when the backend
 	// can prove that no model was called.
 	NoModelCall bool
+	// Answered reports, also next to an error, that the model wrote answer text.
+	// That text can be a rejection, so no other reviewer may replace it.
+	Answered bool
 }

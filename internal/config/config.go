@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -25,28 +27,39 @@ const (
 	// MaxConfigBytes bounds the size of a TOML configuration file (1 MiB).
 	MaxConfigBytes = 1 << 20
 
-	defaultGitHubAPIBaseURL  = "https://api.github.com"
-	defaultGitHubRemoteBase  = "https://github.com"
-	defaultDirectMaxTurns    = 20
-	maxDirectTurns           = 100
-	maxReviewerTokens        = 1_000_000
-	defaultMaxDiffBytes      = int64(2 << 20)
-	defaultOrdinaryDiffBytes = int64(512 << 10)
-	defaultOrdinaryMaxFiles  = 25
-	defaultStage1Rejection   = "final"
-	defaultBudgetSeconds     = 600
-	defaultStepTimeoutSec    = 300
-	defaultFallbackMarginSec = 60
-	defaultTimeoutSeconds    = 300
-	defaultFirstProgressSec  = 180
-	defaultIdleTimeoutSec    = 120
-	defaultClassifierThresh  = 0.5
-	defaultClassifierChars   = 16384
-	defaultClassifierTimeout = 10
-	defaultMaxReviewsPerPass = 5
-	defaultMaxRetriesPerHead = 2
-	defaultPollIntervalSec   = 60
-	maxTriggerLabelLen       = 50
+	defaultGitHubAPIBaseURL       = "https://api.github.com"
+	defaultGitHubRemoteBase       = "https://github.com"
+	defaultDirectMaxTurns         = 20
+	maxDirectTurns                = 100
+	maxReviewerTokens             = 1_000_000
+	defaultMaxDiffBytes           = int64(2 << 20)
+	defaultOrdinaryDiffBytes      = int64(512 << 10)
+	defaultOrdinaryMaxFiles       = 25
+	defaultStage1Rejection        = "final"
+	defaultBudgetSeconds          = 600
+	defaultStepTimeoutSec         = 300
+	defaultFallbackMarginSec      = 60
+	defaultTimeoutSeconds         = 300
+	defaultFirstProgressSec       = 180
+	defaultIdleTimeoutSec         = 120
+	defaultClassifierThresh       = 0.5
+	defaultClassifierChars        = 16384
+	defaultClassifierTimeout      = 10
+	defaultMaxReviewsPerPass      = 5
+	defaultMaxRetriesPerHead      = 2
+	defaultPollIntervalSec        = 60
+	maxTriggerLabelLen            = 50
+	maxPollRepositories           = 25
+	defaultWebhookListenAddr      = "127.0.0.1:8080"
+	defaultWebhookMaxConcurrent   = 2
+	maxWebhookMaxConcurrent       = 64
+	defaultWebhookMaxBodyBytes    = int64(1 << 20)
+	minWebhookMaxBodyBytes        = int64(1024)
+	maxWebhookMaxBodyBytes        = int64(10 << 20)
+	defaultWebhookDedupMaxEntries = 4096
+	minWebhookDedupMaxEntries     = 64
+	maxWebhookDedupMaxEntries     = 100000
+	maxCommandPrefixLen           = 64
 )
 
 var (
@@ -249,6 +262,11 @@ type TriggersConfig struct {
 	AutoRefreshApproved bool     `toml:"auto_refresh_approved"`
 	RemoveLabelOnPost   bool     `toml:"remove_label_on_post"`
 	PollIntervalSeconds *int     `toml:"poll_interval_seconds"`
+	ListenAddr          string   `toml:"listen_addr"`
+	MaxConcurrent       *int     `toml:"max_concurrent"`
+	WebhookMaxBodyBytes *int64   `toml:"webhook_max_body_bytes"`
+	DedupMaxEntries     *int     `toml:"dedup_max_entries"`
+	CommandPrefix       string   `toml:"command_prefix"`
 }
 
 // LoadFile reads a bounded TOML config file, parses and validates it, and
@@ -863,6 +881,9 @@ func (t *TriggersConfig) validate() error {
 			return err
 		}
 	}
+	if len(t.Repositories) > maxPollRepositories {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.repositories exceeds maximum of %d", maxPollRepositories))
+	}
 	seenRepos := make(map[string]bool, len(t.Repositories))
 	for i, repo := range t.Repositories {
 		field := fmt.Sprintf("triggers.repositories[%d]", i)
@@ -914,6 +935,76 @@ func (t *TriggersConfig) validate() error {
 		t.PollIntervalSeconds = &v
 	} else if err := requirePositiveIntIfSet(t.PollIntervalSeconds, "triggers.poll_interval_seconds"); err != nil {
 		return err
+	}
+	if t.ListenAddr == "" {
+		t.ListenAddr = defaultWebhookListenAddr
+	} else if err := validateListenAddr(t.ListenAddr, "triggers.listen_addr"); err != nil {
+		return err
+	}
+	if t.MaxConcurrent == nil {
+		v := defaultWebhookMaxConcurrent
+		t.MaxConcurrent = &v
+	} else if *t.MaxConcurrent < 1 || *t.MaxConcurrent > maxWebhookMaxConcurrent {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.max_concurrent must be between 1 and %d", maxWebhookMaxConcurrent))
+	}
+	if t.WebhookMaxBodyBytes == nil {
+		v := defaultWebhookMaxBodyBytes
+		t.WebhookMaxBodyBytes = &v
+	} else if *t.WebhookMaxBodyBytes < minWebhookMaxBodyBytes || *t.WebhookMaxBodyBytes > maxWebhookMaxBodyBytes {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.webhook_max_body_bytes must be between %d and %d", minWebhookMaxBodyBytes, maxWebhookMaxBodyBytes))
+	}
+	if t.DedupMaxEntries == nil {
+		v := defaultWebhookDedupMaxEntries
+		t.DedupMaxEntries = &v
+	} else if *t.DedupMaxEntries < minWebhookDedupMaxEntries || *t.DedupMaxEntries > maxWebhookDedupMaxEntries {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.dedup_max_entries must be between %d and %d", minWebhookDedupMaxEntries, maxWebhookDedupMaxEntries))
+	}
+	if t.CommandPrefix != "" {
+		if err := validateCommandPrefix(t.CommandPrefix, "triggers.command_prefix"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateListenAddr(addr, field string) error {
+	if strings.TrimSpace(addr) != addr {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not have surrounding whitespace", field))
+	}
+	for i := range len(addr) {
+		c := addr[i]
+		if c < 0x20 || c == 0x7f {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not contain control characters", field))
+		}
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return contract.WrapRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must be a valid host:port", field), err)
+	}
+	if len(portStr) == 0 {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s port must be between 1 and 65535", field))
+	}
+	for i := range len(portStr) {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s port must be between 1 and 65535", field))
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s port must be between 1 and 65535", field))
+	}
+	return nil
+}
+
+func validateCommandPrefix(prefix, field string) error {
+	if len(prefix) < 2 || len(prefix) > maxCommandPrefixLen || !strings.HasPrefix(prefix, "/") {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must start with '/' and be 2-%d characters", field, maxCommandPrefixLen))
+	}
+	for i := range len(prefix) {
+		c := prefix[i]
+		if c <= 0x20 || c == 0x7f {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not contain whitespace or control characters", field))
+		}
 	}
 	return nil
 }
