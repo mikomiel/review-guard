@@ -70,9 +70,11 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 // returns a validated structured verdict with accumulated usage and files read.
 func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
 	var usage contract.Usage
+	rejected := false // a complete rejection together with a tool call
 	defer func() {
 		if err != nil {
 			res.Usage = usage // a refused run was paid for too
+			res.Answered = res.Answered || rejected
 		}
 		err = scrubRefusal(err, r.apiKey)
 	}()
@@ -161,6 +163,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			modelUsed = comp.Model
 		}
 
+		rejected = rejected || verdict.IsRejection(comp.Text)
 		messages = append(messages, Message{
 			Role:      "assistant",
 			Text:      comp.Text,
