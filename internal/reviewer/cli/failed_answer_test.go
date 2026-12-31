@@ -36,6 +36,10 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		piTool   = `{"type":"tool_execution_start","toolCallId":"r","toolName":"read","args":{"path":"a.go"}}`
 		piCut    = `{"type":"message_end","message":{"role":"assistant","stopReason":"length",` + usage + `,"content":`
 
+		both     = `[{"type":"text","text":"I read."},{"type":"toolCall","id":"r","name":"read"}]`
+		piBoth   = `{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":` + both + `}}`
+		piUpdate = `{"type":"message_update","message":{"role":"assistant","usage":{"input":0,"input_tokens":0,"output_tokens":0},"content":`
+
 		claudeText  = `{"type":"assistant","message":{"role":"assistant",` + usage + `,"content":` + answer + `}}`
 		claudeRead  = `{"type":"assistant","message":{"role":"assistant",` + usage + `,"content":[{"type":"text","text":"I read."},{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"a.go"}}]}}`
 		claudeDone  = `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"r"}]}}`
@@ -71,6 +75,11 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		"schema answer, then a hang":  {"claude", []string{claudeSchema, claudeDone}, "hang", contract.RefusalReviewerStalled, false, 7},
 		"usage once per message":      {"claude", []string{claudeThink, claudeCall, claudeDone, claudeThink2}, "hang", contract.RefusalReviewerStalled, true, 14},
 		"codex answer, zero usage":    {"codex", []string{codexText, codexZero}, "ok", contract.RefusalReviewerNotStarted, false, 0},
+		"one message, then an error":  {"claude", []string{claudeRead, claudeError}, "fail", contract.RefusalReviewerError, true, 7},
+		"one message, then a hang":    {"pi", []string{piUpdate + both + `}}`, piBoth}, "hang", contract.RefusalReviewerStalled, true, 0},
+		"cut text before a call":      {"pi", []string{piCut + both + `}}`}, "ok", contract.RefusalReviewerTruncated, false, 7},
+		"partial, zero usage, hang":   {"pi", []string{piUpdate + answer + `}}`}, "hang", contract.RefusalReviewerStalled, false, 0},
+		"partial, zero usage, end":    {"pi", []string{piUpdate + answer + `}}`}, "ok", contract.RefusalReviewerNotStarted, false, 0},
 		"partial message, then hang":  {"pi", []string{`{"type":"message_update","message":{"role":"assistant","content":` + answer + `}}`}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"codex text, then a hang":     {"codex", []string{codexText}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"codex tool, then a hang":     {"codex", []string{codexText, codexTool}, "hang", contract.RefusalReviewerStalled, true, 0},

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -508,11 +509,13 @@ func buildFileRead(args map[string]any) (contract.FileRead, bool) {
 func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) error {
 	switch lowerType {
 	case "assistant", "message_update":
-		// A message with a usage of zero tokens is an error text of the CLI itself.
-		if msg, ok := ev["message"].(map[string]any); ok && strings.TrimSpace(extractContentText(msg["content"])) != "" {
+		if msg, ok := ev["message"].(map[string]any); ok && hasAnswerText(msg["content"], firstString(msg, "stopReason", "stop_reason")) {
+			// Only claude sends "assistant" events. With a usage of zero tokens
+			// the text is a notice of the CLI itself. The partial messages of pi
+			// can have zero tokens too, but the model wrote them.
 			var used contract.Usage
 			var saw bool
-			if u, ok := msg["usage"].(map[string]any); ok {
+			if u, ok := msg["usage"].(map[string]any); ok && lowerType == "assistant" {
 				addUsageMap(u, &used, &saw)
 			}
 			if !saw || used != (contract.Usage{}) {
@@ -537,7 +540,10 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 					stopReason = strings.ToLower(firstString(ev, "stopReason", "stop_reason"))
 				}
 				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-					out.noteAssistantText(s)
+					out.lastAssistantText = s
+				}
+				if hasAnswerText(msg["content"], stopReason) {
+					out.answered = true
 				}
 				switch stopReason {
 				case "error":
@@ -644,6 +650,30 @@ func extractContentText(raw any) string {
 	default:
 		return ""
 	}
+}
+
+// hasAnswerText reports whether a message has text with no tool call after it.
+// In a message that was cut, any text counts.
+func hasAnswerText(content any, stopReason string) bool {
+	blocks, ok := content.([]any)
+	if !ok {
+		return strings.TrimSpace(extractContentText(content)) != ""
+	}
+	switch strings.ToLower(stopReason) {
+	case "length", "max_tokens", "error":
+		return strings.TrimSpace(extractContentText(content)) != ""
+	}
+	for _, elem := range slices.Backward(blocks) {
+		block, _ := elem.(map[string]any)
+		switch bType, _ := block["type"].(string); bType {
+		case "tool_use", "toolCall", "tool_call":
+			return false
+		}
+		if extractContentText([]any{elem}) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func firstString(m map[string]any, keys ...string) string {
