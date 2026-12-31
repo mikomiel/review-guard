@@ -276,13 +276,15 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 
 ### Reviewer Execution (8)
 
+"Retryable" means that a fallback chain goes on to its next reviewer. It does not go on when the model already wrote answer text, because that text can be a rejection. See [architecture](architecture.md) for what counts as answer text.
+
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
 | `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
 | `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
-| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
+| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`, or a CLI message with one of these stop reasons). *(Retryable for fallback only when the cut turn has no answer text.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |

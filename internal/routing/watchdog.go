@@ -172,10 +172,10 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 		}
 		if cause := context.Cause(runCtx); cause != nil {
 			if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
-				return reviewer.Result{}, ref
+				return out.res, ref
 			}
 			if ctx.Err() != nil {
-				return reviewer.Result{}, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
+				return out.res, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
 			}
 		}
 		return out.res, out.err
@@ -184,18 +184,19 @@ func RunWithWatchdog(ctx context.Context, rev reviewer.Reviewer, req reviewer.Re
 		wg.Wait()
 		graceTimer := time.NewTimer(grace)
 		defer graceTimer.Stop()
+		var out outcome // keeps the usage and Answered of the cancelled run
 		select {
-		case <-done:
+		case out = <-done:
 		case <-graceTimer.C:
 		}
 		if cause := context.Cause(runCtx); cause != nil {
 			if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
-				return reviewer.Result{}, ref
+				return out.res, ref
 			}
 		}
 		if ctx.Err() != nil {
-			return reviewer.Result{}, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
+			return out.res, contract.WrapRefusal(contract.RefusalCancelled, "reviewer run cancelled", ctx.Err())
 		}
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "reviewer run cancelled")
+		return out.res, contract.NewRefusal(contract.RefusalCancelled, "reviewer run cancelled")
 	}
 }
