@@ -20,9 +20,9 @@ Defaults and bounds enforced by `internal/config`:
 | --- | --- | --- |
 | `repositories` | required | Allowlist of `OWNER/NAME` repos (max `25`). Empty fails closed in `serve` and `poll`. |
 | `label` | `""` | Label triggering reviews on `pull_request` `labeled` events and polling. |
-| `allowed_requesters` | `[]` | Required actor allowlist; empty fails closed (`403` on webhooks). |
+| `allowed_requesters` | `[]` | Required actor allowlist for LLM-triggered reviews (`labeled`, `issue_comment`, and labeled `synchronize`/`reopened`/`ready_for_review` when `auto_refresh_approved = false`). Empty or unauthorized actors fail closed (`403` on webhooks, `refused` in poller). |
 | `allow_drafts` | `false` | Skip draft PRs unless `true`. |
-| `auto_refresh_approved` | `false` | Attempt zero-LLM clean-refresh approval before running a reviewer. |
+| `auto_refresh_approved` | `false` | When `true`, `synchronize`/`reopened`/`ready_for_review` webhooks (including unlabeled PRs or unauthorized senders) and unlabeled polled PRs attempt zero-LLM clean-refresh verification without invoking a reviewer; posting still requires a standing approval, zero external vetoes, and verified Git DAG/diff-tree proof. |
 | `remove_label_on_post` | `false` | Remove the trigger label after a posted review succeeds (`issues: write`). |
 | `max_reviews_per_pass` | `5` | Poller cap per pass (positive integer). |
 | `max_retries_per_head` | `2` | In-memory poller retry cap per head SHA (positive integer; resets on `--once` ticks). |
@@ -103,9 +103,17 @@ gh attestation verify oci://ghcr.io/mikomiel/review-guard:X.Y.Z \
   cache.
 - **Fail-closed allowlists:** empty `repositories` refuses at `serve` startup
   (`CONFIG_INVALID`); unconfigured repositories return
-  `200 {"status":"ignored","reason":"repository not configured"}`; empty or
-  unauthorized `allowed_requesters` returns `403`. `issue_comment` triggers
-  never trust comment text for commit SHAs or refs.
+  `200 {"status":"ignored","reason":"repository not configured"}`. LLM-triggered
+  reviews (`labeled`, `issue_comment`, and labeled
+  `synchronize`/`reopened`/`ready_for_review` when
+  `auto_refresh_approved = false`) fail closed with `403` when
+  `allowed_requesters` is empty or omits the sender. When
+  `auto_refresh_approved = true`, `synchronize`/`reopened`/`ready_for_review`
+  webhooks (and unlabeled polled PRs) bypass `allowed_requesters` **only** for
+  zero-LLM clean-refresh verification (never invoking a reviewer, and still
+  gated by a standing approval, zero external vetoes, and verified Git
+  DAG/diff-tree proof). `issue_comment` triggers never trust comment text for
+  commit SHAs or refs.
 - **Per-PR serialization:** `synchronize` cancels stale queued/active jobs for
   older heads; `closed` cancels in-flight work even when worker slots are full;
   duplicate deliveries are rejected via the bounded FIFO cache.
