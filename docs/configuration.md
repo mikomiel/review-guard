@@ -46,6 +46,18 @@ The file holds one complete profile with the same keys as
 [`default.toml`](../internal/prompt/default.toml): `name`, `role`, `rubric`,
 and `phases.review.procedure`. Copy that file and edit it. Nothing is merged
 with the built-in texts, so a missing or empty text is `CONFIG_INVALID`.
+Two more phases are optional:
+
+| Table | Used for |
+| --- | --- |
+| `[phases.review]` | The first review of a pull request. Required. |
+| `[phases.re_review]` | A review when an earlier head or an open change request of the reviewer is known. |
+| `[phases.pre_review]` | The local `pre-review` command, which is **planned**. The text is checked and is part of the digest, but no prompt uses it yet. |
+
+Each phase holds its own `procedure`. A phase that is left out uses the text of
+`[phases.review]` from the same file. A phase that is present must hold a text.
+The role and the rubric are shared, so every phase judges by the same rules.
+
 The name must match `^[a-z0-9][a-z0-9._-]{0,63}$`, because results show it.
 
 The file must be a regular file (not a symlink) of at most 64 KiB, without

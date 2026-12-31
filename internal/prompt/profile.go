@@ -16,20 +16,36 @@ import (
 // Profile holds the changeable texts of the review prompt. The security notice,
 // fences, output format and consistency rules are deliberately not part of it.
 type Profile struct {
+	Name   string
+	Role   string
+	Rubric string
+	Phases Phases
+}
+
+// Phases holds the texts that differ between review phases. The role and the
+// rubric are shared, so no phase judges by other rules.
+type Phases struct {
+	PreReview ReviewPhase
+	Review    ReviewPhase
+	ReReview  ReviewPhase
+}
+
+// ReviewPhase holds the texts of one review phase.
+type ReviewPhase struct {
+	Procedure string `toml:"procedure"`
+}
+
+// profileFile is the file form of Profile. A nil phase was left out, which is
+// different from a phase with an empty text.
+type profileFile struct {
 	Name   string `toml:"name"`
 	Role   string `toml:"role"`
 	Rubric string `toml:"rubric"`
-	Phases Phases `toml:"phases"`
-}
-
-// Phases holds the texts that differ between review phases.
-type Phases struct {
-	Review ReviewPhase `toml:"review"`
-}
-
-// ReviewPhase holds the texts of the review phase.
-type ReviewPhase struct {
-	Procedure string `toml:"procedure"`
+	Phases struct {
+		PreReview *ReviewPhase `toml:"pre_review"`
+		Review    ReviewPhase  `toml:"review"`
+		ReReview  *ReviewPhase `toml:"re_review"`
+	} `toml:"phases"`
 }
 
 //go:embed default.toml
@@ -69,7 +85,10 @@ func (p Profile) Resolve() (Profile, error) {
 // Digest identifies the name and texts, independent of the file layout.
 func (p Profile) Digest() string {
 	h := sha256.New()
-	for _, text := range []string{p.Name, p.Role, p.Rubric, p.Phases.Review.Procedure} {
+	for _, text := range []string{
+		p.Name, p.Role, p.Rubric,
+		p.Phases.PreReview.Procedure, p.Phases.Review.Procedure, p.Phases.ReReview.Procedure,
+	} {
 		// The length prefix keeps the boundaries between texts unambiguous.
 		_, _ = fmt.Fprintf(h, "%d:%s", len(text), text)
 	}
@@ -82,9 +101,18 @@ func (p Profile) Info() *contract.PromptInfo {
 }
 
 func parseProfile(data []byte) (Profile, error) {
-	var p Profile
-	if err := config.DecodeStrict(data, &p, "prompt profile"); err != nil {
+	var f profileFile
+	if err := config.DecodeStrict(data, &f, "prompt profile"); err != nil {
 		return Profile{}, contract.WrapRefusal(contract.RefusalConfigInvalid, "parse prompt profile", err)
+	}
+	p := Profile{Name: f.Name, Role: f.Role, Rubric: f.Rubric, Phases: Phases{
+		PreReview: f.Phases.Review, Review: f.Phases.Review, ReReview: f.Phases.Review,
+	}}
+	if f.Phases.PreReview != nil {
+		p.Phases.PreReview = *f.Phases.PreReview
+	}
+	if f.Phases.ReReview != nil {
+		p.Phases.ReReview = *f.Phases.ReReview
 	}
 
 	for _, f := range []struct {
@@ -95,6 +123,8 @@ func parseProfile(data []byte) (Profile, error) {
 		{"role", &p.Role},
 		{"rubric", &p.Rubric},
 		{"phases.review.procedure", &p.Phases.Review.Procedure},
+		{"phases.pre_review.procedure", &p.Phases.PreReview.Procedure},
+		{"phases.re_review.procedure", &p.Phases.ReReview.Procedure},
 	} {
 		if err := checkProfileText(*f.text); err != nil {
 			return Profile{}, contract.NewRefusal(
