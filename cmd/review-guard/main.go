@@ -74,6 +74,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runConfig(ctx, rest[1:], stdout, stderr)
 	case "doctor":
 		return runDoctor(ctx, rest[1:], stdout, stderr)
+	case "eval":
+		return runEval(ctx, rest[1:], stdout, stderr)
 	case "init-app":
 		return runInitApp(ctx, rest[1:], stdout, stderr)
 	case "mcp":
@@ -108,6 +110,7 @@ func writeUsage(w io.Writer) error {
 			"Commands:\n"+
 			"  config init    Write a starter TOML configuration\n"+
 			"  doctor         Validate configuration, local git, and optional forge probe\n"+
+			"  eval           Score reviewers on your own cases\n"+
 			"  init-app       Generate a least-privilege GitHub App Manifest\n"+
 			"  mcp            Run the stdio MCP server\n"+
 			"  review         Run an exact-head pull request review\n"+
