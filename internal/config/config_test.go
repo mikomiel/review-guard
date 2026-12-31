@@ -192,6 +192,8 @@ enabled = true
 base_url = "https://forge.example.test"
 identity = "review-bot"
 token_env = "FORGEJO_TOKEN"
+local_bare_repo_root = '` + filepath.Dir(absBin) + `'
+private_path_globs = ["secrets/**", "*.env"]
 
 [reviewers.pi_rev]
 kind = "pi"
@@ -592,6 +594,31 @@ binary = "./bin/reviewer"
 		{
 			name: "forgejo both token sources",
 			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\ntoken_file = '/var/lib/review-guard/tok'\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "forgejo relative local_bare_repo_root",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\nlocal_bare_repo_root = \"repos/bare\"\n",
+			want: contract.RefusalAppConfigUnsafe,
+		},
+		{
+			name: "forgejo parent traversal local_bare_repo_root",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\nlocal_bare_repo_root = '/var/lib/../repos'\n",
+			want: contract.RefusalAppConfigUnsafe,
+		},
+		{
+			name: "forgejo unclean local_bare_repo_root",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\nlocal_bare_repo_root = '" + filepath.Join(t.TempDir(), "bare") + string(filepath.Separator) + "'\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "forgejo empty private_path_glob",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\nprivate_path_globs = [\"  \"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "forgejo NUL private_path_glob",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\nprivate_path_globs = [\"bad\\u0000glob\"]\n",
 			want: contract.RefusalConfigInvalid,
 		},
 		{

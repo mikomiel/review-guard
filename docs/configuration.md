@@ -38,7 +38,7 @@
 | Section | Status |
 | --- | --- |
 | `[forge.github]` | **Implemented (M1)** |
-| `[forge.forgejo]` | Schema validated now; Forgejo adapter **planned for M4** |
+| `[forge.forgejo]` | Adapter package **implemented (M4.1)**; CLI wiring pending |
 | `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
 | `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
@@ -65,10 +65,10 @@ field is set.
 | `api_base_url` | `"https://api.github.com"` | `https://` or loopback `http://`. |
 | `git_remote_base` | `"https://github.com"` | `https://` or loopback `http://`. |
 
-## `[forge.forgejo]` *(adapter planned for M4)*
+## `[forge.forgejo]` *(adapter package implemented in M4.1; CLI wiring pending)*
 
-Schema validation runs when enabled (or when any Forgejo field is set with
-`enabled` omitted):
+Enabled when `enabled = true`, or when `enabled` is omitted and any Forgejo
+field is set:
 
 | Key | Rules |
 | --- | --- |
@@ -76,7 +76,9 @@ Schema validation runs when enabled (or when any Forgejo field is set with
 | `base_url` | Required. `https://` or loopback `http://`. |
 | `identity` | Required. Matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(\[bot\])?$`. |
 | `token_env` | Exactly one of `token_env` or `token_file`. Env var name, no inline key material. |
-| `token_file` | Absolute path without `..`; private file checks apply at runtime. |
+| `token_file` | Absolute path without `..`; subject to the platform-specific private file checks documented under **Private file checks (`LoadFile`)** above. |
+| `local_bare_repo_root` | Optional clean absolute path without `..`. Symlinks escaping this root and non-bare repositories are rejected; reads are strictly read-only with isolated Git env/args. Required for SHA-addressed `CompareDiff`, clean-refresh proofs, and filtered tarballs. |
+| `private_path_globs` | Optional non-empty glob list without NUL bytes. Matching paths are excluded before diffing, tree materialization, and tarball streaming. Setting `private_path_globs` without `local_bare_repo_root` fails closed on `DownloadTarball` (`CONFIG_INVALID`). |
 
 ## `[reviewers.<name>]`
 
