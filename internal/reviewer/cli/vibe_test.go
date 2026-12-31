@@ -142,7 +142,7 @@ func TestVibeRefusals(t *testing.T) {
 		"discarded, then failure":  {[]string{vibeText(vibeApprove, "discarded")}, down, 2, contract.RefusalReviewerError, "down", false, 7},
 		"deadline":                 {[]string{vibeReasoning}, failed("deadline", ""), 3, contract.RefusalReviewerTimeout, "", false, 7},
 		"length":                   {[]string{answer}, failed("length", ""), 3, contract.RefusalReviewerTruncated, "", true, 7},
-		"turn limit":               {[]string{vibeReasoning}, failed("turn_limit", ""), 3, contract.RefusalReviewerError, "turn_limit", false, 7},
+		"turn limit":               {[]string{vibeReasoning}, failed("turn_limit", ""), 3, contract.RefusalReviewerTimeout, "max_turns", false, 7},
 		"other outcome, status 0":  {[]string{answer}, failed("refusal", ""), 0, contract.RefusalReviewerMalformed, "refusal", true, 7},
 		"no export":                {[]string{answer}, "", 0, contract.RefusalReviewerMalformed, "export.json", true, 0},
 		"no export, status 5":      {[]string{answer}, "", 5, contract.RefusalReviewerError, "status 5", true, 0},

@@ -207,6 +207,8 @@ func (v vibeRun) finish(out *streamResult, exitErr error, secrets []string) erro
 		return nil
 	case "deadline":
 		return contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer reached its time limit")
+	case "turn_limit":
+		return contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer reached max_turns")
 	case "length":
 		return contract.NewRefusal(contract.RefusalReviewerTruncated, "CLI reviewer answer was truncated")
 	}
