@@ -351,17 +351,7 @@ func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.V
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				return nil, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo request timed out", ctxErr)
-			}
-			return nil, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo request cancelled", ctxErr)
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, contract.NewRefusal(contract.RefusalForgeTimeout, "Forgejo request timed out: "+c.redactor.sanitize(err.Error()))
-		}
-		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo request failed: "+c.redactor.sanitize(err.Error()))
+		return nil, c.classifyHTTPError(ctx, "Forgejo request", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -391,14 +381,7 @@ func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.V
 		if errors.Is(err, errBodyTooLarge) {
 			return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo API response exceeded %d bytes", c.maxAPIBodyBytes))
 		}
-		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
-			return nil, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo API response timed out", ctxErr)
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, contract.NewRefusal(contract.RefusalForgeTimeout, "read Forgejo API response body timed out: "+c.redactor.sanitize(err.Error()))
-		}
-		return nil, contract.NewRefusal(contract.RefusalForgeError, "read Forgejo API response body: "+c.redactor.sanitize(err.Error()))
+		return nil, c.classifyHTTPError(ctx, "read Forgejo API response body", err)
 	}
 	if c.redactor.containsRegisteredSecretInBytes(data) {
 		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo API response contained registered credential")
@@ -409,6 +392,26 @@ func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.V
 		}
 	}
 	return resp.Header, nil
+}
+
+func (c *Client) classifyHTTPError(ctx context.Context, op string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return contract.WrapRefusal(contract.RefusalForgeTimeout, op+" timed out", ctxErr)
+		}
+		return contract.WrapRefusal(contract.RefusalCancelled, op+" cancelled", ctxErr)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapRefusal(contract.RefusalForgeTimeout, op+" timed out", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return contract.WrapRefusal(contract.RefusalCancelled, op+" cancelled", err)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return contract.NewRefusal(contract.RefusalForgeTimeout, op+" timed out: "+c.redactor.sanitize(err.Error()))
+	}
+	return contract.NewRefusal(contract.RefusalForgeError, op+" failed: "+c.redactor.sanitize(err.Error()))
 }
 
 func isRateLimitedHeader(h http.Header) bool {
@@ -949,10 +952,7 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 	req.Header.Set("Accept", "application/gzip, application/octet-stream")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo tarball download cancelled", ctx.Err())
-		}
-		return 0, contract.NewRefusal(contract.RefusalForgeError, "Forgejo tarball download failed: "+c.redactor.sanitize(err.Error()))
+		return 0, c.classifyHTTPError(ctx, "Forgejo tarball download", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -968,17 +968,7 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				return n, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo tarball download timed out", ctxErr)
-			}
-			return n, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo tarball download cancelled", ctxErr)
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return n, contract.NewRefusal(contract.RefusalForgeTimeout, "stream Forgejo tarball timed out: "+c.redactor.sanitize(err.Error()))
-		}
-		return n, contract.WrapRefusal(contract.RefusalForgeError, "stream Forgejo tarball", errors.New(c.redactor.sanitize(err.Error())))
+		return n, c.classifyHTTPError(ctx, "stream Forgejo tarball", err)
 	}
 	if n > limit {
 		return n, contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("Forgejo tarball exceeded %d bytes", limit))

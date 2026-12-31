@@ -496,7 +496,7 @@ func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA 
 		"diff-tree", "-r", "-z", "--no-commit-id", "--name-only", "--no-renames", mergeBase, headSHA,
 	}, maxGitStdoutBytes)
 	if err != nil {
-		return nil, contract.WrapRefusal(contract.RefusalForgeError, "list changed paths from bare repository", err)
+		return nil, wrapLocalGitError("list changed paths from bare repository", err)
 	}
 
 	var allPaths []string
@@ -557,11 +557,7 @@ func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA 
 		}
 		chunk, err := c.runLocalGit(ctx, bareDir, args, int(rem+1))
 		if err != nil {
-			var ref *contract.RefusalError
-			if errors.As(err, &ref) && ref.Code == contract.RefusalDiffTooLarge {
-				return ref
-			}
-			return contract.WrapRefusal(contract.RefusalForgeError, "compute filtered diff from bare repository", err)
+			return wrapLocalGitError("compute filtered diff from bare repository", err)
 		}
 		if int64(diffBuf.Len())+int64(len(chunk)) > maxBytes {
 			return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("filtered Forgejo diff exceeded %d bytes", maxBytes))
@@ -717,7 +713,7 @@ func (c *Client) listTreeEntries(ctx context.Context, bareDir, ref string) ([]tr
 	}
 	out, err := c.runLocalGit(ctx, bareDir, []string{"ls-tree", "-r", "-z", "--full-tree", norm, "--"}, maxGitStdoutBytes)
 	if err != nil {
-		return nil, contract.WrapRefusal(contract.RefusalForgeError, "list bare repository tree", err)
+		return nil, wrapLocalGitError("list bare repository tree", err)
 	}
 	var entries []treeEntry
 	for _, rec := range bytes.Split(out, []byte{0}) {
@@ -809,6 +805,14 @@ func (c *Client) writeBlobsToRoot(
 	})
 }
 
+func wrapLocalGitError(op string, err error) error {
+	var rerr *contract.RefusalError
+	if errors.As(err, &rerr) {
+		return err
+	}
+	return contract.WrapRefusal(contract.RefusalForgeError, op, err)
+}
+
 func (c *Client) streamBlobs(
 	ctx context.Context,
 	bareDir string,
@@ -816,6 +820,12 @@ func (c *Client) streamBlobs(
 	maxTotalBytes int64,
 	consume func(e treeEntry, size int64, r io.Reader) error,
 ) error {
+	if ctx == nil {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", err)
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -841,6 +851,9 @@ func (c *Client) streamBlobs(
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		if ctxErr := runCtx.Err(); ctxErr != nil {
+			return contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+		}
 		return contract.WrapRefusal(contract.RefusalForgeError, "start git cat-file", errors.New(c.redactor.sanitize(err.Error())))
 	}
 
@@ -869,6 +882,10 @@ func (c *Client) streamBlobs(
 		}
 		hdrLine, err := reader.ReadString('\n')
 		if err != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				consumeErr = contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+				break
+			}
 			consumeErr = contract.WrapRefusal(contract.RefusalForgeError, "read git cat-file header", err)
 			break
 		}
@@ -887,11 +904,19 @@ func (c *Client) streamBlobs(
 			break
 		}
 		if err := consume(e, size, reader); err != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				consumeErr = contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+				break
+			}
 			consumeErr = err
 			break
 		}
 		lf, err := reader.ReadByte()
 		if err != nil || lf != '\n' {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				consumeErr = contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+				break
+			}
 			consumeErr = contract.NewRefusal(contract.RefusalForgeError, "malformed git cat-file record terminator")
 			break
 		}
@@ -909,9 +934,15 @@ func (c *Client) streamBlobs(
 	writeErr := <-writeErrCh
 	waitErr := cmd.Wait()
 	if writeErr != nil {
+		if ctxErr := runCtx.Err(); ctxErr != nil {
+			return contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+		}
 		return contract.WrapRefusal(contract.RefusalForgeError, "write git cat-file stdin", writeErr)
 	}
 	if waitErr != nil {
+		if ctxErr := runCtx.Err(); ctxErr != nil {
+			return contract.WrapRefusal(contract.RefusalCancelled, "bare repository read cancelled", ctxErr)
+		}
 		detail := c.redactor.sanitize(stderr.buf.String())
 		if detail == "" {
 			detail = c.redactor.sanitize(waitErr.Error())
@@ -965,8 +996,8 @@ func (c *Client) resolveBareRepo(ctx context.Context, repo string) (string, erro
 
 	out, err := c.runLocalGit(ctx, chosen, []string{"rev-parse", "--is-bare-repository"}, 1024)
 	if err != nil {
-		var ref *contract.RefusalError
-		if errors.As(err, &ref) && ref.Code == contract.RefusalCancelled {
+		var rerr *contract.RefusalError
+		if errors.As(err, &rerr) {
 			return "", err
 		}
 		return "", contract.NewRefusal(contract.RefusalConfigInvalid, "configured Forgejo local repository must be a bare repository")

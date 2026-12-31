@@ -2415,3 +2415,131 @@ func TestVerifyCommitObjectRejectsMutableHexRefsAndSHA256Prefixes(t *testing.T) 
 		}
 	})
 }
+
+func TestDownloadTarballErrorsAndLocalSnapshotCancellation(t *testing.T) {
+	t.Setenv("TEST_CANCEL_TOK", "cancel-tok-placeholder")
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// 1. DownloadTarball pre-header error classification.
+	t.Run("tarball_timeout_net_error", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, timeoutNetError{msg: "i/o timeout"}
+			}),
+		}
+		c, err := New(config.ForgejoConfig{BaseURL: "https://forge.example.test", Identity: "my-reviewer", TokenEnv: "TEST_CANCEL_TOK"}, WithHTTPClient(hc))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", headSHA, 1024, &buf)
+		assertRefusal(t, err, contract.RefusalForgeTimeout)
+	})
+
+	t.Run("tarball_client_timeout_before_headers", func(t *testing.T) {
+		block := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			<-block
+		}))
+		t.Cleanup(func() {
+			close(block)
+			srv.Close()
+		})
+		c, err := New(
+			config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_CANCEL_TOK"},
+			WithHTTPClient(&http.Client{Timeout: 40 * time.Millisecond}),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", headSHA, 1024, &buf)
+		assertRefusal(t, err, contract.RefusalForgeTimeout)
+	})
+
+	t.Run("tarball_expired_deadline_and_cancelled_ctx", func(t *testing.T) {
+		c, err := New(config.ForgejoConfig{BaseURL: "https://forge.example.test", Identity: "my-reviewer", TokenEnv: "TEST_CANCEL_TOK"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer dlCancel()
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(dlCtx, "example-org/example-repo", headSHA, 1024, &buf)
+		assertRefusal(t, err, contract.RefusalForgeTimeout)
+
+		cCtx, cCancel := context.WithCancel(context.Background())
+		cCancel()
+		_, err = c.DownloadTarball(cCtx, "example-org/example-repo", headSHA, 1024, &buf)
+		assertRefusal(t, err, contract.RefusalCancelled)
+	})
+
+	// 2. wrapLocalGitError preserves typed refusals and wraps plain errors as FORGE_ERROR.
+	t.Run("wrap_local_git_error", func(t *testing.T) {
+		cancelled := contract.NewRefusal(contract.RefusalCancelled, "stopped")
+		assertRefusal(t, wrapLocalGitError("op", cancelled), contract.RefusalCancelled)
+		tooLarge := contract.NewRefusal(contract.RefusalDiffTooLarge, "big")
+		assertRefusal(t, wrapLocalGitError("op", tooLarge), contract.RefusalDiffTooLarge)
+		assertRefusal(t, wrapLocalGitError("op", errors.New("boom")), contract.RefusalForgeError)
+	})
+
+	// 3. streamBlobs and local snapshot entry points preserve CANCELLED deterministically.
+	t.Run("local_snapshot_cancellation", func(t *testing.T) {
+		fix := setupFixtureBareRepo(t)
+		c, err := New(config.ForgejoConfig{
+			BaseURL:           "https://forge.example.test",
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_CANCEL_TOK",
+			LocalBareRepoRoot: fix.bareRoot,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		entries, err := c.listTreeEntries(context.Background(), fix.bareDir, fix.headSHA)
+		if err != nil || len(entries) < 2 {
+			t.Fatalf("listTreeEntries = (%d, %v), want >= 2 entries", len(entries), err)
+		}
+
+		// Cancel inside consume during blob read.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err = c.streamBlobs(ctx1, fix.bareDir, entries, defaultMaxSnapshotBytes, func(_ treeEntry, _ int64, _ io.Reader) error {
+			cancel1()
+			return errors.New("interrupted by cancel")
+		})
+		assertRefusal(t, err, contract.RefusalCancelled)
+
+		// Cancel after entry 1 completes so entry 2 hits runCtx.Err().
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		seen := 0
+		err = c.streamBlobs(ctx2, fix.bareDir, entries, defaultMaxSnapshotBytes, func(_ treeEntry, size int64, r io.Reader) error {
+			if _, err := io.Copy(io.Discard, io.LimitReader(r, size)); err != nil {
+				return err
+			}
+			seen++
+			if seen == 1 {
+				cancel2()
+			}
+			return nil
+		})
+		assertRefusal(t, err, contract.RefusalCancelled)
+		if seen != 1 {
+			t.Fatalf("seen = %d, want 1 before cancellation stopped entry 2", seen)
+		}
+
+		// Pre-cancelled ctx on MaterializeSnapshot, CompareDiff, and local DownloadTarball.
+		preCtx, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		_, err = c.MaterializeSnapshot(preCtx, SnapshotOptions{
+			Repository:  "example-org/example-repo",
+			BaseSHA:     fix.baseSHA,
+			HeadSHA:     fix.headSHA,
+			TempBaseDir: t.TempDir(),
+		})
+		assertRefusal(t, err, contract.RefusalCancelled)
+		_, err = c.CompareDiff(preCtx, "example-org/example-repo", fix.baseSHA, fix.headSHA, 0)
+		assertRefusal(t, err, contract.RefusalCancelled)
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(preCtx, "example-org/example-repo", fix.headSHA, 1<<20, &buf)
+		assertRefusal(t, err, contract.RefusalCancelled)
+	})
+}
