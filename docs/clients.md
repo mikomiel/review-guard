@@ -91,8 +91,13 @@ Merge [`examples/mcp/opencode.json`](../examples/mcp/opencode.json) into
 | `review_pr` | When `post = "none"` | Runs exact-head review; `post` defaults to `"none"`, accepts `"comment"` or `"review"`. |
 | `pre_review` | Yes (stub) | Reserved for local worktree pre-review (**planned in M4.3**); returns an explicit unimplemented refusal. |
 
-## Agent skill
+## Agent skill, prompts, and outcome metadata
 
-Point compatible coding agents at
-[`skills/review-guard/SKILL.md`](../skills/review-guard/SKILL.md) for concise
-workflow and refusal-handling guidance.
+The MCP server embeds [`skills/review-guard/SKILL.md`](../skills/review-guard/SKILL.md)
+as the read-only resource `skill://review-guard/SKILL.md` (`text/markdown`) and
+exposes the prompts `review_pull_request` and `check_review_status`.
+
+Every tool response includes `_meta["io.github.mikomiel/review-guard-outcome"]`
+with one of the closed outcome values: `ok`, `invalid_request`, `refused`,
+`canceled`, or `uncertain`. On `PUBLICATION_UNCERTAIN` (or an unexpected panic)
+after a write request, call `review_status` before retrying `review_pr`.
