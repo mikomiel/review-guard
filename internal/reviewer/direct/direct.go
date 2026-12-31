@@ -69,7 +69,11 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 // Review runs the direct tool loop inside an os.Root-confined snapshot and
 // returns a validated structured verdict with accumulated usage and files read.
 func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
+	var usage contract.Usage
 	defer func() {
+		if err != nil {
+			res.Usage = usage // a refused run was paid for too
+		}
 		err = scrubRefusal(err, r.apiKey)
 	}()
 	if err := ctx.Err(); err != nil {
@@ -124,7 +128,6 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 
 	specs := tb.Specs()
 	messages := []Message{{Role: "user", Text: req.UserPrompt}}
-	var usage contract.Usage
 	modelUsed := r.cfg.Model
 	start := time.Now()
 	reminded := false
