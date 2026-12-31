@@ -183,7 +183,7 @@ func executeStatusWithClient(ctx context.Context, client *github.Client, req mcp
 			continue
 		}
 		recBase, recHead, _ := verdict.ExtractRecordedChange(r.Body, verdict.DefaultLegacyMarkerPrefix)
-		matches := verdict.NamesHead(r.Body, pr.HeadSHA, verdict.DefaultLegacyMarkerPrefix)
+		matches := matchesRecordedChange(r.Body, pr.BaseSHA, pr.HeadSHA)
 		if matches {
 			matchingMarkers = append(matchingMarkers, fmt.Sprintf("review:%d", r.ID))
 		}
@@ -229,7 +229,7 @@ func executeStatusWithClient(ctx context.Context, client *github.Client, req mcp
 		if !strings.EqualFold(c.Author, identity) {
 			continue
 		}
-		if verdict.NamesHead(c.Body, pr.HeadSHA, verdict.DefaultLegacyMarkerPrefix) {
+		if matchesRecordedChange(c.Body, pr.BaseSHA, pr.HeadSHA) {
 			matchingMarkers = append(matchingMarkers, fmt.Sprintf("comment:%d", c.ID))
 		}
 	}
@@ -254,6 +254,15 @@ func executeStatusWithClient(ctx context.Context, client *github.Client, req mcp
 		ExternalVeto:       vetoed,
 		ExternalVetoReason: vetoReason,
 	}, nil
+}
+
+func matchesRecordedChange(body, baseSHA, headSHA string) bool {
+	if baseSHA != "" {
+		if recBase, recHead, ok := verdict.ExtractRecordedChange(body, verdict.DefaultLegacyMarkerPrefix); ok && recBase != "" {
+			return strings.EqualFold(recBase, baseSHA) && strings.EqualFold(recHead, headSHA)
+		}
+	}
+	return verdict.NamesHead(body, headSHA, verdict.DefaultLegacyMarkerPrefix)
 }
 
 func collectConfiguredSecrets(cfg *config.Config) []string {
