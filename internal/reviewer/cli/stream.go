@@ -34,6 +34,8 @@ type streamResult struct {
 	// answered is true while the last assistant text has no tool call after it.
 	// Text before a tool call is a remark: a run that ends well ignores it too.
 	answered bool
+	// notedCalls holds the ids of the tool calls that noteToolCall already saw.
+	notedCalls map[string]struct{}
 	// sawSchemaAnswer stays true after a call of StructuredOutput, the tool that
 	// claude uses to give the answer for --json-schema.
 	sawSchemaAnswer bool
@@ -127,6 +129,22 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 
 func (out *streamResult) noteAssistantText(s string) {
 	out.lastAssistantText, out.answered = s, true
+}
+
+// noteToolCall turns the text before a new tool call into a remark. The same
+// call can come again when it starts to run: text after the call then stays.
+// This is the only place that clears answered. A tool result never does.
+func (out *streamResult) noteToolCall(id string) {
+	if id != "" {
+		if _, dup := out.notedCalls[id]; dup {
+			return
+		}
+		if out.notedCalls == nil {
+			out.notedCalls = make(map[string]struct{})
+		}
+		out.notedCalls[id] = struct{}{}
+	}
+	out.answered = false
 }
 
 // settleUsage prefers the totals of a terminal event over the sum of messages.
@@ -299,7 +317,7 @@ func readInt64(m map[string]any, keys ...string) intField {
 func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead) {
 	switch lowerType {
 	case "tool_execution_start", "tool_call", "tool_use":
-		out.answered = false
+		out.noteToolCall(firstString(ev, "toolCallId", "tool_call_id", "call_id", "id"))
 		if name := firstString(ev, "toolName", "tool_name", "tool"); isInspectionTool(name) {
 			id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
 			recordToolCallInit(id, out, seenCalls)
@@ -313,8 +331,12 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 		}
 
 	case "item.started":
-		out.answered = false
 		if item, ok := ev["item"].(map[string]any); ok {
+			switch strings.ToLower(firstString(item, "type")) {
+			case "agent_message", "assistant_message", "message", "reasoning", "error":
+			default:
+				out.noteToolCall(firstString(item, "id", "call_id", "tool_call_id", "toolCallId"))
+			}
 			if name := firstString(item, "tool", "tool_name", "name"); isInspectionTool(name) {
 				id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
 				recordToolCallInit(id, out, seenCalls)
@@ -351,7 +373,7 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 				if bType != "tool_use" && bType != "toolCall" && bType != "tool_call" {
 					continue
 				}
-				out.answered = false
+				out.noteToolCall(firstString(block, "id", "toolCallId", "tool_call_id", "call_id"))
 				name := firstString(block, "name", "toolName", "tool_name")
 				if name == "StructuredOutput" {
 					out.sawSchemaAnswer = true
@@ -384,7 +406,6 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 					if bType, _ := block["type"].(string); bType != "tool_result" {
 						continue
 					}
-					out.answered = false
 					id := firstString(block, "tool_use_id", "toolCallId", "tool_call_id", "call_id", "id")
 					commitPendingRead(id, block, out, seenFiles, pendingReads)
 				}

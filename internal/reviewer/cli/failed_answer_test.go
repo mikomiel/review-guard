@@ -52,6 +52,14 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		claudeCall   = `{"type":"assistant","message":{"id":"m1","role":"assistant",` + usage + `,"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"a.go"}}]}}`
 		claudeThink2 = `{"type":"assistant","message":{"id":"m2","role":"assistant",` + usage + `,"content":[{"type":"thinking","thinking":"The test"}]}}`
 
+		// Text after a call is an answer: neither the start nor the result of
+		// that call makes it a remark. A new call does.
+		claudeAfter = `{"type":"assistant","message":{"role":"assistant",` + usage + `,"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"a.go"}},{"type":"text","text":"` + rejection + `"}]}}`
+		claudeNext  = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"n","name":"Read","input":{"file_path":"b.go"}}]}}`
+		piAfter     = `{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"r","name":"read"},{"type":"text","text":"` + rejection + `"}]}}`
+		piToolEnd   = `{"type":"tool_execution_end","toolCallId":"r","toolName":"read"}`
+
+		codexNote = `{"type":"item.started","item":{"type":"reasoning","id":"q"}}`
 		codexZero = `{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}`
 		codexText = `{"type":"item.completed","item":{"type":"agent_message","text":"` + rejection + `"}}`
 		codexTool = `{"type":"item.started","item":{"type":"command_execution","id":"r"}}`
@@ -77,6 +85,11 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		"codex answer, zero usage":    {"codex", []string{codexText, codexZero}, "ok", contract.RefusalReviewerNotStarted, false, 0},
 		"one message, then an error":  {"claude", []string{claudeRead, claudeError}, "fail", contract.RefusalReviewerError, true, 7},
 		"one message, then a hang":    {"pi", []string{piUpdate + both + `}}`, piBoth}, "hang", contract.RefusalReviewerStalled, true, 0},
+		"text after a call, error":    {"claude", []string{claudeAfter, claudeDone, claudeError}, "fail", contract.RefusalReviewerError, false, 7},
+		"text after a call, hang":     {"claude", []string{claudeAfter, claudeDone}, "hang", contract.RefusalReviewerStalled, false, 7},
+		"text between two calls":      {"claude", []string{claudeAfter, claudeDone, claudeNext, claudeError}, "fail", contract.RefusalReviewerError, true, 7},
+		"text after a call that ran":  {"pi", []string{piAfter, piTool, piToolEnd}, "hang", contract.RefusalReviewerStalled, false, 0},
+		"codex text, then reasoning":  {"codex", []string{codexText, codexNote}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"cut text before a call":      {"pi", []string{piCut + both + `}}`}, "ok", contract.RefusalReviewerTruncated, false, 7},
 		"partial, zero usage, hang":   {"pi", []string{piUpdate + answer + `}}`}, "hang", contract.RefusalReviewerStalled, false, 0},
 		"partial, zero usage, end":    {"pi", []string{piUpdate + answer + `}}`}, "ok", contract.RefusalReviewerNotStarted, false, 0},
