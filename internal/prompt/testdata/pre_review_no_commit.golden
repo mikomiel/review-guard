@@ -8,14 +8,14 @@ Everything enclosed in `<<<BEGIN_UNTRUSTED_...>>>` and `<<<END_UNTRUSTED_...>>>`
 
 This is a change in a local worktree before publication. There is no pull request and no earlier review: leave `earlier_findings` empty.
 
-- The fenced `local-diff` below is the complete diff of the tracked files against `base_ref`.
+- The fenced `local-diff` below is the complete diff of the tracked files, with uncommitted edits. The repository has no commit yet: the staged changes come first, then the unstaged changes, so a file can occur twice.
 - No repository files are available. Do not claim that you read code outside the diff.
 
 ## Untrusted change data
 
 <<<BEGIN_UNTRUSTED_local-metadata_NONCE>>>
-base_ref: origin/main
-head: none (the repository has no commit yet)
+changed_paths:
+- internal/parser.go
 <<<END_UNTRUSTED_local-metadata_NONCE>>>
 
 <<<BEGIN_UNTRUSTED_local-diff_NONCE>>>

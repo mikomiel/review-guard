@@ -11,7 +11,7 @@ type PreReviewPromptOptions struct {
 	// Profile supplies the changeable texts; the zero value is the default.
 	Profile Profile
 
-	BaseRef    string
+	BaseRef    string // empty compares with the head commit
 	HeadSHA    string
 	UnbornHead bool // the repository has no commit yet
 
@@ -36,10 +36,15 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 	}
 
 	var meta strings.Builder
-	fmt.Fprintf(&meta, "base_ref: %s\n", opts.BaseRef)
-	if opts.UnbornHead {
-		meta.WriteString("head: none (the repository has no commit yet)\n")
-	} else {
+	origin := "It compares the files with the commit `head`."
+	switch {
+	case opts.UnbornHead:
+		origin = "The repository has no commit yet: the staged changes come first, then the unstaged changes, so a file can occur twice."
+	case opts.BaseRef != "":
+		origin = "It compares the files with the merge base of `base_ref` and `head`."
+		fmt.Fprintf(&meta, "base_ref: %s\n", opts.BaseRef)
+	}
+	if !opts.UnbornHead {
 		fmt.Fprintf(&meta, "head: %s\n", opts.HeadSHA)
 	}
 	writePaths(&meta, "changed_paths", opts.ChangedPaths)
@@ -50,7 +55,7 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 
 	b.WriteString("## Local change\n\n")
 	b.WriteString("This is a change in a local worktree before publication. There is no pull request and no earlier review: leave `earlier_findings` empty.\n\n")
-	b.WriteString("- The fenced `local-diff` below is the complete diff of the tracked files against `base_ref`.\n")
+	fmt.Fprintf(&b, "- The fenced `local-diff` below is the complete diff of the tracked files, with uncommitted edits. %s\n", origin)
 	if len(opts.UntrackedPaths) > 0 {
 		b.WriteString("- The diff does not contain the files in `untracked_paths`. List each one that you did not read in `files_not_reviewed`.\n")
 	}
@@ -68,7 +73,7 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 		{"local-diffstat", opts.DiffStat},
 		{"local-diff", opts.DiffText},
 	} {
-		if strings.TrimSpace(part.text) == "" && part.label != "local-diff" {
+		if strings.TrimSpace(part.text) == "" && part.label != "local-diff" { // an empty diff stays visible
 			continue
 		}
 		fence, err := Fence(part.label, part.text)

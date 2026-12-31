@@ -22,8 +22,11 @@ func TestBuildPreReviewPromptGolden(t *testing.T) {
 	t.Parallel()
 	for name, edit := range map[string]func(*PreReviewPromptOptions){
 		"pre_review": func(*PreReviewPromptOptions) {},
-		"pre_review_minimal": func(o *PreReviewPromptOptions) {
-			*o = PreReviewPromptOptions{BaseRef: "origin/main", UnbornHead: true, DiffText: o.DiffText}
+		"pre_review_no_base": func(o *PreReviewPromptOptions) {
+			*o = PreReviewPromptOptions{HeadSHA: o.HeadSHA, DiffText: o.DiffText}
+		},
+		"pre_review_no_commit": func(o *PreReviewPromptOptions) {
+			*o = PreReviewPromptOptions{UnbornHead: true, ChangedPaths: o.ChangedPaths, DiffText: o.DiffText}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
