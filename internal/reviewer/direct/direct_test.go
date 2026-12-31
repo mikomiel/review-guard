@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -109,6 +110,7 @@ func TestEndpointURLValidation(t *testing.T) {
 func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 	snap := t.TempDir()
 	writeTestFile(t, snap, "main.go", []byte("package main\n\nfunc main() {}\n"))
+	writeTestFile(t, snap, "candidate.diff", []byte("+func main() {}\n"))
 
 	const testAuth = "example-key-one"
 	var turn atomic.Int32
@@ -152,7 +154,8 @@ func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 						"content": null,
 						"tool_calls": [
 							{"id": "call_1", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
-							{"id": "call_2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"main.go\"}"}}
+							{"id": "call_2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"main.go\"}"}},
+							{"id": "call_3", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"candidate.diff\"}"}}
 						]
 					}
 				}],
@@ -214,14 +217,14 @@ func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 	if res.Model != "gpt-test-2026" {
 		t.Fatalf("model = %q, want gpt-test-2026", res.Model)
 	}
-	wantFiles := []contract.FileRead{{Path: "main.go", StartLine: 1, EndLine: 3}}
+	wantFiles := []contract.FileRead{{Path: "candidate.diff", StartLine: 1, EndLine: 1}, {Path: "main.go", StartLine: 1, EndLine: 3}}
 	if !reflect.DeepEqual(res.FilesRead, wantFiles) {
 		t.Fatalf("FilesRead = %+v, want %+v", res.FilesRead, wantFiles)
 	}
 	if !reflect.DeepEqual(res.Verdict.FilesRead, wantFiles) {
 		t.Fatalf("Verdict.FilesRead = %+v, want %+v (must override hallucinated entry)", res.Verdict.FilesRead, wantFiles)
 	}
-	if res.Usage.InputTokens != 250 || res.Usage.OutputTokens != 60 || res.Usage.CacheReadTokens != 100 || res.Usage.ToolCalls != 2 {
+	if res.Usage.InputTokens != 250 || res.Usage.OutputTokens != 60 || res.Usage.CacheReadTokens != 100 || res.Usage.ToolCalls != 3 {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
 }
@@ -854,7 +857,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 
 	t.Run("openai-effort-max-completion-tokens-and-progress", func(t *testing.T) {
 		snap := t.TempDir()
-		writeTestFile(t, snap, "a.go", []byte("package a\n"))
+		writeTestFile(t, snap, "candidate.diff", []byte("+package a\n"))
 
 		var turn atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -882,7 +885,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 							"role": "assistant",
 							"tool_calls": [
 								{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
-								{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.go\"}"}}
+								{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"candidate.diff\"}"}}
 							]
 						}
 					}]
@@ -929,6 +932,9 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 	})
 
 	t.Run("req-max-tokens-overrides-cfg-and-opts", func(t *testing.T) {
+		snap := t.TempDir()
+		writeTestFile(t, snap, "candidate.diff", []byte("+package a\n"))
+		var turn atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				MaxTokens int `json:"max_tokens"`
@@ -942,6 +948,10 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 				t.Errorf("max_tokens = %d, want 4096", body.MaxTokens)
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if turn.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"read","input":{"path":"candidate.diff"}}]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"verdict\":\"APPROVE\"}"}]}`))
 		}))
 		defer srv.Close()
@@ -958,7 +968,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		_, err = r.Review(context.Background(), reviewer.Request{
-			SnapshotDir: t.TempDir(),
+			SnapshotDir: snap,
 			UserPrompt:  "review",
 			MaxTokens:   4096,
 		})
@@ -968,6 +978,9 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 	})
 
 	t.Run("openai-omits-max-completion-tokens-when-unset", func(t *testing.T) {
+		snap := t.TempDir()
+		writeTestFile(t, snap, "candidate.diff", []byte("+package a\n"))
+		var turn atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var raw map[string]any
 			if err := jsonv2.UnmarshalRead(r.Body, &raw); err != nil {
@@ -979,6 +992,10 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 				t.Errorf("max_completion_tokens unexpectedly set when unconfigured: %v", raw["max_completion_tokens"])
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if turn.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
 		}))
 		defer srv.Close()
@@ -993,7 +1010,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if _, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"}); err != nil {
+		if _, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review"}); err != nil {
 			t.Fatalf("Review: %v", err)
 		}
 	})
@@ -1038,7 +1055,7 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 
 	t.Run("on-turn-start-called-before-each-complete", func(t *testing.T) {
 		snap := t.TempDir()
-		writeTestFile(t, snap, "a.go", []byte("package a\n"))
+		writeTestFile(t, snap, "candidate.diff", []byte("+package a\n"))
 
 		var turnStarts atomic.Int32
 		var httpTurns atomic.Int32
@@ -1055,7 +1072,7 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 						"finish_reason": "tool_calls",
 						"message": {
 							"role": "assistant",
-							"tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.go\"}"}}]
+							"tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"candidate.diff\"}"}}]
 						}
 					}]
 				}`))
@@ -1160,6 +1177,133 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 			t.Fatalf("doPost altered caller deadline: got %v, want %v", gotDeadline, longDeadline)
 		}
 	})
+}
+
+func TestApproveRequiresFullCandidateDiffRead(t *testing.T) {
+	const (
+		approve = `{"verdict":"APPROVE"}`
+		changes = `{"verdict":"REQUEST_CHANGES","findings":[{"severity":"BLOCKER","summary":"bug"}]}`
+	)
+	// 450 lines need more than one default read page of 200 lines.
+	diff := strings.Repeat("+line\n", 450)
+	read := func(start, end int) scriptedTurn {
+		return scriptedTurn{tool: "read", args: fmt.Sprintf(`{"path":"candidate.diff","start_line":%d,"end_line":%d}`, start, end)}
+	}
+	answer := func(content string) scriptedTurn { return scriptedTurn{content: content} }
+
+	cases := []struct {
+		name         string
+		files        map[string]string
+		turns        []scriptedTurn
+		maxTurns     int
+		wantCode     contract.RefusalCode
+		wantReminder string
+	}{
+		{name: "zero-reads", turns: []scriptedTurn{answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-450"},
+		{name: "first-page-only", turns: []scriptedTurn{{tool: "read", args: `{"path":"candidate.diff"}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "201-450"},
+		{name: "gaps-named", turns: []scriptedTurn{read(2, 100), read(102, 449), answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1, 101, 450"},
+		{name: "two-pages-out-of-order", turns: []scriptedTurn{read(201, 450), read(1, 200), answer(approve)}},
+		{name: "grep-only", files: map[string]string{"candidate.diff": "+line\n+line\n"}, turns: []scriptedTurn{{tool: "grep", args: `{"pattern":"line","path":"candidate.diff"}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-2"},
+		{name: "other-file-only", files: map[string]string{"candidate.diff": diff, "since-head.diff": diff}, turns: []scriptedTurn{{tool: "read", args: `{"path":"since-head.diff","end_line":450}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-450"},
+		{name: "full-read", turns: []scriptedTurn{read(1, 450), answer(approve)}},
+		{name: "full-read-unclean-path", turns: []scriptedTurn{{tool: "read", args: `{"path":"./candidate.diff","end_line":450}`}, answer(approve)}},
+		{name: "since-head-unread", files: map[string]string{"candidate.diff": diff, "since-head.diff": diff}, turns: []scriptedTurn{read(1, 450), answer(approve)}},
+		{name: "no-final-newline", files: map[string]string{"candidate.diff": "+a\n+b"}, turns: []scriptedTurn{read(1, 1), answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "2"},
+		{name: "cut-line-counts-as-read", files: map[string]string{"candidate.diff": "+a\n+" + strings.Repeat("x", 100<<10) + "\n+b\n"}, turns: []scriptedTurn{read(1, 1), read(2, 2), read(3, 3), answer(approve)}},
+		{name: "request-changes-without-read", turns: []scriptedTurn{answer(changes)}},
+		{name: "empty-diff", files: map[string]string{"candidate.diff": ""}, turns: []scriptedTurn{answer(approve)}},
+		{name: "missing-diff", files: map[string]string{}, turns: []scriptedTurn{answer(approve)}, wantCode: contract.RefusalVerdictIncomplete},
+		{name: "reminder-then-full-read", turns: []scriptedTurn{answer(approve), read(1, 450), answer(approve)}, maxTurns: 3, wantReminder: "1-450"},
+		{name: "no-reminder-without-two-turns-left", turns: []scriptedTurn{answer(approve)}, maxTurns: 2, wantCode: contract.RefusalVerdictIncomplete},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := tc.files
+			if files == nil {
+				files = map[string]string{"candidate.diff": diff}
+			}
+			snap := t.TempDir()
+			for name, content := range files {
+				writeTestFile(t, snap, name, []byte(content))
+			}
+
+			var turn atomic.Int32
+			var reminder atomic.Value
+			reminder.Store("")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Messages []struct {
+						Role    string `json:"role"`
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				if err := jsonv2.UnmarshalRead(r.Body, &body); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				for i, m := range body.Messages {
+					// Index 0 is the system prompt and 1 the review prompt.
+					if i > 1 && m.Role == "user" {
+						reminder.Store(m.Content)
+					}
+				}
+				n := int(turn.Add(1))
+				if n > len(tc.turns) {
+					t.Errorf("unexpected turn %d", n)
+					http.Error(w, "unexpected turn", http.StatusInternalServerError)
+					return
+				}
+				step := tc.turns[n-1]
+				msg := map[string]any{"role": "assistant", "content": step.content}
+				if step.tool != "" {
+					msg["tool_calls"] = []any{map[string]any{
+						"id":       fmt.Sprintf("call_%d", n),
+						"type":     "function",
+						"function": map[string]any{"name": step.tool, "arguments": step.args},
+					}}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := jsonv2.MarshalWrite(w, map[string]any{"choices": []any{map[string]any{"message": msg}}}); err != nil {
+					t.Errorf("encode response: %v", err)
+				}
+			}))
+			defer srv.Close()
+
+			r, err := New(config.ReviewerConfig{
+				Kind:      "direct",
+				APIFamily: "openai",
+				BaseURL:   srv.URL,
+				Model:     "test-model",
+				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			}, Options{})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review", MaxTurns: tc.maxTurns})
+			if tc.wantCode == "" {
+				if err != nil {
+					t.Fatalf("Review: %v", err)
+				}
+			} else {
+				assertRefusalCode(t, err, tc.wantCode)
+			}
+			if got := int(turn.Load()); got != len(tc.turns) {
+				t.Fatalf("turns = %d, want %d", got, len(tc.turns))
+			}
+			got := reminder.Load().(string)
+			if tc.wantReminder == "" {
+				if got != "" {
+					t.Fatalf("unexpected reminder %q", got)
+				}
+			} else if !strings.Contains(got, "Unread lines: "+tc.wantReminder+". ") {
+				t.Fatalf("reminder = %q, want unread lines %q", got, tc.wantReminder)
+			}
+		})
+	}
+}
+
+type scriptedTurn struct {
+	tool, args, content string
 }
 
 func assertRefusalCode(t *testing.T, err error, want contract.RefusalCode) {

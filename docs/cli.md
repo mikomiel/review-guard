@@ -295,7 +295,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `VERDICT_AMBIGUOUS` | Reserved refusal code for ambiguous multi-verdict output. |
 | `VERDICT_NOT_TERMINAL` | Reserved refusal code for non-terminal verdict output. |
 | `VERDICT_FENCED` | Reviewer wrapped verdict JSON in Markdown code fences. |
-| `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). |
+| `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, the `direct` reviewer did not read all of `candidate.diff` before `APPROVE`, or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). |
 | `VERDICT_INCONSISTENT` | `APPROVE` included `BLOCKER`/`IMPORTANT` findings or `still_present` earlier findings, or `REQUEST_CHANGES` lacked any blocking/`still_present` finding. |
 | `VERDICT_INVALID` | Verdict exceeds `1 MiB`, is not a JSON object, has unknown/duplicate/case-mismatched/trailing tokens, contains invalid UTF-8, or fails closed enum/field checks. |
 | `CANCELLED` | Caller context was canceled (or caller deadline expired) during the run. |
