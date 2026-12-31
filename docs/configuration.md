@@ -300,4 +300,4 @@ Configure at most one webhook secret source (setting both returns
 | --- | --- |
 | `webhook_secret_env` | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`; no inline key material. |
 | `webhook_secret_file` | Absolute path without `..`; private file checks apply at runtime. |
-| `skip_labels` | Optional list of up to 20 exact-match hold labels (1-50 chars, no surrounding whitespace, control chars, duplicates, or overlap with `triggers.label`). When present on a PR, polling and webhooks skip review/refresh; applying one mid-run cancels the active job without latching closed/draft state. |
+| `skip_labels` | Optional list of up to 20 exact-match hold labels (1-50 chars, no surrounding whitespace, control chars, duplicates, or overlap with `triggers.label`). Polling skips or cancels in-flight runs only when a listed label is applied by an authorized requester other than the pull request author (author-applied, unauthorized, or ambiguous label events are ignored). |

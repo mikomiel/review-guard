@@ -25,7 +25,10 @@ const (
 	defaultWatchInterval     = 15 * time.Second
 )
 
-var errPRClosedOrMerged = errors.New("pull request closed or merged mid-run")
+var (
+	errPRClosedOrMerged = errors.New("pull request closed or merged mid-run")
+	errPRSkipLabel      = errors.New("skip label applied mid-run")
+)
 
 // Action classifies what PollOnce decided or executed for a pull request.
 type Action string
@@ -66,6 +69,12 @@ type Source interface {
 	ListPolledPullRequests(ctx context.Context, repos []string, targetLabel string) ([]github.PolledPullRequest, error)
 	GetPullRequestState(ctx context.Context, repo string, number int) (string, error)
 	RemoveLabel(ctx context.Context, repo string, number int, label string) error
+}
+
+// WatchStateSource is an optional extension of Source providing live PR state,
+// author, labels, and per-label actor provenance during active reviews.
+type WatchStateSource interface {
+	GetPullRequestWatchState(ctx context.Context, repo string, number int) (*github.PullRequestWatchState, error)
 }
 
 // Options configures a Poller instance.
@@ -243,7 +252,7 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 		base.Reason = "pull request mergeability unknown"
 		return base
 	}
-	if skip := p.matchingSkipLabel(pr.Labels); skip != "" {
+	if skip := p.authorizedSkipLabel(pr.Author, pr.Labels, pr.LabelActors); skip != "" {
 		base.Action = ActionSkipped
 		base.Reason = fmt.Sprintf("skip label %q present", skip)
 		return base
@@ -341,6 +350,22 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
+				if len(p.cfg.SkipLabels) > 0 {
+					if ws, ok := p.source.(WatchStateSource); ok {
+						st, err := ws.GetPullRequestWatchState(runCtx, pr.Repository, pr.Number)
+						if err == nil && st != nil {
+							if st.State != "" && !strings.EqualFold(st.State, "OPEN") {
+								cancel(errPRClosedOrMerged)
+								return
+							}
+							if p.authorizedSkipLabel(st.Author, st.Labels, st.LabelActors) != "" {
+								cancel(errPRSkipLabel)
+								return
+							}
+						}
+						continue
+					}
+				}
 				state, err := p.source.GetPullRequestState(runCtx, pr.Repository, pr.Number)
 				if err == nil && state != "" && !strings.EqualFold(state, "OPEN") {
 					cancel(errPRClosedOrMerged)
@@ -367,6 +392,11 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 	if errors.Is(context.Cause(runCtx), errPRClosedOrMerged) {
 		base.Action = ActionSkipped
 		base.Reason = errPRClosedOrMerged.Error()
+		return base
+	}
+	if errors.Is(context.Cause(runCtx), errPRSkipLabel) {
+		base.Action = ActionSkipped
+		base.Reason = "cancelled: skip label applied mid-run"
 		return base
 	}
 
@@ -440,9 +470,16 @@ func matchesOwnReviewChange(body, baseSHA, headSHA string, legacyPrefixes []stri
 	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
 }
 
-func (p *Poller) matchingSkipLabel(labels []string) string {
+func (p *Poller) authorizedSkipLabel(author string, labels []string, labelActors map[string]string) string {
 	for _, lbl := range labels {
-		if slices.Contains(p.cfg.SkipLabels, lbl) {
+		if !slices.Contains(p.cfg.SkipLabels, lbl) {
+			continue
+		}
+		actor := strings.TrimSpace(labelActors[lbl])
+		if actor == "" || strings.TrimSpace(author) == "" || strings.EqualFold(actor, author) {
+			continue
+		}
+		if p.isAuthorizedRequester(actor) {
 			return lbl
 		}
 	}

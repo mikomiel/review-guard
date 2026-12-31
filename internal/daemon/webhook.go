@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,7 +41,6 @@ var (
 	errPRHeadMoved        = errors.New("pull request head moved mid-run")
 	errPRConvertedToDraft = errors.New("pull request converted to draft mid-run")
 	errPRMergeConflict    = errors.New("pull request has merge conflicts")
-	errPRSkipLabel        = errors.New("skip label applied mid-run")
 	webhookRepoRe         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
 )
 
@@ -455,9 +453,6 @@ type webhookPayload struct {
 		State       string `json:"state"`
 		Draft       bool   `json:"draft"`
 		PullRequest any    `json:"pull_request"`
-		Labels      []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
 	} `json:"issue"`
 	Comment struct {
 		Body string `json:"body"`
@@ -661,10 +656,6 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, baseSHA, headSHA, errPRHeadMoved)
-				if p.Action == "labeled" && s.isSkipLabel(p.Label.Name) {
-					s.respondSkipLabelApplied(w, key, deliveryID, event, p.Action, repo, prNum, headSHA)
-					return
-				}
 			}
 		} else if event == "issue_comment" {
 			if !liveOpen {
@@ -717,10 +708,6 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
 			return
 		case "labeled", "synchronize", "reopened", "ready_for_review":
-			if p.Action == "labeled" && s.isSkipLabel(p.Label.Name) {
-				s.respondSkipLabelApplied(w, key, deliveryID, event, p.Action, repo, prNum, headSHA)
-				return
-			}
 			conflict := (&LivePRState{Mergeable: p.PullRequest.Mergeable, MergeableState: p.PullRequest.MergeableState}).HasMergeConflict()
 			if conflict {
 				s.cancelAllForPR(key, errPRMergeConflict)
@@ -796,11 +783,6 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *WebhookServer) classifyTrigger(event string, p *webhookPayload) (mode string, httpCode int, status, reason string) {
 	switch event {
 	case "pull_request":
-		if p.Action == "labeled" || p.Action == "synchronize" || p.Action == "reopened" || p.Action == "ready_for_review" {
-			if s.hasSkipLabel(p.PullRequest.Labels) != "" {
-				return "", http.StatusOK, "ignored", "skip label present"
-			}
-		}
 		switch p.Action {
 		case "labeled":
 			if s.cfg.Label == "" || p.Label.Name != s.cfg.Label {
@@ -842,9 +824,6 @@ func (s *WebhookServer) classifyTrigger(event string, p *webhookPayload) (mode s
 	case "issue_comment":
 		if p.Action != "created" || p.Issue.PullRequest == nil {
 			return "", http.StatusOK, "ignored", ""
-		}
-		if s.hasSkipLabel(p.Issue.Labels) != "" {
-			return "", http.StatusOK, "ignored", "skip label present"
 		}
 		if !strings.EqualFold(p.Issue.State, "open") {
 			return "", http.StatusOK, "ignored", "pull request is not open"
@@ -972,7 +951,7 @@ func (s *WebhookServer) runJob(job *webhookJob) {
 	if err != nil {
 		status := "refused"
 		var refCode contract.RefusalCode
-		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) || errors.Is(cause, errPRMergeConflict) || errors.Is(cause, errPRSkipLabel) {
+		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) || errors.Is(cause, errPRMergeConflict) {
 			status = "cancelled"
 		} else if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
 			refCode = ref.Code
@@ -1220,32 +1199,6 @@ func (s *WebhookServer) isAllowedRepo(repo string) bool {
 		}
 	}
 	return false
-}
-
-func (s *WebhookServer) respondSkipLabelApplied(w http.ResponseWriter, key prKey, deliveryID, event, action, repo string, prNum int, headSHA string) {
-	cancelled := s.cancelAllForPR(key, errPRSkipLabel)
-	s.recordDelivery(deliveryID)
-	status := "ignored"
-	if cancelled > 0 {
-		status = "cancelled"
-	}
-	s.logDelivery(deliveryID, event, action, repo, prNum, headSHA, "", status, "", 0, nil, "")
-	writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status, "reason": "skip label applied"})
-}
-
-func (s *WebhookServer) isSkipLabel(name string) bool {
-	return name != "" && slices.Contains(s.cfg.SkipLabels, name)
-}
-
-func (s *WebhookServer) hasSkipLabel(labels []struct {
-	Name string `json:"name"`
-}) string {
-	for _, lbl := range labels {
-		if s.isSkipLabel(lbl.Name) {
-			return lbl.Name
-		}
-	}
-	return ""
 }
 
 func (s *WebhookServer) hasTargetLabel(labels []struct {

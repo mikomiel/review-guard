@@ -419,21 +419,48 @@ func TestPollerMergeConflictsAndBaseChange(t *testing.T) {
 	}
 }
 
+type fakeWatchSource struct {
+	*fakeSource
+	mu    sync.Mutex
+	watch *github.PullRequestWatchState
+}
+
+func (f *fakeWatchSource) GetPullRequestWatchState(context.Context, string, int) (*github.PullRequestWatchState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.watch == nil {
+		return &github.PullRequestWatchState{State: "OPEN"}, nil
+	}
+	return f.watch, nil
+}
+
 func TestPollerSkipLabels(t *testing.T) {
 	t.Parallel()
-	cfg := baseTriggers()
-	cfg.SkipLabels = []string{"pr-guard:hold"}
 	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	mkCfg := func() config.TriggersConfig {
+		c := baseTriggers()
+		c.SkipLabels = []string{"pr-guard:hold"}
+		c.MaxReviewsPerPass = intPtr(10)
+		return c
+	}
+
+	// (a) authorized non-author skips both review & auto-refresh;
+	// (b) author-applied, unauthorized, missing-actor, and empty-author skip labels do NOT suppress.
 	src := &fakeSource{prs: []github.PolledPullRequest{
-		{Repository: "example-org/example-repo", Number: 1, State: "OPEN", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, HasTargetLabel: true, LabelActor: "maintainer"},
-		{Repository: "example-org/example-repo", Number: 2, State: "OPEN", BaseSHA: base, HeadSHA: head, Labels: []string{"pr-guard:hold"}, OwnReviewState: "APPROVED"},
+		{Repository: "example-org/example-repo", Number: 1, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 2, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, OwnReviewState: "APPROVED"},
+		{Repository: "example-org/example-repo", Number: 3, State: "OPEN", Author: "maintainer", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 4, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "outsider"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 5, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 6, State: "OPEN", Author: "", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
 	}}
-	var reviewCalls, refreshCalls int
+	var reviewed []int
+	var refreshCalls int
 	p, err := NewPoller(Options{
-		Triggers: cfg, Source: src,
-		ReviewPR: func(context.Context, github.PolledPullRequest) (*contract.ReviewResult, error) {
-			reviewCalls++
-			return nil, nil
+		Triggers: mkCfg(), Source: src,
+		ReviewPR: func(_ context.Context, pr github.PolledPullRequest) (*contract.ReviewResult, error) {
+			reviewed = append(reviewed, pr.Number)
+			return &contract.ReviewResult{OK: true}, nil
 		},
 		RefreshPR: func(context.Context, github.PolledPullRequest) (*contract.ReviewResult, error) {
 			refreshCalls++
@@ -444,12 +471,61 @@ func TestPollerSkipLabels(t *testing.T) {
 		t.Fatalf("NewPoller: %v", err)
 	}
 	rep, err := p.PollOnce(context.Background())
-	if err != nil || len(rep.Decisions) != 2 || reviewCalls != 0 || refreshCalls != 0 {
-		t.Fatalf("rep=%+v err=%v rev=%d ref=%d", rep, err, reviewCalls, refreshCalls)
+	if err != nil || refreshCalls != 0 {
+		t.Fatalf("err=%v refreshCalls=%d", err, refreshCalls)
 	}
-	for i, d := range rep.Decisions {
-		if d.Action != ActionSkipped || !strings.Contains(d.Reason, "pr-guard:hold") {
-			t.Fatalf("decision[%d] = %+v, want skipped for pr-guard:hold", i, d)
+	for _, i := range []int{0, 1} {
+		if rep.Decisions[i].Action != ActionSkipped || !strings.Contains(rep.Decisions[i].Reason, "pr-guard:hold") {
+			t.Fatalf("decision[%d] = %+v, want skipped for pr-guard:hold", i, rep.Decisions[i])
+		}
+	}
+	if len(reviewed) != 4 || reviewed[0] != 3 || reviewed[1] != 4 || reviewed[2] != 5 || reviewed[3] != 6 {
+		t.Fatalf("reviewed = %v, want [3 4 5 6]", reviewed)
+	}
+
+	// (c) mid-run authorized non-author skip label cancels active review (no label removal, no retry bump).
+	wSrc := &fakeWatchSource{
+		fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 7, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
+		watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}},
+	}
+	pw, err := NewPoller(Options{
+		Triggers: mkCfg(), Source: wSrc, WatchInterval: 10 * time.Millisecond,
+		ReviewPR: func(ctx context.Context, _ github.PolledPullRequest) (*contract.ReviewResult, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoller watch cancel: %v", err)
+	}
+	wRep, err := pw.PollOnce(context.Background())
+	if err != nil || wRep.Decisions[0].Action != ActionSkipped || wRep.Decisions[0].Reason != "cancelled: skip label applied mid-run" || len(wSrc.removed) != 0 || len(pw.retries) != 0 {
+		t.Fatalf("mid-run skip cancel = %+v err=%v removed=%v retries=%v", wRep, err, wSrc.removed, pw.retries)
+	}
+
+	// (d) mid-run author-applied or unauthorized skip label does NOT cancel active review.
+	for _, actor := range []string{"contrib", "outsider"} {
+		noCancelSrc := &fakeWatchSource{
+			fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 8, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
+			watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor}},
+		}
+		pn, err := NewPoller(Options{
+			Triggers: mkCfg(), Source: noCancelSrc, WatchInterval: 5 * time.Millisecond,
+			ReviewPR: func(ctx context.Context, _ github.PolledPullRequest) (*contract.ReviewResult, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(25 * time.Millisecond):
+					return &contract.ReviewResult{OK: true, Posted: &contract.PostedReview{Kind: "review", Event: "APPROVED"}}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPoller no-cancel: %v", err)
+		}
+		nRep, err := pn.PollOnce(context.Background())
+		if err != nil || nRep.Decisions[0].Action != ActionReviewed {
+			t.Fatalf("actor=%s unexpectedly cancelled: %+v err=%v", actor, nRep, err)
 		}
 	}
 }
