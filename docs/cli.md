@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub CLI (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter exists as a package, but no command uses it yet. External classifiers and local `pre-review` (M4.3) are **planned**.
+- Status: the GitHub CLI (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter exists as a package, but no command contacts Forgejo yet; `eval` uses only its local repository reader. External classifiers and local `pre-review` (M4.3) are **planned**.
 
 ## Global Options and Commands
 
@@ -173,6 +173,7 @@ Runs configured reviewers on a local corpus and scores the results. It never con
 
 ```text
 Usage: review-guard eval --corpus FILE --config FILE [options]
+       review-guard eval compare A.json[#reviewer] B.json[#reviewer]
 ```
 
 | Flag | Default | Description |
@@ -182,12 +183,16 @@ Usage: review-guard eval --corpus FILE --config FILE [options]
 | `--reviewer NAMES` | `@routing` | Comma list of reviewer names. `@routing` runs the configured tiers, fallbacks, and stages. |
 | `--runs N` | `1` | Reviews of each case by each reviewer (1-100). |
 | `--only ID` | `""` | Run only the case with this id. |
+| `--repo-root DIR` | `""` | Directory that holds `OWNER/NAME.git`, the bare repository of the [`git` cases](evals.md#cases-from-a-repository). Required when a selected case uses `git`, refused otherwise. |
+| `--repository OWNER/NAME` | `""` | Name of that repository below `--repo-root`. Same rule. |
 | `--output FILE` | `""` | Also write the JSON report to this new file. |
 | `--accept-cost` | `false` | Agree to paid model calls. Without it the command prints the plan and exits `2`. |
 | `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
 | `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
 
-The JSON report has `prompt`: `{profile, digest}`, as in the result schema below.
+The plan and the JSON report have `corpus_sha256`, `config_sha256`, and `prompt`: `{profile, digest}`, as in the result schema below.
+
+`eval compare` reads two reports, sends nothing, and needs no configuration. It writes JSON to `stdout` and a short text to `stderr`. It exits `0` when it made the comparison and `2` when it refuses. See [Compare two reports](evals.md#compare-two-reports).
 
 ## `review-guard.v1` Result Schema
 

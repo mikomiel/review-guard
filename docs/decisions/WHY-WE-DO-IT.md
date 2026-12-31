@@ -200,6 +200,20 @@ An entry is never rewritten: a new entry supersedes it.
 - **Evidence:** Design choice. No measurement.
 - **Revisit when:** Profiles get so large that copies drift apart.
 
+## WHY-015: A comparison counts cases and weighs both errors
+
+- **Status:** active, 2026-12-31
+- **Decision:** `eval compare` takes the case as the unit, not the review. Its score is
+  0.6 x the change in blocked defects - 0.4 x the change in rejected good changes. The
+  weights are fixed and printed. It says "no difference shown", never "equal".
+- **Why:** More runs of one case say nothing about other cases. A missed defect costs more
+  than a wrong rejection, but a wrong rejection also has a cost. With free weights, a
+  user could choose the winner after the run.
+- **Rejected:** Counting reviews. A score on found defects, because a long list of optional
+  remarks would win.
+- **Evidence:** The weights are a decision of the maintainer, not a measurement.
+- **Revisit when:** Reports hold confirmed labels for the findings.
+
 ## WHY-016: The measuring tools are public, the test data is private
 
 - **Status:** active, 2026-12-31

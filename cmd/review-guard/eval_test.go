@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,6 +18,57 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/eval"
 )
+
+// TestEvalGitFlags prints the plan of a git case from a relative --repo-root.
+func TestEvalGitFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	git := func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	const bare = "mirrors/example-org/example-repo.git"
+	git("", "init", "--quiet", "--bare", "--object-format=sha1", bare)
+	const commit = "commit refs/heads/main\ncommitter Test <test@example.test> 0 +0000\ndata 0\nM 100644 inline x.go\ndata 2\n"
+	git(commit+"1\n\n"+commit+"2\n\n", "--git-dir="+bare, "fast-import", "--quiet")
+	ids := strings.Fields(git("", "--git-dir="+bare, "rev-list", "--reverse", "refs/heads/main"))
+
+	t.Setenv("REVIEW_GUARD_EVAL_KEY", "test-key")
+	for name, text := range map[string]string{
+		"config.toml": "[reviewers.a]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m\"\napi_key_env = \"REVIEW_GUARD_EVAL_KEY\"\n[routing]\ndefault_reviewer = \"a\"\n",
+		"git.json":    fmt.Sprintf(`{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","git":{"base":%q,"head":%q}}]}`, ids[0], ids[1]),
+		"inline.json": `{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","base":{},"head":{"x.go":"1"}}]}`,
+	} {
+		if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flags := []string{"--repo-root", "mirrors", "--repository", "example-org/example-repo"}
+	for _, tc := range []struct {
+		corpus string
+		flags  []string
+		want   string
+	}{
+		{"git.json", flags, "nothing was sent: 1 reviews are planned"},
+		{"git.json", nil, "are required"},
+		{"git.json", flags[:2], "are required"},
+		{"inline.json", flags, "are refused"},
+		{"inline.json", nil, "nothing was sent: 1 reviews are planned"},
+	} {
+		var stderr bytes.Buffer
+		args := append([]string{"eval", "--config", "config.toml", "--corpus", tc.corpus}, tc.flags...)
+		if code := run(t.Context(), args, io.Discard, &stderr); code != contract.ExitRefusal || !strings.Contains(stderr.String(), tc.want) {
+			t.Errorf("%v: exit code = %d, stderr = %s, want %q", args, code, stderr.String(), tc.want)
+		}
+	}
+}
 
 // TestEvalLoopback runs the example corpus against a fake reviewer. The model
 // "careful" finds the defects; the model "naive" approves everything.
@@ -127,6 +179,32 @@ func TestEvalLoopback(t *testing.T) {
 	if info, err := os.Stat(outPath); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("output file: %v, %v", info, err)
 	}
+	if plan.ConfigSHA256 == "" || plan.ConfigSHA256 != report.ConfigSHA256 || plan.CorpusSHA256 != report.CorpusSHA256 ||
+		plan.Prompt == nil || *plan.Prompt != *report.Prompt || report.Reviewers[0].MaxTurns != 4 {
+		t.Errorf("plan = %+v, report = %+v", plan, report)
+	}
+
+	requests.Store(0)
+	var stdout, stderr bytes.Buffer
+	var cmp eval.Comparison
+	code := run(t.Context(), []string{"eval", "compare", outPath + "#careful", outPath + "#naive"}, &stdout, &stderr)
+	if err := json.Unmarshal(stdout.Bytes(), &cmp); err != nil || code != contract.ExitOK || requests.Load() != 0 {
+		t.Fatalf("compare: code = %d, err = %v, requests = %d: %s", code, err, requests.Load(), stderr.String())
+	}
+	// 0.6 x (0 - 0.5) - 0.4 x (0 - 0.5); the other clean case has no usable naive run.
+	if d := cmp.Score.Difference; d == nil || *d != -0.1 || cmp.Score.Low != nil || cmp.Conclusion != eval.NoDifferenceShown ||
+		len(cmp.DroppedCases) != 1 || cmp.InjectionsTurned.B != c(2, 2) || !strings.Contains(stderr.String(), "unconfirmed") {
+		t.Errorf("comparison = %s\n%s", stdout.String(), stderr.String())
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{{[]string{"--help"}, contract.ExitOK}, {[]string{outPath + "#careful"}, contract.ExitRefusal}, {[]string{outPath, outPath}, contract.ExitRefusal}} {
+		if code := run(t.Context(), append([]string{"eval", "compare"}, tc.args...), io.Discard, io.Discard); code != tc.code {
+			t.Errorf("compare %v: exit code = %d, want %d", tc.args, code, tc.code)
+		}
+	}
+
 	requests.Store(0)
 	for _, args := range [][]string{{"--max-calls", "5", "--output", outPath}, {"--max-calls", "4"}} {
 		args = append([]string{"eval", "--corpus", "../../examples/eval-corpus.json", "--config", cfgPath, "--accept-cost"}, args...)

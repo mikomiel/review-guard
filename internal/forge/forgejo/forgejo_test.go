@@ -63,6 +63,21 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// pushTestRefs pushes to the bare test repository. It does not use the isolated
+// environment, which does not allow a local push. Automatic maintenance stays
+// off: it goes on after the push and changes the files that a test compares.
+func pushTestRefs(t *testing.T, workDir string, refs ...string) {
+	t.Helper()
+	args := append([]string{
+		"-C", workDir, "push", "-q",
+		"--receive-pack=git -c receive.autogc=false receive-pack",
+		"origin",
+	}, refs...)
+	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		t.Fatalf("git push failed: %v\n%s", err, out)
+	}
+}
+
 func writeTestFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -128,11 +143,7 @@ func setupFixtureBareRepo(t *testing.T) fixtureRepo {
 	runTestGit(t, workDir, "merge", "-q", "--no-ff", "main", "-m", "merge main")
 	headSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
 
-	// Push to bare repo (avoiding file:// restrictions in isolated env by setting local push).
-	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main", "feature")
-	if out, err := pushCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git push failed: %v\n%s", err, out)
-	}
+	pushTestRefs(t, workDir, "main", "feature")
 
 	return fixtureRepo{
 		bareRoot:     bareRoot,
@@ -927,6 +938,42 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 	assertRefusal(t, err, contract.RefusalConfigInvalid)
 }
 
+// TestLocalReader needs no configuration, token, or forge.
+func TestLocalReader(t *testing.T) {
+	t.Parallel()
+	fixture := setupFixtureBareRepo(t)
+	const repo = "example-org/example-repo"
+	for _, tc := range []struct {
+		globs       []string
+		wantPrivate bool
+	}{{nil, true}, {[]string{"private/**"}, false}} {
+		r, err := NewLocalReader(fixture.bareRoot, tc.globs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.c.httpClient != nil || r.c.token != "" || r.c.baseURL != nil {
+			t.Error("the local reader has forge access")
+		}
+		res, err := r.CompareDiff(t.Context(), repo, fixture.reviewedBase, fixture.reviewedHead, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(res.ChangedPaths, "app.go") || strings.Contains(string(res.Diff), "SYNTHETIC_VAL") != tc.wantPrivate {
+			t.Errorf("globs %v: paths = %v, diff:\n%s", tc.globs, res.ChangedPaths, res.Diff)
+		}
+		var buf bytes.Buffer
+		if _, err := r.DownloadTarball(t.Context(), repo, fixture.reviewedHead, 0, &buf); err != nil || buf.Len() == 0 {
+			t.Errorf("tarball: %d bytes, err = %v", buf.Len(), err)
+		}
+	}
+	for _, root := range []string{"", "relative", fixture.bareRoot + "/../bare-root"} {
+		_, err := NewLocalReader(root, nil)
+		assertRefusal(t, err, contract.RefusalArgumentInvalid)
+	}
+	_, err := NewLocalReader(fixture.bareRoot, []string{" "})
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
 func TestDownloadTarballWithPrivateGlobsWithoutLocalRepoRefused(t *testing.T) {
 	t.Setenv("TEST_TAR_REFUSE_TOK", "tok-abcdef123456")
 	c, err := New(config.ForgejoConfig{
@@ -1028,10 +1075,7 @@ func TestLocalTarballSingleTopLevelDirAndAllPrivateTree(t *testing.T) {
 	runTestGit(t, workDir, "add", "-A")
 	runTestGit(t, workDir, "commit", "-q", "-m", "single top-level dir")
 	headSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
-	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main")
-	if out, err := pushCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git push failed: %v\n%s", err, out)
-	}
+	pushTestRefs(t, workDir, "main")
 
 	t.Setenv("TEST_WRAP_TOK", "wrap-tok-placeholder")
 
@@ -1162,10 +1206,7 @@ func TestCompareDiffFileDirCollisionAndMetacharExclusion(t *testing.T) {
 	runTestGit(t, workDir, "commit", "-q", "-m", "dirs again")
 	shaDirs2 := runTestGit(t, workDir, "rev-parse", "HEAD")
 
-	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main")
-	if out, err := pushCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git push failed: %v\n%s", err, out)
-	}
+	pushTestRefs(t, workDir, "main")
 
 	t.Setenv("TEST_COLLIDE_TOK", "collide-tok-placeholder")
 	client, err := New(config.ForgejoConfig{
@@ -1243,10 +1284,7 @@ func TestCompareMergeBaseErrorsAndGetPullRequestForkDetection(t *testing.T) {
 	runTestGit(t, workDir, "add", "-A")
 	runTestGit(t, workDir, "commit", "-q", "-m", "orphan root")
 	shaOrphan := runTestGit(t, workDir, "rev-parse", "HEAD")
-	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main", "other")
-	if out, err := pushCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git push failed: %v\n%s", err, out)
-	}
+	pushTestRefs(t, workDir, "main", "other")
 
 	t.Setenv("TEST_FORK_TOK", "fork-tok-placeholder")
 	localClient, err := New(config.ForgejoConfig{
@@ -2365,10 +2403,7 @@ func TestVerifyCommitObjectRejectsMutableHexRefsAndSHA256Prefixes(t *testing.T) 
 		if len(baseSHA) != 64 || len(headSHA) != 64 {
 			t.Fatalf("expected 64-hex SHA-256 commits, got base=%d head=%d", len(baseSHA), len(headSHA))
 		}
-		pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main")
-		if out, err := pushCmd.CombinedOutput(); err != nil {
-			t.Fatalf("git push failed: %v\n%s", err, out)
-		}
+		pushTestRefs(t, workDir, "main")
 
 		c, err := New(config.ForgejoConfig{
 			BaseURL:           "https://forge.example.test",

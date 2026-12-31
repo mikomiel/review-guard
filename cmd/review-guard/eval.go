@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/buildinfo"
@@ -16,7 +17,38 @@ import (
 	"github.com/mikomiel/review-guard/internal/prompt"
 )
 
+func runEvalCompare(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" eval compare", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, werr := fmt.Fprintf(stdout, "Usage: %s eval compare A.json[#reviewer] B.json[#reviewer]\n\n"+
+				"Compares two eval reports of the same corpus. It sends nothing. Add #reviewer\n"+
+				"when a report has more than one reviewer.\n", binaryName)
+			return contract.ExitCodeFor(werr)
+		}
+		return contract.ExitRefusal
+	}
+	fail := func(err error) int {
+		_, _ = fmt.Fprintf(stderr, "%s: eval compare: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+	if fs.NArg() != 2 {
+		return fail(contract.NewRefusal(contract.RefusalArgumentInvalid, "exactly two reports are required"))
+	}
+	comparison, err := eval.Compare(fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return fail(err)
+	}
+	comparison.WriteSummary(stderr)
+	return writeJSON(stdout, stderr, comparison)
+}
+
 func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runEvalCompare(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet(binaryName+" eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
@@ -29,10 +61,13 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	maxCalls := fs.Int("max-calls", 0, "hard limit on model calls, required with --accept-cost")
 	acceptCost := fs.Bool("accept-cost", false, "agree to paid model calls; without it only the plan is printed")
 	includeFindings := fs.Bool("include-findings", false, "copy finding text into the report; it can quote private code")
+	repoRoot := fs.String("repo-root", "", "`directory` that holds OWNER/NAME.git, the bare repository of the git cases")
+	repository := fs.String("repository", "", "`OWNER/NAME` of the bare repository below --repo-root")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, werr := fmt.Fprintf(stdout, "Usage: %s eval --corpus FILE --config FILE [options]\n\nOptions:\n", binaryName)
+			_, werr := fmt.Fprintf(stdout, "Usage: %s eval --corpus FILE --config FILE [options]\n"+
+				"       %s eval compare A.json[#reviewer] B.json[#reviewer]\n\nOptions:\n", binaryName, binaryName)
 			fs.SetOutput(stdout)
 			fs.PrintDefaults()
 			return contract.ExitCodeFor(werr)
@@ -62,6 +97,11 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	if *repoRoot != "" {
+		if *repoRoot, err = filepath.Abs(*repoRoot); err != nil {
+			return refuse(fmt.Sprintf("resolve --repo-root: %v", err))
+		}
+	}
 	names := strings.Split(*reviewers, ",")
 	for i := range names {
 		names[i] = strings.TrimSpace(names[i])
@@ -72,6 +112,7 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Reviewers: names, Runs: *runs, Only: *only,
 		MaxCalls: *maxCalls, IncludeFindings: *includeFindings,
 		Version: buildinfo.Version(), Profile: profile,
+		RepoRoot: *repoRoot, Repository: *repository,
 	})
 	if err != nil {
 		return fail(err)

@@ -19,7 +19,7 @@
 | GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented (M4.2) | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
 | Evaluation runner (`review-guard eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
-| Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command uses it yet. |
+| Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command contacts Forgejo yet. `eval` uses only its local repository reader. |
 | External classifiers & local `pre-review` | **Planned (M4.3)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
@@ -136,7 +136,7 @@ Downloads the head repository `.tar.gz` into a `0600` temp file (removed via `de
 - Random-hex untrusted quotation fences (`prompt.Fence`, 8-byte `crypto/rand` hex nonce with collision re-roll) wrapping PR metadata, title, body, optional focus, and optional earlier review.
 - 4-step procedure (**Map**, **Trace**, **Refute**, **Classify**), closed severity rubric (`BLOCKER`, `IMPORTANT`, `OPTIONAL`, `PRE_EXISTING`, `RUNTIME_ONLY_GAP`), and strict raw-JSON output instructions matching `contract.Verdict`.
 
-The role sentence, the procedure, and the rubric come from the embedded profile `internal/prompt/default.toml`. The security notice, the fences, the output format, and the consistency rules stay in Go code.
+The role sentence, the procedure, and the rubric come from the embedded profile `internal/prompt/default.toml`. With an earlier head or an open change request, the procedure is the one of the phase `re_review`; without an own text it is the same as for a first review. The security notice, the fences, the output format, and the consistency rules stay in Go code.
 
 ### 9. `run_reviewer` & `validate_verdict`
 

@@ -16,6 +16,8 @@ rubric = '''
 - `RUNTIME_ONLY_GAP` (non-blocking): Behavior that requires live runtime or integration verification unavailable in static review.
 '''
 
+# A first review uses this text. `[phases.pre_review]` and `[phases.re_review]`
+# can hold an own `procedure`. A phase that is left out uses this text too.
 [phases.review]
 procedure = '''
 1. **Map**: Read the metadata, diff, and any interdiff or earlier-review files. Identify changed behaviors, invariants, and trust boundaries. Record every file and line range actually inspected in `files_read`.
