@@ -103,7 +103,9 @@ configuration of that forge.
 
 **Measure an addon before you use it**, with cases that you did not use to write
 it. A text can look better on the cases that it was written from and change
-nothing on others. See [evals](evals.md).
+nothing on others. See [evals](evals.md). An evaluation uses the repository name
+`example-org/example-repo`, so an addon with `repositories` needs a glob for that
+name in the prompt file that you measure.
 
 ## Implementation status by section
 
