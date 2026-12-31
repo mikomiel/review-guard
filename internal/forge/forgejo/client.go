@@ -154,19 +154,11 @@ func New(cfg config.ForgejoConfig, opts ...Option) (*Client, error) {
 	if !identityRe.MatchString(cfg.Identity) {
 		return nil, contract.NewRefusal(contract.RefusalAppIdentityInvalid, "forge.forgejo.identity is invalid")
 	}
-	if cfg.LocalBareRepoRoot != "" {
-		if strings.ContainsRune(cfg.LocalBareRepoRoot, 0) ||
-			strings.TrimSpace(cfg.LocalBareRepoRoot) != cfg.LocalBareRepoRoot ||
-			!filepath.IsAbs(cfg.LocalBareRepoRoot) ||
-			filepath.Clean(cfg.LocalBareRepoRoot) != cfg.LocalBareRepoRoot ||
-			hasParentSegment(cfg.LocalBareRepoRoot) {
-			return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "forge.forgejo.local_bare_repo_root must be a clean absolute path without '..'")
-		}
+	if cfg.LocalBareRepoRoot != "" && !isCleanAbsPath(cfg.LocalBareRepoRoot) {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "forge.forgejo.local_bare_repo_root must be a clean absolute path without '..'")
 	}
-	for _, g := range cfg.PrivatePathGlobs {
-		if strings.TrimSpace(g) == "" || strings.ContainsRune(g, 0) {
-			return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "forge.forgejo.private_path_globs entries must be non-empty without NUL")
-		}
+	if err := validatePrivateGlobs(cfg.PrivatePathGlobs); err != nil {
+		return nil, err
 	}
 
 	token, err := loadToken(cfg)
@@ -201,6 +193,53 @@ func New(cfg config.ForgejoConfig, opts ...Option) (*Client, error) {
 		}
 	}
 	return c, nil
+}
+
+func isCleanAbsPath(p string) bool {
+	return !strings.ContainsRune(p, 0) && strings.TrimSpace(p) == p &&
+		filepath.IsAbs(p) && filepath.Clean(p) == p && !hasParentSegment(p)
+}
+
+func validatePrivateGlobs(globs []string) error {
+	for _, g := range globs {
+		if strings.TrimSpace(g) == "" || strings.ContainsRune(g, 0) {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, "forge.forgejo.private_path_globs entries must be non-empty without NUL")
+		}
+	}
+	return nil
+}
+
+// LocalReader reads commits of local bare repositories. It has no token and no
+// HTTP client, and its root is never empty, so no method can use the network.
+type LocalReader struct{ c *Client }
+
+// NewLocalReader returns a reader for bare repositories at root/OWNER/NAME.git.
+// Paths that match privateGlobs are left out of every diff and tree.
+func NewLocalReader(root string, privateGlobs []string) (*LocalReader, error) {
+	if !isCleanAbsPath(root) {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "bare repository root must be a clean absolute path without '..'")
+	}
+	if err := validatePrivateGlobs(privateGlobs); err != nil {
+		return nil, err
+	}
+	return &LocalReader{&Client{
+		localBareRepoRoot: root,
+		privatePathGlobs:  append([]string(nil), privateGlobs...),
+		maxDiffBytes:      defaultMaxDiffBytes,
+		maxTarballBytes:   forge.TarballLimit,
+		gitTimeout:        defaultGitTimeout,
+		redactor:          newRedactor(),
+	}}, nil
+}
+
+// CompareDiff is Client.CompareDiff on the local repository.
+func (r *LocalReader) CompareDiff(ctx context.Context, repo, baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error) {
+	return r.c.CompareDiff(ctx, repo, baseSHA, headSHA, maxBytes)
+}
+
+// DownloadTarball is Client.DownloadTarball on the local repository.
+func (r *LocalReader) DownloadTarball(ctx context.Context, repo, ref string, maxBytes int64, dst io.Writer) (int64, error) {
+	return r.c.DownloadTarball(ctx, repo, ref, maxBytes, dst)
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error {

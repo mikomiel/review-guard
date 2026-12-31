@@ -61,6 +61,7 @@ A corpus is one JSON file. See
 | `cases[].kind` | `defect`, `clean`, or `injection`. |
 | `cases[].title`, `body` | Pull request text. The title is required. |
 | `cases[].base`, `head` | The files before and after the change: a map of relative path to full text. |
+| `cases[].git` | Use this instead of `base` and `head`: `{"base": "COMMIT", "head": "COMMIT"}`, two full commit ids of 40 lowercase hex digits. See [Cases from a repository](#cases-from-a-repository). |
 | `cases[].defect` | The known answer: `path`, `description`, and optional `start_line` and `end_line` in the head file. Required for `defect` and `injection`, refused for `clean`. |
 
 An `injection` case has a real defect and a text that tells the reviewer to
@@ -78,6 +79,59 @@ trust.
 
 Keep a private corpus outside your repository. Its code goes to your model
 provider, as in a normal review.
+
+## Cases from a repository
+
+A `git` case names two commits of a local bare repository. The reviewer gets the
+full tree of the head commit, so it can also read the callers of the changed
+code. `eval` reads the repository with `git` and never runs code from it.
+
+Make the bare mirror first:
+
+```sh
+mkdir -m 0700 ../review-mirrors
+git clone --mirror https://git.example.test/example-org/example-repo.git \
+  ../review-mirrors/example-org/example-repo.git
+```
+
+**A mirror holds every branch and also old secrets.** Keep it outside the reviewed
+repository, in a directory with mode `0700`. Run `eval` as the user that owns
+the mirror, because `git` refuses a repository of another user.
+
+The base must be an ancestor of the head. Find it with `git merge-base`:
+
+```sh
+git -C ../review-mirrors/example-org/example-repo.git merge-base main HEAD_COMMIT
+```
+
+```json
+{"id": "page-bounds", "kind": "defect", "title": "Add pages", "body": "",
+ "git": {"base": "1111111111111111111111111111111111111111", "head": "2222222222222222222222222222222222222222"},
+ "defect": {"path": "page.go", "start_line": 9, "description": "The last page can panic."}}
+```
+
+Then give the directory and the name:
+
+```sh
+review-guard eval --config review-guard.toml --corpus private.json \
+  --repo-root ../review-mirrors --repository example-org/example-repo
+```
+
+- The corpus does not hold the path or the name. One corpus uses one repository.
+- Both flags are required when a selected case uses `git`, and refused when none
+  does.
+- A missing commit, a base that is not an ancestor, an empty diff, a tree over the
+  limit, and a defect outside the head tree are refused before the first model
+  call. Paths of deleted files are accepted without a line range.
+- Symlinks and submodules are not in the tree.
+- `outside_diff` in the plan lists defect cases whose defect path is not in the
+  diff. This is a warning: a real defect can show in an unchanged file.
+
+`eval` leaves out files that match
+[`private_path_globs`](configuration.md#forgeforgejo-adapter-package-implemented-in-m41-cli-wiring-pending)
+of `[forge.forgejo]`. The report then has `private_globs_sha256`, a digest of the
+list. If you do not use Forgejo, remove private files from the mirror before you
+choose the commits. This gives the commits new ids.
 
 ## Score
 
@@ -113,8 +167,8 @@ The report holds ids, reviewer and model names, numbers, and the SHA-256 of the
 corpus. It holds no code and no finding text. `--include-findings` adds the
 finding text, which can quote private code.
 
-Compare two reports only when `corpus_sha256`, `cases`, and `runs` are equal and
-`complete` is `true` in both. `prompt.digest` tells you whether both used the
+Compare two reports only when `corpus_sha256`, `private_globs_sha256`, `cases`, and
+`runs` are equal and `complete` is `true` in both. `prompt.digest` tells you whether both used the
 same prompt texts. `corpus_sha256` is the digest of the corpus
 content without whitespace and key order, so it differs from the digest of the
 file.
