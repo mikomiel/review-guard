@@ -400,3 +400,87 @@ type closeCancelBody struct{ cancel context.CancelFunc }
 
 func (c closeCancelBody) Read([]byte) (int, error) { return 0, io.EOF }
 func (c closeCancelBody) Close() error             { c.cancel(); return nil }
+
+func TestClassifierSecretScrubOrderAndURLQueryPreservation(t *testing.T) {
+	// 1. >128-byte echoed API key is scrubbed BEFORE 128-byte truncation.
+	longKey := "example-long-key-" + strings.Repeat("x", 130)
+	t.Setenv("TEST_CLF_LONG_KEY", longKey)
+	longSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"` + longKey + `","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(longSrv.Close)
+	lc, err := NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: longSrv.URL, APIKeyEnv: "TEST_CLF_LONG_KEY"}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+	if err != nil {
+		t.Fatalf("NewClient long: %v", err)
+	}
+	lr := lc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary")
+	if !strings.Contains(lr.Telemetry.Model, "[REDACTED]") || strings.Contains(lr.Telemetry.Model, longKey[:16]) {
+		t.Fatalf("long key leaked in model: %q", lr.Telemetry.Model)
+	}
+	if attrs := strings.Join(func() []string {
+		var out []string
+		for _, v := range lr.Telemetry.LogAttrs() {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}(), " "); !strings.Contains(attrs, "[REDACTED]") || strings.Contains(attrs, longKey[:16]) {
+		t.Fatalf("long key leaked in LogAttrs: %q", attrs)
+	}
+
+	// 2. Longest-first sorting prevents shorter primary key from leaving longer failover suffix.
+	shortKey := "example-shared-k"
+	fullKey := shortKey + "-longer-suffix"
+	t.Setenv("TEST_CLF_SHORT_KEY", shortKey)
+	t.Setenv("TEST_CLF_FULL_KEY", fullKey)
+	pfxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/p1" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"` + fullKey + `","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(pfxSrv.Close)
+	pc, err := NewClient(config.ClassifierConfig{
+		Primary:  config.ClassifierBackendConfig{URL: pfxSrv.URL, ClassifyPath: "/p1", APIKeyEnv: "TEST_CLF_SHORT_KEY"},
+		Failover: config.ClassifierBackendConfig{URL: pfxSrv.URL, ClassifyPath: "/p2", APIKeyEnv: "TEST_CLF_FULL_KEY"},
+		Tier:     config.ClassifierTaskConfig{Mode: "escalate_only"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient prefix: %v", err)
+	}
+	if pr := pc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); pr.Telemetry.Model != "[REDACTED]" {
+		t.Fatalf("failover model = %q, want [REDACTED]", pr.Telemetry.Model)
+	}
+
+	// 3. Query strings in base URL are preserved on both /health and classify paths.
+	var healthPath, healthQuery, clsPath, clsQuery atomic.Pointer[string]
+	qSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, q := r.URL.Path, r.URL.RawQuery
+		if r.Method == http.MethodGet {
+			healthPath.Store(&p)
+			healthQuery.Store(&q)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		clsPath.Store(&p)
+		clsQuery.Store(&q)
+		_, _ = w.Write([]byte(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(qSrv.Close)
+	qc, err := NewClient(config.ClassifierConfig{
+		Primary: config.ClassifierBackendConfig{URL: qSrv.URL + "/base?tenant=one", HealthCheck: new(true)},
+		Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient query: %v", err)
+	}
+	if qr := qc.ClassifyTier(context.Background(), TierInput{}, "tier_ordinary"); !qr.Escalate {
+		t.Fatalf("query classify = %+v, want escalate", qr)
+	}
+	if healthPath.Load() == nil || *healthPath.Load() != "/base/health" || *healthQuery.Load() != "tenant=one" ||
+		clsPath.Load() == nil || *clsPath.Load() != "/base/v1/systemone" || *clsQuery.Load() != "tenant=one" {
+		t.Fatalf("unexpected paths/queries: health=%v?%v classify=%v?%v", healthPath.Load(), healthQuery.Load(), clsPath.Load(), clsQuery.Load())
+	}
+}

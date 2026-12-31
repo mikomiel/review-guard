@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -166,6 +168,13 @@ func NewClient(cfg config.ClassifierConfig, opts ...Option) (*Client, error) {
 			return nil, err
 		}
 	}
+	slices.SortFunc(c.secrets, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	c.secrets = slices.Compact(c.secrets)
 	return c, nil
 }
 
@@ -372,7 +381,7 @@ func (c *Client) callClassify(ctx context.Context, b *backend, state, qName, ins
 	if !ok || !numOK || math.IsNaN(noul) || math.IsInf(noul, 0) || noul < 0 || noul > 1 {
 		return 0, "", false, "invalid_noul"
 	}
-	return noul, cmp.Or(b.model, sanitizeModel(p.Model)), true, ""
+	return noul, cmp.Or(b.model, sanitizeModel(c.scrub(p.Model))), true, ""
 }
 
 func sanitizeModel(s string) string {
@@ -410,7 +419,11 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 		}
 		body = bytes.NewReader(enc)
 	}
-	req, err := http.NewRequestWithContext(rCtx, method, b.baseURL+path, body)
+	targetURL, err := joinBackendURL(b.baseURL, path)
+	if err != nil {
+		return nil, pfx + "request_error"
+	}
+	req, err := http.NewRequestWithContext(rCtx, method, targetURL, body)
 	if err != nil {
 		return nil, pfx + "request_error"
 	}
@@ -459,7 +472,17 @@ func (c *Client) doBounded(ctx context.Context, b *backend, method, path string,
 	return data, ""
 }
 
-func (b *backend) cooldownKey() string { return b.baseURL + b.classifyPath + "\x00" + b.model }
+func joinBackendURL(baseURL, endpointPath string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + endpointPath
+	u.RawPath = ""
+	return u.String(), nil
+}
+
+func (b *backend) cooldownKey() string { return b.baseURL + "\x00" + b.classifyPath + "\x00" + b.model }
 
 func (c *Client) cooldownOp(b *backend, set bool) bool {
 	if b.cooldown <= 0 {
