@@ -1517,7 +1517,9 @@ func TestEngineMergeConflictRefusal(t *testing.T) {
 		}
 		return eng
 	}
-	approve := &callbackReviewer{result: reviewer.Result{Verdict: contract.Verdict{Verdict: contract.VerdictApprove}}}
+	newApprove := func() reviewer.Reviewer {
+		return &callbackReviewer{result: reviewer.Result{Verdict: contract.Verdict{Verdict: contract.VerdictApprove}}}
+	}
 
 	for _, tc := range []struct {
 		name, state string
@@ -1557,7 +1559,7 @@ func TestEngineMergeConflictRefusal(t *testing.T) {
 			t.Parallel()
 			ff := newFakeForge(t)
 			ff.pr.Mergeable, ff.pr.MergeableState = tc.m, tc.state
-			res, err := newEng(t, ff, approve, nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+			res, err := newEng(t, ff, newApprove(), nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
 			if err != nil || !res.OK {
 				t.Fatalf("%s: res=%+v err=%v", tc.name, res, err)
 			}
@@ -1569,7 +1571,7 @@ func TestEngineMergeConflictRefusal(t *testing.T) {
 			t.Parallel()
 			ff := newFakeForge(t)
 			ff.pr.State, ff.pr.Mergeable, ff.pr.MergeableState = state, new(false), "dirty"
-			eng := newEng(t, ff, approve, nil)
+			eng := newEng(t, ff, newApprove(), nil)
 			if _, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
 				t.Fatalf("RequireOpen=false unexpected error: %v", err)
 			}
@@ -1592,7 +1594,7 @@ func TestEngineMergeConflictRefusal(t *testing.T) {
 			first.Mergeable, first.MergeableState = tc.initM, tc.initState
 			second.Mergeable, second.MergeableState = tc.finalM, tc.finalState
 			ff.prSequence = []*forge.PullRequest{&first, &second}
-			_, err := newEng(t, ff, approve, nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			_, err := newEng(t, ff, newApprove(), nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
 			assertRefusal(t, err, contract.RefusalMergeConflict)
 			if ff.postReviewCalls != 0 {
 				t.Fatalf("PostReview calls = %d, want 0", ff.postReviewCalls)
