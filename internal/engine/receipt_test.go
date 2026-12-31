@@ -18,6 +18,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/stoprule"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 const testFinding = "SYNTHETIC_FINDING_SENTINEL"
@@ -923,6 +924,64 @@ func TestCutOffReviewIsPostedAsStored(t *testing.T) {
 			if !strings.Contains(body, "**Findings cut off:** 1 more finding(s)") || !strings.Contains(body, testFinding) ||
 				strings.Count(body, "**OPTIONAL**") != receipt.MaxFindings-1 {
 				t.Fatalf("posted body does not match the stored review:\n%.400s", body)
+			}
+			h.want(1, 1)
+			h.wantState(receipt.StatePublished)
+		})
+	}
+}
+
+func TestPublicationUncertainLegacyFindingOrderRecovery(t *testing.T) {
+	v := contract.Verdict{
+		Verdict:      contract.VerdictRequestChanges,
+		VerdictBasis: "synthetic",
+		Findings: []contract.Finding{
+			{Severity: contract.SeverityOptional, Path: "opt.go", Line: 1, Summary: "OPT_FIRST"},
+			{Severity: contract.SeverityBlocker, Path: "blk.go", Line: 2, Summary: testFinding},
+		},
+	}
+	raw, _ := contract.MarshalDeterministicJSON(v)
+	legacyBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base: testBaseSHA, Head: testHeadSHA, Verdict: &v, PreserveFindingOrder: true,
+	})
+	canonicalBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base: testBaseSHA, Head: testHeadSHA, Verdict: &v,
+	})
+	if verdict.SameBody(legacyBody, canonicalBody) {
+		t.Fatal("expected legacy and canonical bodies to differ")
+	}
+	differentBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base: testBaseSHA, Head: testHeadSHA,
+		Verdict: &contract.Verdict{Verdict: contract.VerdictRequestChanges, VerdictBasis: "other"},
+	})
+
+	for name, tc := range map[string]struct {
+		body    string
+		wantRef contract.RefusalCode
+	}{
+		"recovers legacy order":  {body: legacyBody},
+		"refuses different body": {body: differentBody, wantRef: contract.RefusalReviewExists},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "test-model"})
+			if _, err, crashed := h.run(func(f *landingForge) {
+				f.afterPost = func() {
+					f.reviews[len(f.reviews)-1].Body = tc.body
+					panic(crash{})
+				}
+			}); !crashed {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			h.wantState(receipt.StatePublicationUncertain)
+
+			res, err, _ := h.run()
+			if tc.wantRef != "" {
+				assertRefusal(t, err, tc.wantRef)
+				h.want(1, 1)
+				return
+			}
+			if err != nil || !res.OK || res.Posted == nil {
+				t.Fatalf("recovery failed: res=%+v err=%v", res, err)
 			}
 			h.want(1, 1)
 			h.wantState(receipt.StatePublished)
