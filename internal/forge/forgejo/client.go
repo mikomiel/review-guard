@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -391,8 +392,8 @@ func isRateLimitedHeader(h http.Header) bool {
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
-	if limit <= 0 {
-		return nil, errors.New("byte limit must be positive")
+	if limit <= 0 || limit == math.MaxInt64 {
+		return nil, errors.New("byte limit must be positive and less than math.MaxInt64")
 	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
@@ -468,13 +469,18 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	}
 	baseRepo := ""
 	if raw.Base.Repo != nil {
-		baseRepo = raw.Base.Repo.FullName
+		baseRepo = strings.TrimSpace(raw.Base.Repo.FullName)
 	}
 	headRepo := ""
 	if raw.Head.Repo != nil {
-		headRepo = raw.Head.Repo.FullName
+		headRepo = strings.TrimSpace(raw.Head.Repo.FullName)
 	}
-	isFork := raw.Head.Repo == nil || (baseRepo != "" && !strings.EqualFold(baseRepo, headRepo))
+	isFork := raw.Base.Repo == nil ||
+		raw.Head.Repo == nil ||
+		baseRepo == "" ||
+		headRepo == "" ||
+		!strings.EqualFold(baseRepo, owner+"/"+name) ||
+		!strings.EqualFold(baseRepo, headRepo)
 	return &forge.PullRequest{
 		Number:           raw.Number,
 		Repository:       owner + "/" + name,
@@ -555,6 +561,9 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		}
 		total, hasTotal := parseTotalCountHeader(hdr)
 		if hasTotal {
+			if hasExpectedTotal && total != expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review X-Total-Count changed from %d to %d", expectedTotal, total))
+			}
 			expectedTotal = total
 			hasExpectedTotal = true
 		}
@@ -586,16 +595,16 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if added == 0 {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review pagination made no forward progress")
 		}
-		if hasTotal && len(out) > total {
+		if hasExpectedTotal && len(out) > expectedTotal {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review count exceeded X-Total-Count")
 		}
 		if len(batch) < c.pageSize {
-			if hasTotal && len(out) != total {
+			if hasExpectedTotal && len(out) != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history ended before X-Total-Count")
 			}
 			return out, nil
 		}
-		if hasTotal && len(out) == total {
+		if hasExpectedTotal && len(out) == expectedTotal {
 			return out, nil
 		}
 	}
@@ -628,6 +637,9 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		}
 		total, hasTotal := parseTotalCountHeader(hdr)
 		if hasTotal {
+			if hasExpectedTotal && total != expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s X-Total-Count changed from %d to %d", label, expectedTotal, total))
+			}
 			expectedTotal = total
 			hasExpectedTotal = true
 		}
@@ -658,16 +670,16 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		if added == 0 {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s pagination made no forward progress", label))
 		}
-		if hasTotal && len(out) > total {
+		if hasExpectedTotal && len(out) > expectedTotal {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s count exceeded X-Total-Count", label))
 		}
 		if len(batch) < c.pageSize {
-			if hasTotal && len(out) != total {
+			if hasExpectedTotal && len(out) != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s ended before X-Total-Count", label))
 			}
 			return out, nil
 		}
-		if hasTotal && len(out) == total {
+		if hasExpectedTotal && len(out) == expectedTotal {
 			return out, nil
 		}
 	}
@@ -773,6 +785,9 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 	}
 	if len(c.privatePathGlobs) > 0 {
 		return 0, contract.NewRefusal(contract.RefusalConfigInvalid, "private_path_globs requires local_bare_repo_root for filtered tarballs")
+	}
+	if limit >= math.MaxInt64 {
+		return 0, contract.NewRefusal(contract.RefusalConfigInvalid, "tarball byte limit must be less than math.MaxInt64")
 	}
 
 	apiPath := fmt.Sprintf("/repos/%s/%s/archive/%s.tar.gz", url.PathEscape(owner), url.PathEscape(name), url.PathEscape(ref))
