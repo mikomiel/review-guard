@@ -156,6 +156,8 @@ func cleanPathArg(p, label string) (string, error) {
 	return filepath.Clean(p), nil
 }
 
+// runProcess returns what the stream contained next to each error that follows
+// the start of the process.
 func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 	if err := ctx.Err(); err != nil {
 		if errors.Is(context.Cause(ctx), errStepTimeout) {
@@ -207,29 +209,29 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 
 	if ctx.Err() != nil {
 		if errors.Is(context.Cause(ctx), errStepTimeout) {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
+			return streamRes, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
 		}
-		return streamResult{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", ctx.Err())
+		return streamRes, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", ctx.Err())
 	}
 	if cancelOnStreamErr {
-		return streamResult{}, streamErr
+		return streamRes, streamErr
 	}
 	if cause := context.Cause(runCtx); cause != nil {
 		if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
-			return streamResult{}, ref
+			return streamRes, ref
 		}
 	}
 	if waitErr != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
+			return streamRes, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
 		}
 		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerError, fmt.Sprintf("CLI reviewer exited with status %d", exitErr.ExitCode()))
+			return streamRes, contract.NewRefusal(contract.RefusalReviewerError, fmt.Sprintf("CLI reviewer exited with status %d", exitErr.ExitCode()))
 		}
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer failed: "+redactText(waitErr.Error(), spec.secrets))
+		return streamRes, contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer failed: "+redactText(waitErr.Error(), spec.secrets))
 	}
 	if streamErr != nil {
-		return streamResult{}, streamErr
+		return streamRes, streamErr
 	}
 	return streamRes, nil
 }
