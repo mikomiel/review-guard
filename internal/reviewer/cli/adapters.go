@@ -351,9 +351,8 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 	var args []string
 	var stdin io.Reader
 	extraEnv := map[string]string{"TMPDIR": runDir}
-	streamFn := func(ctx context.Context, r io.Reader, limit int64, onProg, onTurn func()) (streamResult, error) {
-		return reduceNDJSONStream(ctx, r, limit, false, onProg, onTurn)
-	}
+	streamFn := reduceNDJSONStream
+	var finishFn func(*streamResult, error, []string) error
 
 	switch a.cfg.Kind {
 	case "pi":
@@ -379,25 +378,31 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		stdin = strings.NewReader(req.UserPrompt)
 
 	case "vibe":
-		vibeHome := filepath.Join(runDir, "vibe-home")
-		if err := os.Mkdir(vibeHome, 0o700); err != nil {
+		run, err := prepareVibe(cleanSnap, runDir, a.sandbox == "bwrap")
+		if err != nil {
 			return processSpec{}, contract.WrapRefusal(contract.RefusalReviewerNotStarted, "create isolated VIBE_HOME", err)
 		}
-		extraEnv["VIBE_HOME"] = vibeHome
-		extraEnv["HOME"] = vibeHome
+		extraEnv["VIBE_HOME"] = run.home
+		extraEnv["HOME"] = run.home
 		args = []string{
 			"--output", "streaming",
+			"--output-dir", run.exportDir,
 			"--system-prompt-file", sysPath,
 			"--prompt-file", userPath,
-			"--enabled-tools", "read_file,grep,find,list_dir",
+			"--approval-policy", "ask",
+			"--enabled-tools", vibeReadTool, // a second tool needs its own flag
 		}
 		if a.cfg.Model != "" {
 			args = append(args, "--model", a.cfg.Model)
 		}
-		args = append(args, a.cfg.Args...)
-		streamFn = func(ctx context.Context, r io.Reader, limit int64, onProg, onTurn func()) (streamResult, error) {
-			return reduceNDJSONStream(ctx, r, limit, true, onProg, onTurn)
+		if effort != "" {
+			args = append(args, "--thinking", effort)
 		}
+		if maxTurns > 0 {
+			args = append(args, "--max-turns", strconv.Itoa(maxTurns))
+		}
+		args = append(args, a.cfg.Args...)
+		streamFn, finishFn = run.readStream, run.finish
 
 	case "claude":
 		args = []string{
@@ -458,5 +463,6 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		onProgress:  req.OnProgress,
 		onTurnStart: req.OnTurnStart,
 		streamFn:    streamFn,
+		finishFn:    finishFn,
 	}, nil
 }

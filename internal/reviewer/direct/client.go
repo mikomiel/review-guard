@@ -446,12 +446,13 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode openai response: "+scrub(err.Error(), c.apiKey))
 	}
+	cached := parsed.Usage.PromptTokensDetails.CachedTokens // is part of PromptTokens
 	comp := Completion{
 		Model: parsed.Model,
 		Usage: contract.Usage{
-			InputTokens:     parsed.Usage.PromptTokens,
+			InputTokens:     max(0, parsed.Usage.PromptTokens-cached),
 			OutputTokens:    parsed.Usage.CompletionTokens,
-			CacheReadTokens: parsed.Usage.PromptTokensDetails.CachedTokens,
+			CacheReadTokens: cached,
 		},
 	}
 	if len(parsed.Choices) == 0 {

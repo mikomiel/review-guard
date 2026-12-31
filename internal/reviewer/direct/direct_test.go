@@ -224,7 +224,7 @@ func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 	if !reflect.DeepEqual(res.Verdict.FilesRead, wantFiles) {
 		t.Fatalf("Verdict.FilesRead = %+v, want %+v (must override hallucinated entry)", res.Verdict.FilesRead, wantFiles)
 	}
-	if res.Usage.InputTokens != 250 || res.Usage.OutputTokens != 60 || res.Usage.CacheReadTokens != 100 || res.Usage.ToolCalls != 3 {
+	if res.Usage.InputTokens != 150 || res.Usage.OutputTokens != 60 || res.Usage.CacheReadTokens != 100 || res.Usage.ToolCalls != 3 {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
 }

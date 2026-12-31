@@ -9,10 +9,10 @@ reviews without merge authority, completing the AI SDLC triad alongside
 > `verify`, and `review`) and the built-in `direct` HTTP reviewer
 > (OpenAI-compatible and Anthropic Messages APIs) are implemented on `main`.
 > Tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub
-> Action, the `poll` command, review receipts, and the stop rule are also
-> implemented on `main`. Nothing is released until a tagged release says so.
-> The webhook server, the Forgejo adapter, and the classifier are planned and
-> not yet implemented.
+> Action, the `poll` and `serve` commands, review receipts, and the stop rule
+> are also implemented on `main`. Nothing is released until a tagged release
+> says so. The Forgejo adapter and the classifier are planned and not yet
+> implemented.
 
 ## Install
 

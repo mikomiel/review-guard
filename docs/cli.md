@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` command, review receipts, and the stop rule are implemented on `main`. The webhook server, the Forgejo adapter, and the classifier are **planned** and not yet implemented.
+- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter and the classifier are **planned** and not yet implemented.
 
 ## Global Options and Commands
 
@@ -219,7 +219,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
 | `demoted_findings` | `array` | Findings that the stop rule demoted, as the reviewer wrote them. In `verdict` the same findings are `OPTIONAL`. |
 | `findings_omitted` | `int` | Number of findings that were cut off because the review was too large to store. They are neither in `verdict` nor in the posted text. The posted text can leave out more findings, because it has its own limit of 60,000 bytes; it gives the full number. |
-| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
+| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). Together with `ok: false` it means that the forge has the review, but the local state could not be written. Run the same review again to settle it. |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
 

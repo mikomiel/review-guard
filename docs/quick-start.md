@@ -7,9 +7,9 @@ and built-in `direct` reviewer.
 > **Status:** Nothing is released until a tagged release says so. Tiered
 > routing (M2.1), external CLI reviewer adapters with optional Linux `bwrap`
 > sandboxing (M2.2), the stdio MCP server/PyPI wheels (M2.3), the composite
-> GitHub Action, the `poll` command, review receipts, and the stop rule are
-> implemented on `main`. The webhook server, the Forgejo adapter, and the
-> classifier are planned and not yet implemented.
+> GitHub Action, the `poll` and `serve` commands, review receipts, and the stop
+> rule are implemented on `main`. The Forgejo adapter and the classifier are
+> planned and not yet implemented.
 
 ## Prerequisites
 
