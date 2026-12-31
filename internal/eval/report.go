@@ -53,6 +53,7 @@ type Report struct {
 	Schema       string               `json:"schema"`
 	Version      string               `json:"version"`
 	CorpusSHA256 string               `json:"corpus_sha256"`
+	ConfigSHA256 string               `json:"config_sha256,omitzero"`
 	Prompt       *contract.PromptInfo `json:"prompt,omitzero"`
 	Complete     bool                 `json:"complete"`
 	StopReason   string               `json:"stop_reason,omitzero"`
@@ -69,8 +70,12 @@ type Report struct {
 
 // ReviewerReport holds the score and every result of one reviewer.
 type ReviewerReport struct {
-	Name  string `json:"name"`
-	Score Score  `json:"score"`
+	Name string `json:"name"`
+	// Effort and MaxTurns are the configured values, empty for @routing. They
+	// tell apart reviewers that share one config digest.
+	Effort   string `json:"effort,omitzero"`
+	MaxTurns int    `json:"max_turns,omitzero"`
+	Score    Score  `json:"score"`
 	// Disagreements maps a case to its outcomes when its runs do not agree.
 	Disagreements map[string][]string `json:"disagreements"`
 	Results       []Result            `json:"results"`

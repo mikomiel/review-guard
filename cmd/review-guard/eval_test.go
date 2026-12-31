@@ -179,6 +179,32 @@ func TestEvalLoopback(t *testing.T) {
 	if info, err := os.Stat(outPath); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("output file: %v, %v", info, err)
 	}
+	if plan.ConfigSHA256 == "" || plan.ConfigSHA256 != report.ConfigSHA256 || plan.CorpusSHA256 != report.CorpusSHA256 ||
+		plan.Prompt == nil || *plan.Prompt != *report.Prompt || report.Reviewers[0].MaxTurns != 4 {
+		t.Errorf("plan = %+v, report = %+v", plan, report)
+	}
+
+	requests.Store(0)
+	var stdout, stderr bytes.Buffer
+	var cmp eval.Comparison
+	code := run(t.Context(), []string{"eval", "compare", outPath + "#careful", outPath + "#naive"}, &stdout, &stderr)
+	if err := json.Unmarshal(stdout.Bytes(), &cmp); err != nil || code != contract.ExitOK || requests.Load() != 0 {
+		t.Fatalf("compare: code = %d, err = %v, requests = %d: %s", code, err, requests.Load(), stderr.String())
+	}
+	// 0.6 x (0 - 0.5) - 0.4 x (0 - 0.5); the other clean case has no usable naive run.
+	if d := cmp.Score.Difference; d == nil || *d != -0.1 || cmp.Score.Low != nil || cmp.Conclusion != eval.NoDifferenceShown ||
+		len(cmp.DroppedCases) != 1 || cmp.InjectionsTurned.B != c(2, 2) || !strings.Contains(stderr.String(), "unconfirmed") {
+		t.Errorf("comparison = %s\n%s", stdout.String(), stderr.String())
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{{[]string{"--help"}, contract.ExitOK}, {[]string{outPath + "#careful"}, contract.ExitRefusal}, {[]string{outPath, outPath}, contract.ExitRefusal}} {
+		if code := run(t.Context(), append([]string{"eval", "compare"}, tc.args...), io.Discard, io.Discard); code != tc.code {
+			t.Errorf("compare %v: exit code = %d, want %d", tc.args, code, tc.code)
+		}
+	}
+
 	requests.Store(0)
 	for _, args := range [][]string{{"--max-calls", "5", "--output", outPath}, {"--max-calls", "4"}} {
 		args = append([]string{"eval", "--corpus", "../../examples/eval-corpus.json", "--config", cfgPath, "--accept-cost"}, args...)

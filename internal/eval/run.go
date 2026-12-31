@@ -70,6 +70,12 @@ type Plan struct {
 	// OutsideDiff lists defect cases whose defect path is not in the diff. This
 	// is a warning: a defect can show in an unchanged file.
 	OutsideDiff []string `json:"outside_diff,omitzero"`
+	// The digests and the prompt make the free plan a freeze record.
+	CorpusSHA256 string               `json:"corpus_sha256"`
+	Prompt       *contract.PromptInfo `json:"prompt,omitzero"`
+	ConfigSHA256 string               `json:"config_sha256"`
+	// PrivateGlobsSHA256 is set when private globs filtered the git cases.
+	PrivateGlobsSHA256 string `json:"private_globs_sha256,omitzero"`
 }
 
 // preparedCase holds diff and tarball only for an inline case. A git case is
@@ -113,6 +119,10 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 	if ev.router, err = routing.NewRouter(opts.Config, ev.meteredFactory); err != nil {
 		return nil, err
 	}
+	ev.plan.CorpusSHA256, ev.plan.Prompt = opts.CorpusSHA256, ev.opts.Profile.Info()
+	if ev.plan.ConfigSHA256, err = ev.router.Fingerprint(); err != nil {
+		return nil, err
+	}
 	var selected []Case
 	usesGit := false
 	for _, tc := range opts.Corpus.Cases {
@@ -130,6 +140,7 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 		if ev.reader, err = forgejo.NewLocalReader(opts.RepoRoot, opts.Config.Forge.Forgejo.PrivatePathGlobs); err != nil {
 			return nil, err
 		}
+		ev.plan.PrivateGlobsSHA256 = ev.privateGlobsDigest()
 	case opts.RepoRoot != "" || opts.Repository != "":
 		return nil, invalid("--repo-root and --repository are refused, because no selected case uses git")
 	}
@@ -294,7 +305,7 @@ func (ev *Evaluation) buildSnapshot(ctx context.Context, pc preparedCase) (*snap
 // commit ids do not fix the filtered tree. Order and repeats do not matter.
 func (ev *Evaluation) privateGlobsDigest() string {
 	globs := slices.Compact(slices.Sorted(slices.Values(ev.opts.Config.Forge.Forgejo.PrivatePathGlobs)))
-	if ev.reader == nil || len(globs) == 0 {
+	if len(globs) == 0 {
 		return ""
 	}
 	h := sha256.New()
@@ -365,10 +376,11 @@ func (ev *Evaluation) Run(ctx context.Context) *Report {
 	report := &Report{
 		Schema: ReportSchema, Version: ev.opts.Version, CorpusSHA256: ev.opts.CorpusSHA256,
 		Cases: ev.plan.Cases, Runs: ev.opts.Runs, MaxCalls: ev.opts.MaxCalls,
-		Prompt: ev.opts.Profile.Info(), PrivateGlobsSHA256: ev.privateGlobsDigest(),
+		Prompt: ev.plan.Prompt, ConfigSHA256: ev.plan.ConfigSHA256, PrivateGlobsSHA256: ev.plan.PrivateGlobsSHA256,
 	}
 	for _, name := range ev.opts.Reviewers {
-		rr := ReviewerReport{Name: name}
+		rc := ev.opts.Config.Reviewers[name] // zero for @routing
+		rr := ReviewerReport{Name: name, Effort: rc.Effort, MaxTurns: rc.MaxTurns}
 		for _, pc := range ev.cases {
 			for run := 1; run <= ev.opts.Runs && report.StopReason == ""; run++ {
 				before := ev.meter.used.Load()
