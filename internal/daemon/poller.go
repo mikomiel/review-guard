@@ -26,8 +26,9 @@ const (
 )
 
 var (
-	errPRClosedOrMerged = errors.New("pull request closed or merged mid-run")
-	errPRSkipLabel      = errors.New("skip label applied mid-run")
+	errPRClosedOrMerged   = errors.New("pull request closed or merged mid-run")
+	errPRSkipLabel        = errors.New("skip label applied mid-run")
+	errPRWatchUnavailable = errors.New("watch state unavailable mid-run")
 )
 
 // Action classifies what PollOnce decided or executed for a pull request.
@@ -353,15 +354,20 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 				if len(p.cfg.SkipLabels) > 0 {
 					if ws, ok := p.source.(WatchStateSource); ok {
 						st, err := ws.GetPullRequestWatchState(runCtx, pr.Repository, pr.Number)
-						if err == nil && st != nil {
-							if st.State != "" && !strings.EqualFold(st.State, "OPEN") {
-								cancel(errPRClosedOrMerged)
+						if err != nil || st == nil {
+							if runCtx.Err() != nil {
 								return
 							}
-							if p.authorizedSkipLabel(st.Author, st.Labels, st.LabelActors) != "" {
-								cancel(errPRSkipLabel)
-								return
-							}
+							cancel(errPRWatchUnavailable)
+							return
+						}
+						if st.State != "" && !strings.EqualFold(st.State, "OPEN") {
+							cancel(errPRClosedOrMerged)
+							return
+						}
+						if p.authorizedSkipLabel(st.Author, st.Labels, st.LabelActors) != "" {
+							cancel(errPRSkipLabel)
+							return
 						}
 						continue
 					}
@@ -397,6 +403,11 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 	if errors.Is(context.Cause(runCtx), errPRSkipLabel) {
 		base.Action = ActionSkipped
 		base.Reason = "cancelled: skip label applied mid-run"
+		return base
+	}
+	if errors.Is(context.Cause(runCtx), errPRWatchUnavailable) {
+		base.Action = ActionRefused
+		base.Reason = "cancelled: watch state unavailable mid-run"
 		return base
 	}
 
