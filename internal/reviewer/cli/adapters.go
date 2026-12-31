@@ -184,7 +184,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
-	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered} // it was paid for too
+	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected} // it was paid for too
 	if err != nil {
 		return refused, err
 	}

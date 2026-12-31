@@ -156,3 +156,9 @@ func ParseAndValidate(raw []byte) (*contract.Verdict, error) {
 
 	return &v, nil
 }
+
+// IsRejection reports whether text is a complete, valid REQUEST_CHANGES verdict.
+func IsRejection(text string) bool {
+	v, err := ParseAndValidate([]byte(text))
+	return err == nil && v.Verdict == contract.VerdictRequestChanges
+}

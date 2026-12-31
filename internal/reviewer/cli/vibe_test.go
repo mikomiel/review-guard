@@ -125,6 +125,8 @@ func TestVibeRefusals(t *testing.T) {
 	}
 	answer := vibeText(vibeApprove, "committed")
 	call := vibeRead("effect-1", "failed", "a.go", 1, 1)
+	rejection := `{"verdict":"REQUEST_CHANGES","findings":[{"severity":"BLOCKER","summary":"s"}]}`
+	twoBlocks := strings.Replace(vibeText(rejection, "committed"), `}],"outcome"`, `},{"type":"text","text":"I read on."}],"outcome"`, 1)
 	down := failed("infrastructure_failure", "down")
 	for name, tc := range map[string]struct {
 		stream   []string
@@ -139,6 +141,9 @@ func TestVibeRefusals(t *testing.T) {
 		"long error message":       {[]string{vibeUser}, failed("infrastructure_failure", strings.Repeat("x", 5000)), 2, contract.RefusalReviewerError, "...", false, 7},
 		"answer, then a failure":   {[]string{answer}, down, 2, contract.RefusalReviewerError, "down", true, 7},
 		"remark, then a failure":   {[]string{vibeText("I read.", "committed"), call}, down, 2, contract.RefusalReviewerError, "down", false, 7},
+		"rejection, then a call":   {[]string{vibeText(rejection, "committed"), call}, down, 2, contract.RefusalReviewerError, "down", true, 7},
+		"rejection in two blocks":  {[]string{twoBlocks, call}, down, 2, contract.RefusalReviewerError, "down", true, 7},
+		"finished after rejection": {[]string{vibeText(rejection, "committed"), call}, vibeOK, 0, contract.RefusalReviewerNotStarted, "verdict message", true, 40},
 		"discarded, then failure":  {[]string{vibeText(vibeApprove, "discarded")}, down, 2, contract.RefusalReviewerError, "down", false, 7},
 		"deadline":                 {[]string{vibeReasoning}, failed("deadline", ""), 3, contract.RefusalReviewerTimeout, "", false, 7},
 		"length":                   {[]string{answer}, failed("length", ""), 3, contract.RefusalReviewerTruncated, "", true, 7},

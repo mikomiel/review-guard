@@ -119,6 +119,7 @@ func (v vibeRun) readStream(ctx context.Context, r io.Reader, limit int64, onPro
 		case ev.Type == "message" && ev.Role == "assistant":
 			if s := extractContentText(ev.Content); ev.Outcome.Type != "discarded" && strings.TrimSpace(s) != "" {
 				out.noteAssistantText(s)
+				out.noteRejection(ev.Content)
 			}
 		case ev.Type == "effect":
 			out.noteToolCall(ev.ID)
