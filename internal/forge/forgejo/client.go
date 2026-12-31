@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -374,7 +375,20 @@ func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.V
 
 	data, err := readBounded(resp.Body, c.maxAPIBodyBytes)
 	if err != nil {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo API response exceeded %d bytes", c.maxAPIBodyBytes))
+		if errors.Is(err, errBodyTooLarge) {
+			return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo API response exceeded %d bytes", c.maxAPIBodyBytes))
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return nil, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo API response timed out", ctxErr)
+			}
+			return nil, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo API response cancelled", ctxErr)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, contract.NewRefusal(contract.RefusalForgeTimeout, "read Forgejo API response body timed out: "+c.redactor.sanitize(err.Error()))
+		}
+		return nil, contract.NewRefusal(contract.RefusalForgeError, "read Forgejo API response body: "+c.redactor.sanitize(err.Error()))
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -391,6 +405,8 @@ func isRateLimitedHeader(h http.Header) bool {
 	return strings.TrimSpace(h.Get("X-RateLimit-Remaining")) == "0"
 }
 
+var errBodyTooLarge = errors.New("response body exceeded byte limit")
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	if limit <= 0 || limit == math.MaxInt64 {
 		return nil, errors.New("byte limit must be positive and less than math.MaxInt64")
@@ -400,7 +416,7 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("body exceeded limit of %d bytes", limit)
+		return nil, fmt.Errorf("%w (%d bytes)", errBodyTooLarge, limit)
 	}
 	return data, nil
 }
@@ -467,6 +483,13 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	if _, err := c.doJSON(ctx, http.MethodGet, apiPath, nil, nil, &raw); err != nil {
 		return nil, err
 	}
+	if raw.Number != number {
+		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo PR response number %d does not match requested %d", raw.Number, number))
+	}
+	author := strings.TrimSpace(raw.User.Login)
+	if author == "" {
+		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo pull request missing author login")
+	}
 	baseRepo := ""
 	if raw.Base.Repo != nil {
 		baseRepo = strings.TrimSpace(raw.Base.Repo.FullName)
@@ -484,7 +507,7 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	return &forge.PullRequest{
 		Number:           raw.Number,
 		Repository:       owner + "/" + name,
-		Author:           raw.User.Login,
+		Author:           author,
 		BaseRef:          raw.Base.Ref,
 		BaseSHA:          strings.ToLower(raw.Base.SHA),
 		HeadRef:          raw.Head.Ref,
@@ -545,7 +568,7 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 	}
 	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(name), number)
 	var out []forge.ReviewRecord
-	seenIDs := make(map[int64]struct{})
+	seenIDs := make(map[int64]forge.ReviewRecord)
 	expectedTotal := 0
 	hasExpectedTotal := false
 
@@ -559,7 +582,10 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if err != nil {
 			return nil, err
 		}
-		total, hasTotal := parseTotalCountHeader(hdr)
+		total, hasTotal, terr := parseTotalCountHeader(hdr)
+		if terr != nil {
+			return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, "invalid Forgejo review X-Total-Count header", terr)
+		}
 		if hasTotal {
 			if hasExpectedTotal && total != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review X-Total-Count changed from %d to %d", expectedTotal, total))
@@ -575,13 +601,10 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		}
 		added := 0
 		for _, r := range batch {
-			if r.ID > 0 {
-				if _, dup := seenIDs[r.ID]; dup {
-					continue
-				}
-				seenIDs[r.ID] = struct{}{}
+			if r.ID <= 0 {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review record has invalid id %d", r.ID))
 			}
-			out = append(out, forge.ReviewRecord{
+			rec := forge.ReviewRecord{
 				ID:          r.ID,
 				Author:      r.User.Login,
 				State:       normalizeReviewState(r.State, r.Dismissed),
@@ -589,7 +612,15 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 				CommitID:    strings.ToLower(r.CommitID),
 				SubmittedAt: r.SubmittedAt,
 				HTMLURL:     r.HTMLURL,
-			})
+			}
+			if prev, dup := seenIDs[rec.ID]; dup {
+				if prev != rec {
+					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review pagination returned conflicting duplicate id %d", rec.ID))
+				}
+				continue
+			}
+			seenIDs[rec.ID] = rec
+			out = append(out, rec)
 			added++
 		}
 		if added == 0 {
@@ -622,7 +653,7 @@ type forgejoComment struct {
 
 func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]forge.CommentRecord, error) {
 	var out []forge.CommentRecord
-	seenIDs := make(map[int64]struct{})
+	seenIDs := make(map[int64]forge.CommentRecord)
 	expectedTotal := 0
 	hasExpectedTotal := false
 	for page := 1; page <= c.maxPages; page++ {
@@ -635,7 +666,10 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		if err != nil {
 			return nil, err
 		}
-		total, hasTotal := parseTotalCountHeader(hdr)
+		total, hasTotal, terr := parseTotalCountHeader(hdr)
+		if terr != nil {
+			return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("invalid Forgejo %s X-Total-Count header", label), terr)
+		}
 		if hasTotal {
 			if hasExpectedTotal && total != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s X-Total-Count changed from %d to %d", label, expectedTotal, total))
@@ -651,20 +685,25 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		}
 		added := 0
 		for _, cm := range batch {
-			if cm.ID > 0 {
-				if _, dup := seenIDs[cm.ID]; dup {
-					continue
-				}
-				seenIDs[cm.ID] = struct{}{}
+			if cm.ID <= 0 {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s record has invalid id %d", label, cm.ID))
 			}
-			out = append(out, forge.CommentRecord{
+			rec := forge.CommentRecord{
 				ID:        cm.ID,
 				Author:    cm.User.Login,
 				Body:      cm.Body,
 				CreatedAt: cm.CreatedAt,
 				UpdatedAt: cm.UpdatedAt,
 				HTMLURL:   cm.HTMLURL,
-			})
+			}
+			if prev, dup := seenIDs[rec.ID]; dup {
+				if prev != rec {
+					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s pagination returned conflicting duplicate id %d", label, rec.ID))
+				}
+				continue
+			}
+			seenIDs[rec.ID] = rec
+			out = append(out, rec)
 			added++
 		}
 		if added == 0 {
@@ -713,7 +752,7 @@ func (c *Client) ListReviewComments(ctx context.Context, repo string, number int
 	var out []forge.CommentRecord
 	for _, r := range reviews {
 		if r.ID <= 0 {
-			continue
+			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review record has invalid id %d", r.ID))
 		}
 		apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments", url.PathEscape(owner), url.PathEscape(name), number, r.ID)
 		comments, err := c.listComments(ctx, apiPath, fmt.Sprintf("review %d comment history", r.ID))
@@ -725,16 +764,23 @@ func (c *Client) ListReviewComments(ctx context.Context, repo string, number int
 	return out, nil
 }
 
-func parseTotalCountHeader(h http.Header) (int, bool) {
-	raw := strings.TrimSpace(h.Get("X-Total-Count"))
+func parseTotalCountHeader(h http.Header) (int, bool, error) {
+	vals := h.Values("X-Total-Count")
+	if len(vals) == 0 {
+		return 0, false, nil
+	}
+	if len(vals) > 1 {
+		return 0, false, fmt.Errorf("multiple X-Total-Count values (%d)", len(vals))
+	}
+	raw := strings.TrimSpace(vals[0])
 	if raw == "" {
-		return 0, false
+		return 0, false, errors.New("empty X-Total-Count header")
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
-		return 0, false
+		return 0, false, fmt.Errorf("invalid X-Total-Count header %q", raw)
 	}
-	return n, true
+	return n, true, nil
 }
 
 // CompareDiff computes a SHA-addressed diff between baseSHA and headSHA.
@@ -888,7 +934,11 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 	// with matching ID, reviewer identity, commit SHA, and normalized state.
 	reviews, err := c.ListReviews(ctx, req.Repository, req.PullRequest)
 	if err != nil {
-		return nil, contract.WrapRefusal(contract.RefusalForgeError, "Forgejo review read-back failed", err)
+		var ref *contract.RefusalError
+		if errors.As(err, &ref) {
+			return nil, err
+		}
+		return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, "Forgejo review read-back failed", err)
 	}
 	var matched *forge.ReviewRecord
 	for i := range reviews {
@@ -898,16 +948,16 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		}
 	}
 	if matched == nil {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo review read-back could not find review id=%d", created.ID))
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review read-back could not find review id=%d", created.ID))
 	}
 	if !strings.EqualFold(matched.Author, c.identity) {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo review read-back author mismatch for id=%d", created.ID))
+		return nil, contract.NewRefusal(contract.RefusalAppIdentityMismatch, fmt.Sprintf("Forgejo review read-back author mismatch for id=%d", created.ID))
 	}
 	if !strings.EqualFold(matched.CommitID, wantCommit) {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo review read-back commit_id mismatch for id=%d", created.ID))
+		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("Forgejo review read-back commit_id mismatch for id=%d", created.ID))
 	}
 	if matched.State != wantState {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", matched.State, wantState, created.ID))
+		return nil, contract.NewRefusal(contract.RefusalVerdictInconsistent, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", matched.State, wantState, created.ID))
 	}
 
 	return &contract.PostedReview{

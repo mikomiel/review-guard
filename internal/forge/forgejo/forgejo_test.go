@@ -378,7 +378,7 @@ func TestClientAPIOperationsAndReadBack(t *testing.T) {
 		t.Fatalf("unexpected posted review: %+v", posted)
 	}
 
-	// Read-back mismatch refusal: commit_id altered.
+	// Read-back mismatch refusal: commit_id altered -> RefusalHeadMismatch.
 	mu.Lock()
 	readBackMutate = func(in []forgejoReview) []forgejoReview {
 		out := slices.Clone(in)
@@ -393,9 +393,43 @@ func TestClientAPIOperationsAndReadBack(t *testing.T) {
 		Event:       "REQUEST_CHANGES",
 		Body:        "Fix bug",
 	})
-	assertRefusal(t, err, contract.RefusalForgeError)
+	assertRefusal(t, err, contract.RefusalHeadMismatch)
 
-	// Read-back mismatch refusal: review missing from list.
+	// Read-back mismatch refusal: state altered -> RefusalVerdictInconsistent.
+	mu.Lock()
+	readBackMutate = func(in []forgejoReview) []forgejoReview {
+		out := slices.Clone(in)
+		out[len(out)-1].State = "COMMENT"
+		return out
+	}
+	mu.Unlock()
+	_, err = client.PostReview(context.Background(), forge.PostReviewRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		CommitID:    headSHA,
+		Event:       "APPROVE",
+		Body:        "LGTM",
+	})
+	assertRefusal(t, err, contract.RefusalVerdictInconsistent)
+
+	// Read-back mismatch refusal: author altered -> RefusalAppIdentityMismatch.
+	mu.Lock()
+	readBackMutate = func(in []forgejoReview) []forgejoReview {
+		out := slices.Clone(in)
+		out[len(out)-1].User.Login = "someone-else"
+		return out
+	}
+	mu.Unlock()
+	_, err = client.PostReview(context.Background(), forge.PostReviewRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		CommitID:    headSHA,
+		Event:       "APPROVE",
+		Body:        "LGTM",
+	})
+	assertRefusal(t, err, contract.RefusalAppIdentityMismatch)
+
+	// Read-back mismatch refusal: review missing from list -> RefusalHistoryUnreadable.
 	mu.Lock()
 	readBackMutate = func([]forgejoReview) []forgejoReview {
 		return nil
@@ -408,7 +442,7 @@ func TestClientAPIOperationsAndReadBack(t *testing.T) {
 		Event:       "COMMENT",
 		Body:        "Note",
 	})
-	assertRefusal(t, err, contract.RefusalForgeError)
+	assertRefusal(t, err, contract.RefusalHistoryUnreadable)
 
 	// Read-back clear.
 	mu.Lock()
@@ -811,13 +845,16 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 		}
 	}
 
-	// Non-delegated change-request veto blocks clean refresh.
+	// Non-delegated change-request veto blocks clean refresh even with verified
+	// evidence, matching commit_id, and recorded body markers.
 	vetoReviews := []forge.ReviewRecord{
 		{
 			ID:          5,
 			Author:      "my-reviewer",
 			State:       "APPROVED",
 			SubmittedAt: "2026-12-30T10:00:00Z",
+			CommitID:    fix.reviewedHead,
+			Body:        standingBody,
 		},
 		{
 			ID:          6,
@@ -831,18 +868,22 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 		t.Fatalf("HasExternalChangeRequest = (%v, %q), want (true, non-empty)", vetoed, reason)
 	}
 	vetoRes, err := client.CheckCleanRefresh(context.Background(), CleanRefreshRequest{
-		Repository:   "example-org/example-repo",
-		ReviewedBase: fix.reviewedBase,
-		ReviewedHead: fix.reviewedHead,
-		BaseSHA:      fix.baseSHA,
-		HeadSHA:      fix.headSHA,
-		Reviews:      vetoReviews,
+		Repository:       "example-org/example-repo",
+		ReviewedBase:     fix.reviewedBase,
+		ReviewedHead:     fix.reviewedHead,
+		BaseSHA:          fix.baseSHA,
+		HeadSHA:          fix.headSHA,
+		EvidenceVerified: true,
+		Reviews:          vetoReviews,
 	})
 	if err != nil {
 		t.Fatalf("CheckCleanRefresh(veto) error = %v", err)
 	}
 	if vetoRes.Approved {
 		t.Fatalf("expected clean refresh to be vetoed by external CHANGES_REQUESTED")
+	}
+	if !strings.Contains(vetoRes.Reason, "CHANGES_REQUESTED") || !strings.Contains(vetoRes.Reason, "human-reviewer") {
+		t.Fatalf("expected external change-request veto reason, got %q", vetoRes.Reason)
 	}
 
 	// Verify ZERO mutation of the source bare repository.
@@ -1349,4 +1390,214 @@ func TestPaginationTotalCountConsistency(t *testing.T) {
 			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
 		})
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+type timeoutNetError struct{ msg string }
+
+func (e timeoutNetError) Error() string   { return e.msg }
+func (e timeoutNetError) Timeout() bool   { return true }
+func (e timeoutNetError) Temporary() bool { return true }
+
+func TestPullRequestValidationHistoryIDsHeaderErrorsAndBodyReadErrors(t *testing.T) {
+	t.Setenv("TEST_STRICT_TOK", "strict-tok-placeholder")
+
+	const (
+		baseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	// GetPullRequest rejects empty user.login and mismatched PR number.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "empty_author_login",
+			body: `{"number":7,"user":{"login":"  "},"base":{"ref":"main","sha":"` + baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feat","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`,
+		},
+		{
+			name: "mismatched_pr_number",
+			body: `{"number":8,"user":{"login":"alice"},"base":{"ref":"main","sha":"` + baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feat","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_STRICT_TOK"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.GetPullRequest(context.Background(), "example-org/example-repo", 7)
+			assertRefusal(t, err, contract.RefusalForgeError)
+		})
+	}
+
+	// Non-positive IDs and conflicting duplicate IDs fail closed; identical overlaps dedupe.
+	t.Run("history_id_validation_and_duplicate_checks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			p1   string
+			p2   string
+		}{
+			{
+				name: "non_positive_id",
+				p1:   `[{"id":0,"user":{"login":"alice"},"state":"APPROVED","body":"ok","submitted_at":"2026-12-30T10:00:00Z"}]`,
+			},
+			{
+				name: "conflicting_duplicate_id",
+				p1:   `[{"id":1,"user":{"login":"alice"},"state":"APPROVED","body":"ok","submitted_at":"2026-12-30T10:00:00Z"}]`,
+				p2:   `[{"id":1,"user":{"login":"alice"},"state":"REQUEST_CHANGES","body":"no","submitted_at":"2026-12-30T10:00:00Z"}]`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Get("page") == "1" {
+						_, _ = w.Write([]byte(tc.p1))
+						return
+					}
+					if tc.p2 != "" {
+						_, _ = w.Write([]byte(tc.p2))
+						return
+					}
+					_, _ = w.Write([]byte(`[]`))
+				}))
+				t.Cleanup(srv.Close)
+				c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_STRICT_TOK"}, WithPageSize(1), WithMaxPages(3))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				_, err = c.ListReviews(context.Background(), "example-org/example-repo", 1)
+				assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+				_, err = c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+				assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			})
+		}
+
+		// Identical overlapping record across pages deduplicates cleanly.
+		overlapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Total-Count", "2")
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"},{"id":2,"user":{"login":"bob"},"state":"COMMENT","submitted_at":"2026-12-30T11:00:00Z"}]`))
+		}))
+		t.Cleanup(overlapSrv.Close)
+		oc, err := New(config.ForgejoConfig{BaseURL: overlapSrv.URL, Identity: "my-reviewer", TokenEnv: "TEST_STRICT_TOK"}, WithPageSize(1), WithMaxPages(3))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		got, err := oc.ListReviews(context.Background(), "example-org/example-repo", 1)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("overlap ListReviews = (%d, %v), want (2, nil)", len(got), err)
+		}
+	})
+
+	// Invalid X-Total-Count header variants fail closed with HISTORY_UNREADABLE.
+	for _, tc := range []struct {
+		name string
+		vals []string
+	}{
+		{name: "alpha", vals: []string{"abc"}},
+		{name: "negative", vals: []string{"-1"}},
+		{name: "overflow", vals: []string{"999999999999999999999999"}},
+		{name: "empty", vals: []string{""}},
+		{name: "multi_value", vals: []string{"1", "2"}},
+	} {
+		t.Run("bad_total_count_"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for _, v := range tc.vals {
+					w.Header().Add("X-Total-Count", v)
+				}
+				_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`))
+			}))
+			t.Cleanup(srv.Close)
+			c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_STRICT_TOK"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.ListReviews(context.Background(), "example-org/example-repo", 1)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			_, err = c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		})
+	}
+
+	// Body-read errors in doJSON distinguish reset, net.Error timeout, and cancellation
+	// from oversized responses.
+	t.Run("doJSON_body_read_error_classification", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			ctxFn       func() (context.Context, context.CancelFunc)
+			bodyErr     error
+			wantCode    contract.RefusalCode
+			wantContain string
+		}{
+			{
+				name:        "connection_reset",
+				ctxFn:       func() (context.Context, context.CancelFunc) { return context.Background(), func() {} },
+				bodyErr:     errors.New("connection reset by peer"),
+				wantCode:    contract.RefusalForgeError,
+				wantContain: "connection reset by peer",
+			},
+			{
+				name:     "net_timeout",
+				ctxFn:    func() (context.Context, context.CancelFunc) { return context.Background(), func() {} },
+				bodyErr:  timeoutNetError{msg: "i/o timeout"},
+				wantCode: contract.RefusalForgeTimeout,
+			},
+			{
+				name: "context_cancelled",
+				ctxFn: func() (context.Context, context.CancelFunc) {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					return ctx, cancel
+				},
+				bodyErr:  context.Canceled,
+				wantCode: contract.RefusalCancelled,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				hc := &http.Client{
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       errReadCloser{err: tc.bodyErr},
+						}, nil
+					}),
+				}
+				c, err := New(config.ForgejoConfig{
+					BaseURL:  "https://forge.example.test",
+					Identity: "my-reviewer",
+					TokenEnv: "TEST_STRICT_TOK",
+				}, WithHTTPClient(hc))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				ctx, cancel := tc.ctxFn()
+				defer cancel()
+				_, err = c.GetIdentity(ctx)
+				assertRefusal(t, err, tc.wantCode)
+				if strings.Contains(err.Error(), "exceeded") {
+					t.Fatalf("body read error misreported as oversized: %q", err.Error())
+				}
+				if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+					t.Fatalf("error %q missing expected detail %q", err.Error(), tc.wantContain)
+				}
+			})
+		}
+	})
 }
