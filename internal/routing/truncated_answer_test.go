@@ -22,7 +22,7 @@ func TestTruncatedAnswerReachesTheNextReviewerOnlyWithoutText(t *testing.T) {
 	t.Parallel()
 	const (
 		rejection   = `"{\"verdict\":\"REQUEST_CHANGES\",\"findings\":[{\"severity\":\"BLOCKER\",\"summ"`
-		openaiUsage = `"usage":{"prompt_tokens":7,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}`
+		openaiUsage = `"usage":{"prompt_tokens":9,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}`
 		anthUsage   = `"usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":2}`
 		openaiRead  = `{"choices":[{"finish_reason":"tool_calls","message":{"content":"I read the diff first.","tool_calls":[{"id":"c","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}],` + openaiUsage + `}`
 		rejects     = `"{\"verdict\":\"REQUEST_CHANGES\",\"findings\":[{\"severity\":\"BLOCKER\",\"summary\":\"s\"}]}"`

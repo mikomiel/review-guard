@@ -33,6 +33,7 @@ var (
 	ansiOtherRegex = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 	pemBlockRegex  = regexp.MustCompile(`(?s)-----BEG` + `IN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	jwtRegex       = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	authValueRegex = regexp.MustCompile(`(?i)((?:\b(?:authorization|x-api-key)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+)[^\s"',;}\[\]]+`)
 	tokenLikeRegex = regexp.MustCompile(`\b(?:ghs|ghp|gho|ghu|ghr)_[A-Za-z0-9_]{8,}\b|\bgithub_pat_[A-Za-z0-9_]{8,}\b|\bsk-[A-Za-z0-9_-]{8,}\b`)
 )
 
@@ -46,6 +47,9 @@ type processSpec struct {
 	onProgress  func()
 	onTurnStart func()
 	streamFn    func(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (streamResult, error)
+	// finishFn, when set, runs after the process exited. It completes the result,
+	// also for a failed run. exitErr is the error of the process, if any.
+	finishFn func(res *streamResult, exitErr error, secrets []string) error
 }
 
 func buildAllowlistedEnv(apiKeyEnv string, extra map[string]string) ([]string, []string) {
@@ -206,6 +210,10 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 	}
 
 	waitErr := cmd.Wait()
+	var finishErr error
+	if spec.finishFn != nil {
+		finishErr = spec.finishFn(&streamRes, waitErr, spec.secrets)
+	}
 
 	if ctx.Err() != nil {
 		if errors.Is(context.Cause(ctx), errStepTimeout) {
@@ -220,6 +228,9 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 		if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
 			return streamRes, ref
 		}
+	}
+	if finishErr != nil {
+		return streamRes, finishErr
 	}
 	if waitErr != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -285,6 +296,7 @@ func redactText(s string, secrets []string) string {
 	out = pemBlockRegex.ReplaceAllString(out, redactedText)
 	out = jwtRegex.ReplaceAllString(out, redactedText)
 	out = tokenLikeRegex.ReplaceAllString(out, redactedText)
+	out = authValueRegex.ReplaceAllString(out, "${1}"+redactedText)
 
 	var b strings.Builder
 	b.Grow(len(out))

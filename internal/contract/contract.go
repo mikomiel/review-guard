@@ -301,6 +301,7 @@ type Verdict struct {
 }
 
 // Usage captures token, tool-call, and latency metrics for a review run.
+// InputTokens does not include the cached tokens, for any backend.
 type Usage struct {
 	InputTokens      int64 `json:"input_tokens,omitzero"`
 	OutputTokens     int64 `json:"output_tokens,omitzero"`
