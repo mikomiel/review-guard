@@ -8,7 +8,7 @@ a volunteer project; review may take time and there is no guaranteed deadline.
 
 ## Local checks
 
-Use Go 1.27.5, Python 3.11+, and
+Use Go 1.27.5, Python 3.13+, and
 [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
 Use a C compiler when running Go's race detector locally (CI always runs
 `-race`).
