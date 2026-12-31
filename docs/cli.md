@@ -219,7 +219,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `diff_bytes` | `int64` | Byte length of the authoritative compare diff. |
 | `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
-| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
+| `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
 

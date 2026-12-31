@@ -58,6 +58,7 @@ type Message struct {
 // error it holds what the paid response still contained.
 type Completion struct {
 	Text      string
+	TextParts []string // the blocks of Text, when the API sends more than one
 	Model     string
 	ToolCalls []ToolCall
 	Usage     contract.Usage
@@ -428,12 +429,13 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode openai response: "+scrub(err.Error(), c.apiKey))
 	}
+	cached := parsed.Usage.PromptTokensDetails.CachedTokens // is part of PromptTokens
 	comp := Completion{
 		Model: parsed.Model,
 		Usage: contract.Usage{
-			InputTokens:     parsed.Usage.PromptTokens,
+			InputTokens:     max(0, parsed.Usage.PromptTokens-cached),
 			OutputTokens:    parsed.Usage.CompletionTokens,
-			CacheReadTokens: parsed.Usage.PromptTokensDetails.CachedTokens,
+			CacheReadTokens: cached,
 		},
 	}
 	if len(parsed.Choices) == 0 {
@@ -607,8 +609,9 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 		}
 	}
 	comp := Completion{
-		Text:  strings.Join(textParts, "\n"),
-		Model: parsed.Model,
+		Text:      strings.Join(textParts, "\n"),
+		TextParts: textParts,
+		Model:     parsed.Model,
 		Usage: contract.Usage{
 			InputTokens:      parsed.Usage.InputTokens,
 			OutputTokens:     parsed.Usage.OutputTokens,
