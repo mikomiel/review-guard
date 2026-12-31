@@ -210,26 +210,32 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 		filesRead = slices.Clone(v.FilesRead)
 	}
 
-	if verdictContainsConfiguredSecret(&v, streamRes.finalText, spec.secrets) {
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
-	}
-
-	rawOut := streamRes.finalText
-	if scrubVerdictPatterns(&v) {
-		if filesRead != nil {
-			filesRead = slices.Clone(v.FilesRead)
-		}
-		if reEncoded, merr := contract.MarshalDeterministicJSON(v); merr == nil {
-			rawOut = string(reEncoded)
-		} else {
-			return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "failed to re-encode redacted reviewer output")
-		}
-	}
-
 	model := streamRes.model
 	if model == "" {
 		model = a.cfg.Model
 	}
+	if verdictContainsConfiguredSecret(&v, model, streamRes.finalText, spec.secrets) {
+		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
+	}
+
+	if scrubbedModel := redactGenericPatterns(model); scrubbedModel != model {
+		if a.cfg.Model != "" && redactGenericPatterns(a.cfg.Model) == a.cfg.Model {
+			model = a.cfg.Model
+		} else {
+			model = ""
+		}
+	}
+
+	scrubVerdictPatterns(&v)
+	if filesRead != nil {
+		filesRead = slices.Clone(v.FilesRead)
+	}
+	reEncoded, merr := contract.MarshalDeterministicJSON(v)
+	if merr != nil {
+		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "failed to encode reviewer output")
+	}
+	rawOut := string(reEncoded)
+
 	usage := streamRes.usage
 	usage.LatencyMS = time.Since(start).Milliseconds()
 
@@ -242,8 +248,8 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 	}, nil
 }
 
-func verdictContainsConfiguredSecret(v *contract.Verdict, raw string, secrets []string) bool {
-	if containsConfiguredSecret(raw, secrets) {
+func verdictContainsConfiguredSecret(v *contract.Verdict, model, raw string, secrets []string) bool {
+	if containsConfiguredSecret(model, secrets) || containsConfiguredSecret(raw, secrets) {
 		return true
 	}
 	if v == nil {
@@ -283,7 +289,7 @@ func containsConfiguredSecret(s string, secrets []string) bool {
 		return false
 	}
 	for _, sec := range secrets {
-		if len(sec) < 4 {
+		if sec == "" {
 			continue
 		}
 		if strings.Contains(s, sec) {

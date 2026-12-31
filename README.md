@@ -58,13 +58,19 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - **Route-specific downscoped tokens:** GitHub App installation tokens are
   capped at `contents: read`, validated before sending and after receiving, and
   discarded uncached on `APP_TOKEN_OVERSCOPED`.
-- **Snapshot confinement:** repository snapshots and tool calls (`read`,
-  `grep`, `find`, `ls`) are confined through pure-Go `os.Root` read-only
-  access, rejecting symlinks, path traversal, and `.git` variants.
+- **Snapshot confinement:** built-in `direct` enforces pure-Go `os.Root`
+  read-only access on all platforms, rejecting symlinks, path traversal, and
+  `.git` variants. External CLI adapters (`pi`, `vibe`, `claude`, `codex`,
+  `command`) run outside `os.Root` with minimal allowlisted env, read-only tool
+  flags, discarded stderr, bounded output, and Unix `Setpgid` process-group
+  reaping by default, plus optional Linux Bubblewrap (`sandbox = "bwrap"`) for
+  OS-level read-only snapshot confinement.
 - **Fail-closed fork policy:** fork pull requests are refused by default
   (`FORK_HEAD`); enabling `allow_fork_reviews` still refuses unless the active
   reviewer is explicitly listed in `fork_allowed_reviewers`
-  (`FORK_REVIEWER_REFUSED`).
+  (`FORK_REVIEWER_REFUSED`). Operators enabling `allow_fork_reviews` should
+  only list `direct` or externally/`bwrap`-confined reviewers in
+  `fork_allowed_reviewers`.
 - **No inline secrets & content-free telemetry:** credentials load only from
   `0600` files, environment variables, or commands. `stderr` emits content-free
   `review_step` JSON events without diffs, PR text, verdicts, keys, or tokens.

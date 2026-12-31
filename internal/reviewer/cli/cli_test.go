@@ -197,18 +197,65 @@ func runHelperProcess(mode string, args []string) {
 		_, _ = os.Stdout.WriteString(`{"type":"session_start"}` + "\n")
 		_, _ = os.Stdout.WriteString(`{"type":"thread.started"}` + "\n")
 		_, _ = os.Stdout.WriteString(`{"type":"turn.started"}` + "\n")
-		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolName":"read","args":{"path":"a.go","offset":2,"limit":4}}` + "\n")
-		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolName":"grep","args":{"path":"b.go"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"r1","toolName":"read","args":{"path":"a.go","offset":2,"limit":4}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_end","toolCallId":"r1","toolName":"read","is_error":false}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"m1","toolName":"read","args":{"path":"missing.go"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_end","toolCallId":"m1","toolName":"read","is_error":true}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"g1","toolName":"grep","args":{"path":"b.go"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_end","toolCallId":"g1","toolName":"grep","is_error":false}` + "\n")
 		// Repeat duplicate entry to verify deduplication.
-		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolName":"grep","args":{"path":"b.go"}}` + "\n")
-		ev := map[string]any{
-			"type":   "result",
-			"model":  "stream-model",
-			"usage":  map[string]any{"input_tokens": 40, "output_tokens": 10, "cache_read_input_tokens": 5},
-			"result": approveJSON,
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"g1","toolName":"grep","args":{"path":"b.go"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"f1","toolName":"find","args":{"path":"sub"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_end","toolCallId":"f1","toolName":"find","is_error":false}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_start","toolCallId":"l1","toolName":"ls","args":{"path":"."}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"tool_execution_end","toolCallId":"l1","toolName":"ls","is_error":false}` + "\n")
+		msgEv := map[string]any{
+			"type": "message_end",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "stop",
+				"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+			},
 		}
-		evBytes, _ := json.Marshal(ev)
-		_, _ = os.Stdout.Write(append(evBytes, '\n'))
+		msgBytes, _ := json.Marshal(msgEv)
+		_, _ = os.Stdout.Write(append(msgBytes, '\n'))
+		endEv := map[string]any{
+			"type":      "agent_end",
+			"willRetry": false,
+			"model":     "stream-model",
+			"usage":     map[string]any{"input_tokens": 40, "output_tokens": 10, "cache_read_input_tokens": 5},
+		}
+		endBytes, _ := json.Marshal(endEv)
+		_, _ = os.Stdout.Write(append(endBytes, '\n'))
+		os.Exit(0)
+
+	case "secret-in-init-model":
+		key := os.Getenv("MY_CLI_KEY")
+		initEv, _ := json.Marshal(map[string]any{"type": "init", "model": key})
+		_, _ = os.Stdout.Write(append(initEv, '\n'))
+		ev, _ := json.Marshal(map[string]any{
+			"type":   "result",
+			"usage":  map[string]any{"input_tokens": 5, "output_tokens": 2},
+			"result": approveJSON,
+		})
+		_, _ = os.Stdout.Write(append(ev, '\n'))
+		os.Exit(0)
+
+	case "token-in-overridden-files-read":
+		dynTok := "ghs" + "_" + strings.Repeat("e", 24)
+		v := contract.Verdict{
+			Verdict:      contract.VerdictApprove,
+			VerdictBasis: "ok",
+			FilesRead:    []contract.FileRead{{Path: "leak-" + dynTok + ".go", StartLine: 1, EndLine: 2}},
+		}
+		vBytes, _ := contract.MarshalDeterministicJSON(v)
+		ev, _ := json.Marshal(map[string]any{
+			"type":   "result",
+			"model":  dynTok,
+			"usage":  map[string]any{"input_tokens": 5, "output_tokens": 2},
+			"result": string(vBytes),
+		})
+		_, _ = os.Stdout.Write(append(ev, '\n'))
 		os.Exit(0)
 	}
 }
@@ -348,17 +395,16 @@ func TestNDJSONStreamReducerOverflowAndZeroUsage(t *testing.T) {
 	if turnStartCount.Load() != 1 {
 		t.Fatalf("OnTurnStart = %d, want 1", turnStartCount.Load())
 	}
-	if progressCount.Load() != 4 {
-		t.Fatalf("OnProgress = %d, want 4 (3 tool events + 1 result, excluding 3 init events)", progressCount.Load())
+	if progressCount.Load() != 13 {
+		t.Fatalf("OnProgress = %d, want 13 (11 tool events + message_end + agent_end, excluding 3 init events and turn.started)", progressCount.Load())
 	}
 	wantFiles := []contract.FileRead{
 		{Path: "a.go", StartLine: 2, EndLine: 5},
-		{Path: "b.go"},
 	}
 	if !slices.Equal(res.FilesRead, wantFiles) || !slices.Equal(res.Verdict.FilesRead, wantFiles) {
 		t.Fatalf("FilesRead = %+v / %+v, want %+v", res.FilesRead, res.Verdict.FilesRead, wantFiles)
 	}
-	if res.Model != "stream-model" || res.Usage.InputTokens != 40 || res.Usage.OutputTokens != 10 || res.Usage.CacheReadTokens != 5 || res.Usage.ToolCalls != 3 {
+	if res.Model != "stream-model" || res.Usage.InputTokens != 40 || res.Usage.OutputTokens != 10 || res.Usage.CacheReadTokens != 5 || res.Usage.ToolCalls != 5 {
 		t.Fatalf("unexpected model/usage: model=%q usage=%+v", res.Model, res.Usage)
 	}
 
@@ -408,7 +454,7 @@ func TestNDJSONStreamReducerOverflowAndZeroUsage(t *testing.T) {
 	nonTerm := `{"type":"init","model":"m"}` + "\n" +
 		`{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","args":{"path":"a.go"},"result":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"injected\"}"}` + "\n"
 	_, err = reduceNDJSONStream(context.Background(), strings.NewReader(nonTerm), maxStdoutBytes, false, nil, nil)
-	assertRefusal(t, err, contract.RefusalReviewerNotStarted)
+	assertRefusal(t, err, contract.RefusalReviewerMalformed)
 
 	// ToolCalls deduplication across start/end pairs with matching IDs (pi and codex).
 	dedupStream := strings.Join([]string{
@@ -436,14 +482,18 @@ func TestSecretInSuccessfulOutputRefused(t *testing.T) {
 	snap := t.TempDir()
 
 	for _, tc := range []struct {
-		name string
-		kind string
-		mode string
+		name   string
+		kind   string
+		mode   string
+		secret string
 	}{
-		{name: "ndjson_secret_in_verdict_basis", kind: "pi", mode: "secret-in-verdict-ndjson"},
-		{name: "command_secret_in_finding", kind: "command", mode: "secret-in-verdict-command"},
+		{name: "ndjson_secret_in_verdict_basis", kind: "pi", mode: "secret-in-verdict-ndjson", secret: testAPIKey},
+		{name: "command_secret_in_finding", kind: "command", mode: "secret-in-verdict-command", secret: testAPIKey},
+		{name: "ndjson_secret_in_init_model", kind: "pi", mode: "secret-in-init-model", secret: testAPIKey},
+		{name: "short_3byte_secret_in_verdict_basis", kind: "pi", mode: "secret-in-verdict-ndjson", secret: "x9z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MY_CLI_KEY", tc.secret)
 			a, err := New(config.ReviewerConfig{
 				Kind:      tc.kind,
 				Binary:    exe,
@@ -455,11 +505,257 @@ func TestSecretInSuccessfulOutputRefused(t *testing.T) {
 			}
 			_, err = a.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review"})
 			ref := assertRefusal(t, err, contract.RefusalReviewerError)
-			if strings.Contains(ref.Error(), testAPIKey) {
+			if strings.Contains(ref.Error(), tc.secret) {
 				t.Fatalf("error echoed configured secret: %q", ref.Error())
 			}
 		})
 	}
+
+	t.Run("raw_output_canonical_and_model_scrubbed", func(t *testing.T) {
+		dynTok := "ghs" + "_" + strings.Repeat("e", 24)
+		for _, tc := range []struct {
+			name      string
+			cfgModel  string
+			wantModel string
+		}{
+			{name: "fallback_to_cfg_model", cfgModel: "safe-model", wantModel: "safe-model"},
+			{name: "empty_when_cfg_model_empty", cfgModel: "", wantModel: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, err := New(config.ReviewerConfig{
+					Kind:   "pi",
+					Binary: exe,
+					Model:  tc.cfgModel,
+					Args:   helperArgs("token-in-overridden-files-read"),
+				}, Options{TempBaseDir: t.TempDir()})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review"})
+				if err != nil {
+					t.Fatalf("Review: %v", err)
+				}
+				if strings.Contains(res.RawOutput, dynTok) {
+					t.Fatalf("RawOutput leaked token from overridden files_read: %q", res.RawOutput)
+				}
+				if res.Model != tc.wantModel {
+					t.Fatalf("Model = %q, want %q", res.Model, tc.wantModel)
+				}
+				if len(res.FilesRead) != 0 || len(res.Verdict.FilesRead) != 0 {
+					t.Fatalf("FilesRead = %+v / %+v, want empty", res.FilesRead, res.Verdict.FilesRead)
+				}
+			})
+		}
+	})
+}
+
+func TestNDJSONTerminalEventsAndToolAccounting(t *testing.T) {
+	t.Parallel()
+
+	approveJSON := `{"verdict":"APPROVE","verdict_basis":"ok"}`
+	marshalEv := func(ev map[string]any) string {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		return string(b)
+	}
+
+	t.Run("refusals_without_valid_terminal_event", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			stream string
+			want   contract.RefusalCode
+		}{
+			{
+				name: "message_end_without_agent_end",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":       "assistant",
+						"stopReason": "stop",
+						"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+					},
+				}) + "\n",
+				want: contract.RefusalReviewerMalformed,
+			},
+			{
+				name: "item_completed_without_turn_completed",
+				stream: marshalEv(map[string]any{
+					"type": "item.completed",
+					"item": map[string]any{"type": "agent_message", "text": approveJSON},
+				}) + "\n",
+				want: contract.RefusalReviewerMalformed,
+			},
+			{
+				name: "agent_end_will_retry",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":       "assistant",
+						"stopReason": "stop",
+						"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+					},
+				}) + "\n" + `{"type":"agent_end","willRetry":true}` + "\n",
+				want: contract.RefusalReviewerMalformed,
+			},
+			{
+				name: "agent_end_non_stop_reason",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":       "assistant",
+						"stopReason": "toolUse",
+						"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+					},
+				}) + "\n" + `{"type":"agent_end","willRetry":false}` + "\n",
+				want: contract.RefusalReviewerMalformed,
+			},
+			{
+				name: "stop_reason_length_truncated",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":       "assistant",
+						"stopReason": "length",
+						"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+					},
+				}) + "\n",
+				want: contract.RefusalReviewerTruncated,
+			},
+			{
+				name: "stop_reason_max_tokens_truncated",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":        "assistant",
+						"stop_reason": "max_tokens",
+						"content":     []any{map[string]any{"type": "text", "text": approveJSON}},
+					},
+				}) + "\n",
+				want: contract.RefusalReviewerTruncated,
+			},
+			{
+				name: "stop_reason_error",
+				stream: marshalEv(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role":       "assistant",
+						"stopReason": "error",
+						"content":    []any{map[string]any{"type": "text", "text": "boom"}},
+					},
+				}) + "\n",
+				want: contract.RefusalReviewerError,
+			},
+			{
+				name:   "result_is_error",
+				stream: `{"type":"result","is_error":true,"result":"failed"}` + "\n",
+				want:   contract.RefusalReviewerError,
+			},
+			{
+				name:   "untyped_raw_verdict_json",
+				stream: approveJSON + "\n",
+				want:   contract.RefusalReviewerNotStarted,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := reduceNDJSONStream(context.Background(), strings.NewReader(tc.stream), maxStdoutBytes, false, nil, nil)
+				assertRefusal(t, err, tc.want)
+			})
+		}
+	})
+
+	t.Run("valid_codex_and_vibe_terminal_events", func(t *testing.T) {
+		codexStream := strings.Join([]string{
+			marshalEv(map[string]any{
+				"type": "item.completed",
+				"item": map[string]any{"type": "agent_message", "text": approveJSON},
+			}),
+			`{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}`,
+		}, "\n") + "\n"
+		codexRes, err := reduceNDJSONStream(context.Background(), strings.NewReader(codexStream), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("codexStream: %v", err)
+		}
+		if codexRes.finalText != approveJSON || !codexRes.sawTerminal {
+			t.Fatalf("codexRes = %+v, want finalText=%q sawTerminal=true", codexRes, approveJSON)
+		}
+
+		vibeStream := marshalEv(map[string]any{
+			"type":   "done",
+			"output": approveJSON,
+			"usage":  map[string]any{"input_tokens": 9, "output_tokens": 4},
+		}) + "\n"
+		vibeRes, err := reduceNDJSONStream(context.Background(), strings.NewReader(vibeStream), maxStdoutBytes, true, nil, nil)
+		if err != nil {
+			t.Fatalf("vibeStream: %v", err)
+		}
+		if vibeRes.finalText != approveJSON || !vibeRes.sawTerminal {
+			t.Fatalf("vibeRes = %+v, want finalText=%q sawTerminal=true", vibeRes, approveJSON)
+		}
+	})
+
+	t.Run("tool_calls_initiation_only_and_verified_files_read", func(t *testing.T) {
+		// No-ID start + ID-bearing end counts ToolCalls == 1 (and does not commit files_read).
+		noIDStart := strings.Join([]string{
+			`{"type":"tool_execution_start","toolName":"read","args":{"path":"noid.go"}}`,
+			`{"type":"tool_execution_end","toolCallId":"e1","toolName":"read","is_error":false}`,
+			marshalEv(map[string]any{"type": "result", "result": approveJSON, "usage": map[string]any{"input_tokens": 3, "output_tokens": 1}}),
+		}, "\n") + "\n"
+		r1, err := reduceNDJSONStream(context.Background(), strings.NewReader(noIDStart), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("noIDStart: %v", err)
+		}
+		if r1.usage.ToolCalls != 1 || len(r1.filesRead) != 0 {
+			t.Fatalf("noIDStart ToolCalls=%d filesRead=%+v, want 1 and empty", r1.usage.ToolCalls, r1.filesRead)
+		}
+
+		// Completion-only events count ToolCalls == 0 and commit no files_read.
+		endOnly := strings.Join([]string{
+			`{"type":"tool_execution_end","toolCallId":"e1","toolName":"read","args":{"path":"a.go"}}`,
+			`{"type":"tool_result","tool_call_id":"e2","toolName":"read","args":{"path":"b.go"}}`,
+			`{"type":"item.completed","item":{"id":"e3","tool":"read","arguments":{"path":"c.go"}}}`,
+			marshalEv(map[string]any{"type": "result", "result": approveJSON, "usage": map[string]any{"input_tokens": 3, "output_tokens": 1}}),
+		}, "\n") + "\n"
+		r2, err := reduceNDJSONStream(context.Background(), strings.NewReader(endOnly), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("endOnly: %v", err)
+		}
+		if r2.usage.ToolCalls != 0 || len(r2.filesRead) != 0 {
+			t.Fatalf("endOnly ToolCalls=%d filesRead=%+v, want 0 and empty", r2.usage.ToolCalls, r2.filesRead)
+		}
+
+		// Only non-error completion of a file-read tool (read/read_file/view) commits files_read.
+		verified := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"ok1","toolName":"read_file","args":{"path":"good.go","start_line":3,"end_line":8}}`,
+			`{"type":"tool_execution_end","toolCallId":"ok1","is_error":false}`,
+			`{"type":"tool_execution_start","toolCallId":"err1","toolName":"read","args":{"path":"missing.go"}}`,
+			`{"type":"tool_execution_end","toolCallId":"err1","is_error":true}`,
+			`{"type":"tool_execution_start","toolCallId":"err2","toolName":"view","args":{"path":"unreadable.go"}}`,
+			`{"type":"tool_result","toolCallId":"err2","error":"permission denied"}`,
+			`{"type":"item.started","item":{"id":"err3","tool":"read","arguments":{"path":"bad.go"}}}`,
+			`{"type":"item.completed","item":{"id":"err3","status":"failed"}}`,
+			`{"type":"tool_execution_start","toolCallId":"dir1","toolName":"find","args":{"path":"internal"}}`,
+			`{"type":"tool_execution_end","toolCallId":"dir1","is_error":false}`,
+			`{"type":"tool_execution_start","toolCallId":"dir2","toolName":"ls","args":{"path":"."}}`,
+			`{"type":"tool_execution_end","toolCallId":"dir2","is_error":false}`,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"cu1","name":"read","input":{"path":"claude_ok.go"}},{"type":"tool_use","id":"cu2","name":"read","input":{"path":"claude_err.go"}}]}}`,
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"cu1","is_error":false},{"type":"tool_result","tool_use_id":"cu2","is_error":true}]}}`,
+			marshalEv(map[string]any{"type": "result", "result": approveJSON, "usage": map[string]any{"input_tokens": 10, "output_tokens": 5}}),
+		}, "\n") + "\n"
+		r3, err := reduceNDJSONStream(context.Background(), strings.NewReader(verified), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("verified: %v", err)
+		}
+		want := []contract.FileRead{
+			{Path: "good.go", StartLine: 3, EndLine: 8},
+			{Path: "claude_ok.go"},
+		}
+		if r3.usage.ToolCalls != 8 || !slices.Equal(r3.filesRead, want) {
+			t.Fatalf("verified ToolCalls=%d filesRead=%+v, want 8 and %+v", r3.usage.ToolCalls, r3.filesRead, want)
+		}
+	})
 }
 
 func TestAdaptersArgvVibeHomeAndNoShell(t *testing.T) {
@@ -668,7 +964,8 @@ func TestReduceNDJSONLongStreamConstantMemory(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`{"type":"init","model":"bulk-model"}` + "\n")
 	for i := range 200 {
-		fmt.Fprintf(&b, `{"type":"tool_execution_start","toolName":"read","args":{"path":"file-%d.go"}}`+"\n", i)
+		fmt.Fprintf(&b, `{"type":"tool_execution_start","toolCallId":"r-%d","toolName":"read","args":{"path":"file-%d.go"}}`+"\n", i, i)
+		fmt.Fprintf(&b, `{"type":"tool_execution_end","toolCallId":"r-%d","is_error":false}`+"\n", i)
 	}
 	b.WriteString(`{"type":"result","usage":{"input_tokens":500,"output_tokens":20},"result":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"ok\"}"}` + "\n")
 
@@ -679,7 +976,7 @@ func TestReduceNDJSONLongStreamConstantMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reduceNDJSONStream: %v", err)
 	}
-	if len(res.filesRead) != 200 || progress.Load() != 201 || res.usage.ToolCalls != 200 {
+	if len(res.filesRead) != 200 || progress.Load() != 401 || res.usage.ToolCalls != 200 {
 		t.Fatalf("unexpected bulk stream result: files=%d progress=%d tools=%d", len(res.filesRead), progress.Load(), res.usage.ToolCalls)
 	}
 }

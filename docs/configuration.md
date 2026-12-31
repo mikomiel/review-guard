@@ -40,7 +40,7 @@
 | `[forge.github]` | **Implemented (M1)** |
 | `[forge.forgejo]` | Schema validated now; Forgejo adapter **planned for M4** |
 | `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
-| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | Schema validated now; CLI adapters **planned for M2.2** |
+| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
 | `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
@@ -97,14 +97,21 @@ and be unique case-insensitively.
 
 `binary` is rejected for `kind = "direct"`.
 
-### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(planned for M2.2)*
+### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(implemented in M2.2)*
 
-Validated statically now; rejected by `review-guard review` (skipped as `REVIEWER_UNAVAILABLE` during fallback chains) until M2.2:
+External CLI adapters run outside `os.Root` with a minimal allowlisted
+environment, read-only tool flags, discarded stderr, bounded output, and Unix
+`Setpgid` process-group reaping (plus optional Linux Bubblewrap confinement
+when `sandbox = "bwrap"`). Only list `direct` or externally/`bwrap`-confined
+reviewers in `policy.fork_allowed_reviewers` when `allow_fork_reviews = true`.
 
-| Key | Rules |
-| --- | --- |
-| `binary` | Required for `command`; optional for others. Absolute path without `..` or bare binary name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`); no whitespace, NUL, or shell metacharacters. |
-| `args` | Optional string slice; no NUL bytes. |
+| Key | Default | Rules |
+| --- | --- | --- |
+| `binary` | — | Required for `command`; optional for others. Absolute path without `..` or bare binary name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`); no whitespace, NUL, or shell metacharacters. Missing binaries fail closed with `REVIEWER_UNAVAILABLE`. |
+| `args` | `[]` | Optional string slice; no NUL bytes. |
+| `sandbox` | `""` (`"none"`) | Optional: `""`, `"none"`, or `"bwrap"` (rejected on `kind = "direct"`). `"bwrap"` requires Linux Bubblewrap on `PATH` and fails closed with `REVIEWER_UNAVAILABLE` otherwise. |
+| `max_turns` | `20` | Forwarded to `claude`; ignored by other CLI adapters. |
+| `max_tokens` | `0` | Applies to `kind = "direct"` only. |
 
 ## `[routing]`
 

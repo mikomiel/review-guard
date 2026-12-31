@@ -16,13 +16,16 @@ import (
 const maxNDJSONLineBytes int64 = 4 << 20
 
 type streamResult struct {
-	finalText       string
-	model           string
-	usage           contract.Usage
-	filesRead       []contract.FileRead
-	sawUsageField   bool
-	sawPositiveUse  bool
-	sawProgressEvnt bool
+	finalText         string
+	lastAssistantText string
+	lastStopReason    string
+	model             string
+	usage             contract.Usage
+	filesRead         []contract.FileRead
+	sawUsageField     bool
+	sawPositiveUse    bool
+	sawProgressEvnt   bool
+	sawTerminal       bool
 }
 
 func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgress, _ func()) (streamResult, error) {
@@ -56,6 +59,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 	var totalBytes int64
 	seenFiles := make(map[contract.FileRead]struct{})
 	seenCalls := make(map[string]struct{})
+	pendingReads := make(map[string]contract.FileRead)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -75,7 +79,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, onProgress, onTurnStart); err != nil {
+			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart); err != nil {
 				return streamResult{}, err
 			}
 		}
@@ -93,6 +97,12 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 	}
 	if requireUsage && !out.sawPositiveUse {
 		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer did not report positive token usage")
+	}
+	if !out.sawTerminal {
+		if !out.sawProgressEvnt && strings.TrimSpace(out.lastAssistantText) == "" {
+			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without reaching a terminal event")
+		}
+		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer exited without a terminal completion event")
 	}
 	if strings.TrimSpace(out.finalText) == "" {
 		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without producing a verdict message")
@@ -121,18 +131,10 @@ func readBoundedLine(br *bufio.Reader, maxLen int64) (line []byte, eof bool, ove
 	}
 }
 
-func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, onProgress, onTurnStart func()) error {
+func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead, onProgress, onTurnStart func()) error {
 	var ev map[string]any
 	if err := json.Unmarshal(line, &ev); err != nil {
 		return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer emitted invalid NDJSON event")
-	}
-	if _, hasVerdict := ev["verdict"]; hasVerdict && ev["type"] == nil {
-		out.finalText = string(line)
-		out.sawProgressEvnt = true
-		if onProgress != nil {
-			onProgress()
-		}
-		return nil
 	}
 
 	evType, _ := ev["type"].(string)
@@ -152,7 +154,7 @@ func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.File
 
 	extractModel(ev, out)
 	extractUsage(ev, out)
-	extractFilesRead(lowerType, ev, out, seenFiles, seenCalls)
+	handleToolEvents(lowerType, ev, out, seenFiles, seenCalls, pendingReads)
 
 	if isProgressEvent(lowerType, ev) {
 		out.sawProgressEvnt = true
@@ -161,15 +163,12 @@ func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.File
 		}
 	}
 
-	if text := extractFinalText(lowerType, ev); strings.TrimSpace(text) != "" {
-		out.finalText = text
-	}
-	return nil
+	return applyTerminalState(lowerType, ev, out)
 }
 
 func isProgressEvent(lowerType string, ev map[string]any) bool {
 	switch lowerType {
-	case "assistant", "message", "message_end", "message_update",
+	case "assistant", "message", "message_end", "message_update", "agent_end",
 		"tool_execution_start", "tool_execution_end", "tool_call", "tool_result", "tool_use",
 		"item.started", "item.completed", "turn.completed",
 		"content_block_start", "content_block_delta", "result", "final", "done":
@@ -246,27 +245,48 @@ func readInt64(m map[string]any, keys ...string) intField {
 	return intField{}
 }
 
-func extractFilesRead(lowerType string, ev map[string]any, out *streamResult, seen map[contract.FileRead]struct{}, seenCalls map[string]struct{}) {
-	// Top-level tool event (pi, vibe, generic).
-	if name := firstString(ev, "toolName", "tool_name", "tool"); isInspectionTool(name) {
-		id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
-		isInit := lowerType == "tool_execution_start" || lowerType == "tool_call" || lowerType == "tool_use"
-		recordToolCall(id, isInit, out, seenCalls)
-		if args := firstMap(ev, "args", "input", "arguments"); args != nil {
-			recordFileRead(args, out, seen)
-		}
-	}
-	// Nested item (codex).
-	if item, ok := ev["item"].(map[string]any); ok {
-		if name := firstString(item, "tool", "tool_name", "name"); isInspectionTool(name) {
-			id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
-			recordToolCall(id, lowerType == "item.started", out, seenCalls)
-			if args := firstMap(item, "arguments", "args", "input"); args != nil {
-				recordFileRead(args, out, seen)
+func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead) {
+	switch lowerType {
+	case "tool_execution_start", "tool_call", "tool_use":
+		if name := firstString(ev, "toolName", "tool_name", "tool"); isInspectionTool(name) {
+			id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
+			recordToolCallInit(id, out, seenCalls)
+			if isFileReadTool(name) && id != "" {
+				if args := firstMap(ev, "args", "input", "arguments"); args != nil {
+					if entry, ok := buildFileRead(args); ok {
+						pendingReads[id] = entry
+					}
+				}
 			}
 		}
+
+	case "item.started":
+		if item, ok := ev["item"].(map[string]any); ok {
+			if name := firstString(item, "tool", "tool_name", "name"); isInspectionTool(name) {
+				id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
+				recordToolCallInit(id, out, seenCalls)
+				if isFileReadTool(name) && id != "" {
+					if args := firstMap(item, "arguments", "args", "input"); args != nil {
+						if entry, ok := buildFileRead(args); ok {
+							pendingReads[id] = entry
+						}
+					}
+				}
+			}
+		}
+
+	case "tool_execution_end", "tool_result":
+		id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
+		commitPendingRead(id, ev, out, seenFiles, pendingReads)
+
+	case "item.completed":
+		if item, ok := ev["item"].(map[string]any); ok {
+			id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
+			commitPendingRead(id, ev, out, seenFiles, pendingReads)
+		}
 	}
-	// Nested tool_use blocks inside message.content (claude, pi).
+
+	// Nested assistant tool_use blocks (claude, pi) are initiation events.
 	if msg, ok := ev["message"].(map[string]any); ok {
 		if content, ok := msg["content"].([]any); ok {
 			for _, elem := range content {
@@ -283,42 +303,132 @@ func extractFilesRead(lowerType string, ev map[string]any, out *streamResult, se
 					continue
 				}
 				id := firstString(block, "id", "toolCallId", "tool_call_id", "call_id")
-				recordToolCall(id, true, out, seenCalls)
-				if args := firstMap(block, "input", "args", "arguments"); args != nil {
-					recordFileRead(args, out, seen)
+				recordToolCallInit(id, out, seenCalls)
+				if isFileReadTool(name) && id != "" {
+					if args := firstMap(block, "input", "args", "arguments"); args != nil {
+						if entry, ok := buildFileRead(args); ok {
+							pendingReads[id] = entry
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Nested tool_result blocks inside user message.content (claude).
+	if lowerType == "user" {
+		if msg, ok := ev["message"].(map[string]any); ok {
+			if content, ok := msg["content"].([]any); ok {
+				for _, elem := range content {
+					block, ok := elem.(map[string]any)
+					if !ok {
+						continue
+					}
+					if bType, _ := block["type"].(string); bType != "tool_result" {
+						continue
+					}
+					id := firstString(block, "tool_use_id", "toolCallId", "tool_call_id", "call_id", "id")
+					commitPendingRead(id, block, out, seenFiles, pendingReads)
 				}
 			}
 		}
 	}
 }
 
-func recordToolCall(id string, isInit bool, out *streamResult, seenCalls map[string]struct{}) {
+func recordToolCallInit(id string, out *streamResult, seenCalls map[string]struct{}) {
 	if id != "" {
 		if _, dup := seenCalls[id]; dup {
 			return
 		}
 		seenCalls[id] = struct{}{}
-		out.usage.ToolCalls++
-		return
 	}
-	if isInit {
-		out.usage.ToolCalls++
-	}
+	out.usage.ToolCalls++
 }
 
-func isInspectionTool(name string) bool {
+func commitPendingRead(id string, ev map[string]any, out *streamResult, seenFiles map[contract.FileRead]struct{}, pendingReads map[string]contract.FileRead) {
+	if id == "" {
+		return
+	}
+	entry, ok := pendingReads[id]
+	if !ok {
+		return
+	}
+	delete(pendingReads, id)
+	if eventHasError(ev) {
+		return
+	}
+	if _, dup := seenFiles[entry]; dup {
+		return
+	}
+	seenFiles[entry] = struct{}{}
+	out.filesRead = append(out.filesRead, entry)
+}
+
+func eventHasError(ev map[string]any) bool {
+	if mapHasError(ev) {
+		return true
+	}
+	if item, ok := ev["item"].(map[string]any); ok {
+		return mapHasError(item)
+	}
+	return false
+}
+
+func mapHasError(m map[string]any) bool {
+	if v, ok := m["is_error"].(bool); ok && v {
+		return true
+	}
+	if v, ok := m["isError"].(bool); ok && v {
+		return true
+	}
+	if raw, exists := m["error"]; exists && raw != nil {
+		switch v := raw.(type) {
+		case bool:
+			if v {
+				return true
+			}
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	if status, ok := m["status"].(string); ok {
+		switch strings.ToLower(status) {
+		case "error", "failed":
+			return true
+		}
+	}
+	return false
+}
+
+func isFileReadTool(name string) bool {
 	switch strings.ToLower(name) {
-	case "read", "read_file", "view", "grep", "grep_search", "find", "ls", "list_dir", "glob", "search_files":
+	case "read", "read_file", "view":
 		return true
 	default:
 		return false
 	}
 }
 
-func recordFileRead(args map[string]any, out *streamResult, seen map[contract.FileRead]struct{}) {
-	p := firstString(args, "path", "file_path", "filePath", "filepath", "dir", "directory")
+func isInspectionTool(name string) bool {
+	if isFileReadTool(name) {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "grep", "grep_search", "find", "ls", "list_dir", "glob", "search_files":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildFileRead(args map[string]any) (contract.FileRead, bool) {
+	p := firstString(args, "path", "file_path", "filePath", "filepath")
 	if strings.TrimSpace(p) == "" {
-		return
+		return contract.FileRead{}, false
 	}
 	start := int(readInt64(args, "start_line", "offset").val)
 	end := int(readInt64(args, "end_line").val)
@@ -333,69 +443,113 @@ func recordFileRead(args map[string]any, out *streamResult, seen map[contract.Fi
 	if end < 0 || (end > 0 && start > end) {
 		end = 0
 	}
-	entry := contract.FileRead{Path: p, StartLine: start, EndLine: end}
-	if _, dup := seen[entry]; dup {
-		return
-	}
-	seen[entry] = struct{}{}
-	out.filesRead = append(out.filesRead, entry)
+	return contract.FileRead{Path: p, StartLine: start, EndLine: end}, true
 }
 
-// extractFinalText accepts verdict text strictly from explicit terminal
-// assistant/result events, never from tool calls, tool outputs, or non-terminal
-// events that happen to carry a "result" or "final_output" field.
-func extractFinalText(lowerType string, ev map[string]any) string {
+// applyTerminalState tracks intermediate assistant text/stop reasons and
+// promotes finalText strictly on explicit terminal events.
+func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) error {
 	switch lowerType {
 	case "result":
 		if isErr, _ := ev["is_error"].(bool); isErr {
-			return ""
+			return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer reported error result")
 		}
 		if s, ok := ev["result"].(string); ok && strings.TrimSpace(s) != "" {
-			return s
+			out.finalText = s
 		}
+		out.sawTerminal = true
+
 	case "message_end":
 		if msg, ok := ev["message"].(map[string]any); ok {
 			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
+				stopReason := strings.ToLower(firstString(msg, "stopReason", "stop_reason"))
+				if stopReason == "" {
+					stopReason = strings.ToLower(firstString(ev, "stopReason", "stop_reason"))
+				}
+				switch stopReason {
+				case "error":
+					return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer assistant message stopped with error")
+				case "length", "max_tokens":
+					return contract.NewRefusal(contract.RefusalReviewerTruncated, "CLI reviewer assistant message was truncated")
+				}
+				if stopReason != "" {
+					out.lastStopReason = stopReason
+				}
 				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-					return s
+					out.lastAssistantText = s
 				}
 			}
 		}
-	case "turn.completed":
-		if s, ok := ev["final_output"].(string); ok && strings.TrimSpace(s) != "" {
-			return s
+
+	case "agent_end":
+		if willRetry, _ := ev["willRetry"].(bool); willRetry {
+			return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer ended with pending retry")
 		}
-		if msg, ok := ev["message"].(map[string]any); ok {
-			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
-				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-					return s
-				}
-			}
+		if willRetry, _ := ev["will_retry"].(bool); willRetry {
+			return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer ended with pending retry")
 		}
+		if out.lastStopReason != "" && out.lastStopReason != "stop" {
+			return contract.NewRefusal(contract.RefusalReviewerMalformed, fmt.Sprintf("CLI reviewer ended with stop reason %q", out.lastStopReason))
+		}
+		if strings.TrimSpace(out.lastAssistantText) != "" {
+			out.finalText = out.lastAssistantText
+		}
+		out.sawTerminal = true
+
 	case "item.completed":
 		if item, ok := ev["item"].(map[string]any); ok {
-			itype, _ := item["type"].(string)
-			switch strings.ToLower(itype) {
+			itype := strings.ToLower(firstString(item, "type"))
+			switch itype {
 			case "agent_message", "assistant_message":
 				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
-					return s
-				}
-				if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
-					return s
+					out.lastAssistantText = s
+				} else if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
+					out.lastAssistantText = s
 				}
 			case "message":
 				if role, _ := item["role"].(string); strings.EqualFold(role, "assistant") {
 					if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
-						return s
-					}
-					if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
-						return s
+						out.lastAssistantText = s
+					} else if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
+						out.lastAssistantText = s
 					}
 				}
 			}
 		}
+
+	case "turn.completed":
+		if s, ok := ev["final_output"].(string); ok && strings.TrimSpace(s) != "" {
+			out.finalText = s
+		} else if msg, ok := ev["message"].(map[string]any); ok {
+			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
+				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
+					out.finalText = s
+				}
+			}
+		}
+		if strings.TrimSpace(out.finalText) == "" && strings.TrimSpace(out.lastAssistantText) != "" {
+			out.finalText = out.lastAssistantText
+		}
+		out.sawTerminal = true
+
+	case "done", "final":
+		if s := firstString(ev, "final_output", "result", "output", "text"); strings.TrimSpace(s) != "" {
+			out.finalText = s
+		} else if s := extractContentText(ev["content"]); strings.TrimSpace(s) != "" {
+			out.finalText = s
+		} else if msg, ok := ev["message"].(map[string]any); ok {
+			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
+				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
+					out.finalText = s
+				}
+			}
+		}
+		if strings.TrimSpace(out.finalText) == "" && strings.TrimSpace(out.lastAssistantText) != "" {
+			out.finalText = out.lastAssistantText
+		}
+		out.sawTerminal = true
 	}
-	return ""
+	return nil
 }
 
 func extractContentText(raw any) string {
