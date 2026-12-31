@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub CLI (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter exists as a package, but no command contacts Forgejo yet; `eval` uses only its local repository reader. External classifiers and local `pre-review` (M4.3) are **planned**.
+- Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. External classifiers and local `pre-review` (M4.3) are **planned**.
 
 ## Global Options and Commands
 
@@ -95,13 +95,14 @@ Default permissions in the generated manifest are `contents: read`, `pull_reques
 Validates the TOML configuration, private-key file permissions, local `git` availability, and (with `--probe`) GitHub App identity, downscoped installation token minting, and REST/GraphQL rate-limit headroom.
 
 ```text
-Usage: review-guard doctor --config PATH [--probe]
+Usage: review-guard doctor --config PATH [--forge NAME] [--probe]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | required | Path to the TOML configuration file. |
-| `--probe` | `false` | Call GitHub `GET /app`, mint `ReviewTokenPermissions` and `IssueCommentWritePermissions` installation tokens, and query `GET /rate_limit`. |
+| `--forge NAME` | auto | Forge adapter for `--probe`: `github` or `forgejo` (auto-selected when only one is enabled; `CONFIG_INVALID` when both are enabled and omitted). |
+| `--probe` | `false` | For GitHub, call `GET /app`, mint `ReviewTokenPermissions` and `IssueCommentWritePermissions` installation tokens, and query `GET /rate_limit`. For Forgejo, verify token identity via `GET /api/v1/user`. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
 `stdout` JSON report fields (zero-valued fields tagged `omitzero` are omitted):
@@ -112,8 +113,12 @@ Usage: review-guard doctor --config PATH [--probe]
 | `ok` | `bool` | `true` only when config validation succeeds, `git` is available, and `--probe` (if enabled) passes. |
 | `config_valid` | `bool` | `true` when the configuration and its `prompts_file` are valid. |
 | `github_enabled` | `bool` | `true` when `forge.github` is enabled and `app_id > 0`. |
+| `forgejo_enabled` | `bool` | `true` when `forge.forgejo` is enabled and `base_url` is set. |
 | `key_source` | `string` | `"file"`, `"env"`, `"cmd"`, or `"none"`. |
 | `key_env_set` | `bool` | Present only when `key_source == "env"`. Boolean only; never prints the key value. |
+| `forgejo_token_source` | `string` | `"file"`, `"env"`, or `"none"` when `forge.forgejo` is configured/enabled. |
+| `forgejo_token_env_set` | `bool` | Present only when `forgejo_token_source == "env"`. Boolean only; never prints the token value. |
+| `forgejo_identity` | `string` | Present when `--probe` succeeds against Forgejo. |
 | `reviewers` | `object` | Map of configured reviewer name to `{"kind":"...","api_key_env_set":bool}`. Booleans only; never prints secret values. |
 | `git_available` | `bool` | `true` if `git --version` succeeds within 5 seconds (`WaitDelay: 2s`, no shell). |
 | `git_version` | `string` | Trimmed first line of `git --version` when available. |
@@ -126,15 +131,16 @@ If `git` is unavailable after config/probe checks succeed, `doctor` writes the r
 
 ### `verify`
 
-Verifies GitHub App identity, pull-request author separation (`IDENTITY_IS_AUTHOR`), optional expected base/head SHAs, and the SHA-addressed compare diff without running a reviewer or posting anything.
+Verifies forge identity, pull-request author separation (`IDENTITY_IS_AUTHOR`), optional expected base/head SHAs, and the SHA-addressed compare diff without running a reviewer or posting anything.
 
 ```text
-Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request N [--expected-base SHA] [--expected-head SHA]
+Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request N [--forge NAME] [--expected-base SHA] [--expected-head SHA]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | required | Path to the TOML configuration file. |
+| `--forge NAME` | auto | Forge adapter: `github` or `forgejo` (auto-selected when only one is enabled). |
 | `--repository OWNER/NAME` | required | Target repository in `OWNER/NAME` form. |
 | `--pull-request N` | required | Positive pull request number. |
 | `--expected-base SHA` | `""` | Optional full 40- or 64-character hex commit SHA; fails with `BASE_MISMATCH` on mismatch. |
@@ -154,6 +160,7 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | required | Path to the TOML configuration file. |
+| `--forge NAME` | auto | Forge adapter: `github` or `forgejo` (auto-selected when only one is enabled). |
 | `--repository OWNER/NAME` | required | Target repository in `OWNER/NAME` form. |
 | `--pull-request N` | required | Positive pull request number. |
 | `--post MODE` | `none` | `none` (dry run; no lock or forge post), `review` (post PR review anchored to head SHA), or `comment` (post issue comment). |
@@ -193,6 +200,20 @@ Usage: review-guard eval --corpus FILE --config FILE [options]
 The plan and the JSON report have `corpus_sha256`, `config_sha256`, and `prompt`: `{profile, digest}`, as in the result schema below.
 
 `eval compare` reads two reports, sends nothing, and needs no configuration. It writes JSON to `stdout` and a short text to `stderr`. It exits `0` when it made the comparison and `2` when it refuses. See [Compare two reports](evals.md#compare-two-reports).
+
+### `mcp`
+
+Runs the stdio MCP server against the selected forge:
+
+```text
+Usage: review-guard mcp --config PATH [--forge NAME]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | required | Path to the TOML configuration file. |
+| `--forge NAME` | auto | Forge adapter: `github` or `forgejo` (auto-selected when only one is enabled). |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
 ## `review-guard.v1` Result Schema
 
