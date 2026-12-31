@@ -24,6 +24,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/snapshot"
 )
 
 func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
@@ -614,7 +615,13 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 	if err := gzr.Close(); err != nil {
 		t.Fatalf("gzr.Close: %v", err)
 	}
-	if slices.Contains(tarNames, "private/secret.env") {
+	if !slices.Contains(tarNames, localTarWrapperDir+"/") {
+		t.Fatalf("tarball missing wrapper directory %q: %v", localTarWrapperDir+"/", tarNames)
+	}
+	if !slices.Contains(tarNames, localTarWrapperDir+"/app.go") {
+		t.Fatalf("tarball missing wrapped app.go entry: %v", tarNames)
+	}
+	if slices.Contains(tarNames, "private/secret.env") || slices.Contains(tarNames, localTarWrapperDir+"/private/secret.env") {
 		t.Fatalf("private file leaked into local tarball: %v", tarNames)
 	}
 
@@ -793,4 +800,104 @@ func TestConfigureGitCmd(t *testing.T) {
 	if err := cmd.Cancel(); err != nil {
 		t.Fatalf("Cancel before Start error = %v, want nil", err)
 	}
+}
+
+func TestLocalTarballSingleTopLevelDirAndAllPrivateTree(t *testing.T) {
+	tmp := t.TempDir()
+	bareRoot := filepath.Join(tmp, "bare-root")
+	bareDir := filepath.Join(bareRoot, "example-org", "single-dir.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	runTestGit(t, bareRoot, "init", "--quiet", "--bare", "--initial-branch=main", bareDir)
+	runTestGit(t, workDir, "init", "--quiet", "--initial-branch=main")
+	runTestGit(t, workDir, "remote", "add", "origin", bareDir)
+
+	const wantContent = "package main\nfunc main() {}\n"
+	writeTestFile(t, workDir, "src/main.go", wantContent)
+	runTestGit(t, workDir, "add", "-A")
+	runTestGit(t, workDir, "commit", "-q", "-m", "single top-level dir")
+	headSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main")
+	if out, err := pushCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git push failed: %v\n%s", err, out)
+	}
+
+	t.Setenv("TEST_WRAP_TOK", "wrap-tok-placeholder")
+
+	t.Run("preserves_single_top_level_src_dir", func(t *testing.T) {
+		client, err := New(config.ForgejoConfig{
+			BaseURL:           "https://forge.example.test",
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_WRAP_TOK",
+			LocalBareRepoRoot: bareRoot,
+		})
+		if err != nil {
+			t.Fatalf("New error = %v", err)
+		}
+		var gzBuf bytes.Buffer
+		if _, err := client.DownloadTarball(context.Background(), "example-org/single-dir", headSHA, 1<<20, &gzBuf); err != nil {
+			t.Fatalf("DownloadTarball error = %v", err)
+		}
+		snap, err := snapshot.Build(context.Background(), snapshot.BuildOptions{
+			Repository:   "example-org/single-dir",
+			PullRequest:  1,
+			TarballBytes: gzBuf.Bytes(),
+			TempBaseDir:  t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("snapshot.Build error = %v", err)
+		}
+		t.Cleanup(func() { _ = snap.Cleanup() })
+
+		gotBytes, err := os.ReadFile(filepath.Join(snap.RepositoryDir, "src", "main.go"))
+		if err != nil {
+			t.Fatalf("expected repository/src/main.go to exist: %v", err)
+		}
+		if string(gotBytes) != wantContent {
+			t.Fatalf("repository/src/main.go = %q, want %q", gotBytes, wantContent)
+		}
+		if _, err := os.Stat(filepath.Join(snap.RepositoryDir, "main.go")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("repository/main.go should not exist (src/ must not be stripped), err = %v", err)
+		}
+	})
+
+	t.Run("all_private_tree_extracts_empty_repo_dir", func(t *testing.T) {
+		client, err := New(config.ForgejoConfig{
+			BaseURL:           "https://forge.example.test",
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_WRAP_TOK",
+			LocalBareRepoRoot: bareRoot,
+			PrivatePathGlobs:  []string{"src/**"},
+		})
+		if err != nil {
+			t.Fatalf("New error = %v", err)
+		}
+		var gzBuf bytes.Buffer
+		if _, err := client.DownloadTarball(context.Background(), "example-org/single-dir", headSHA, 1<<20, &gzBuf); err != nil {
+			t.Fatalf("DownloadTarball error = %v", err)
+		}
+		snap, err := snapshot.Build(context.Background(), snapshot.BuildOptions{
+			Repository:   "example-org/single-dir",
+			PullRequest:  2,
+			TarballBytes: gzBuf.Bytes(),
+			TempBaseDir:  t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("snapshot.Build error = %v", err)
+		}
+		t.Cleanup(func() { _ = snap.Cleanup() })
+
+		entries, err := os.ReadDir(snap.RepositoryDir)
+		if err != nil {
+			t.Fatalf("ReadDir(repository): %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected empty repository dir for all-private tree, got %d entries", len(entries))
+		}
+	})
 }

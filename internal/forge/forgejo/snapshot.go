@@ -27,9 +27,10 @@ import (
 )
 
 const (
-	maxGitStdoutBytes = 32 << 20
-	maxGitStderrBytes = 64 << 10
-	diffPathBatchSize = 200
+	maxGitStdoutBytes  = 32 << 20
+	maxGitStderrBytes  = 64 << 10
+	diffPathBatchSize  = 200
+	localTarWrapperDir = "snapshot"
 )
 
 var (
@@ -407,13 +408,26 @@ func (c *Client) writeLocalTarGz(ctx context.Context, repo, ref string, maxBytes
 	gz := gzip.NewWriter(cw)
 	tw := tar.NewWriter(gz)
 
+	// Wrap every entry in a synthetic top-level directory so downstream
+	// single-root stripping removes only snapshot/ and never a real directory
+	// such as src/, and so an all-private tree still extracts cleanly.
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     localTarWrapperDir + "/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o755,
+	}); err != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return cw.n, err
+	}
+
 	if err := c.streamBlobs(ctx, bareDir, allowed, defaultMaxSnapshotBytes, func(e treeEntry, size int64, r io.Reader) error {
 		mode := int64(0o644)
 		if e.mode == "100755" {
 			mode = 0o755
 		}
 		if err := tw.WriteHeader(&tar.Header{
-			Name:     e.path,
+			Name:     localTarWrapperDir + "/" + e.path,
 			Typeflag: tar.TypeReg,
 			Mode:     mode,
 			Size:     size,
