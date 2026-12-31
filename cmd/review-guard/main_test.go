@@ -80,6 +80,36 @@ func TestRun(t *testing.T) {
 			wantStdout: wantVersionLine,
 		},
 		{
+			name:       "version double-dash short",
+			args:       []string{"version", "--short"},
+			wantCode:   0,
+			wantStdout: buildinfo.Version() + "\n",
+		},
+		{
+			name:       "version single-dash short",
+			args:       []string{"version", "-short"},
+			wantCode:   0,
+			wantStdout: buildinfo.Version() + "\n",
+		},
+		{
+			name:          "version short help",
+			args:          []string{"version", "-h"},
+			wantCode:      0,
+			wantStdoutHas: "Usage: review-guard version",
+		},
+		{
+			name:          "version extra arg",
+			args:          []string{"version", "extra"},
+			wantCode:      2,
+			wantStderrHas: "unexpected arguments for version",
+		},
+		{
+			name:          "version unknown flag",
+			args:          []string{"version", "--unknown"},
+			wantCode:      2,
+			wantStderrHas: "flag provided but not defined",
+		},
+		{
 			name:          "short help flag",
 			args:          []string{"-h"},
 			wantCode:      0,

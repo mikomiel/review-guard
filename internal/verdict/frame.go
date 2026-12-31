@@ -271,7 +271,7 @@ func renderFindings(b *strings.Builder, opts FrameOptions) {
 		return
 	}
 	b.WriteString("\n\n### Findings\n")
-	for _, f := range opts.Verdict.Findings {
+	for _, f := range blockingFirstOnce(opts.Verdict.Findings) {
 		fmt.Fprintf(b, "- **%s**", f.Severity)
 		if f.Path != "" {
 			fmt.Fprintf(b, " `%s`", findingLocation(f))
@@ -284,6 +284,20 @@ func renderFindings(b *strings.Builder, opts FrameOptions) {
 			fmt.Fprintf(b, "  Suggestion: %s\n", f.Suggestion)
 		}
 	}
+}
+
+func blockingFirstOnce(findings []contract.Finding) []contract.Finding {
+	seenNonBlocking := false
+	for _, f := range findings {
+		if f.Severity == contract.SeverityBlocker || f.Severity == contract.SeverityImportant {
+			if seenNonBlocking {
+				return contract.BlockingFirst(findings)
+			}
+			continue
+		}
+		seenNonBlocking = true
+	}
+	return findings
 }
 
 func findingLocation(f contract.Finding) string {
