@@ -99,11 +99,13 @@ func executePollWithClient(
 		DryRun:   dryRun,
 		ReviewPR: func(runCtx context.Context, pr github.PolledPullRequest) (*contract.ReviewResult, error) {
 			return executeReviewWithClient(runCtx, cfg, client, profile, "", engine.RunRequest{
-				Repository:   pr.Repository,
-				PullRequest:  pr.Number,
-				Post:         engine.PostReview,
-				ExpectedBase: pr.BaseSHA,
-				ExpectedHead: pr.HeadSHA,
+				Repository:    pr.Repository,
+				PullRequest:   pr.Number,
+				Post:          engine.PostReview,
+				ExpectedBase:  pr.BaseSHA,
+				ExpectedHead:  pr.HeadSHA,
+				RequireOpen:   true,
+				DisallowDraft: !cfg.Triggers.AllowDrafts,
 			}, stderr)
 		},
 		RefreshPR: func(runCtx context.Context, pr github.PolledPullRequest) (*contract.ReviewResult, error) {
@@ -121,12 +123,14 @@ func executePollWithClient(
 				return nil, err
 			}
 			return eng.Review(runCtx, engine.RunRequest{
-				Repository:   pr.Repository,
-				PullRequest:  pr.Number,
-				Post:         engine.PostReview,
-				ExpectedBase: pr.BaseSHA,
-				ExpectedHead: pr.HeadSHA,
-				RefreshOnly:  true,
+				Repository:    pr.Repository,
+				PullRequest:   pr.Number,
+				Post:          engine.PostReview,
+				ExpectedBase:  pr.BaseSHA,
+				ExpectedHead:  pr.HeadSHA,
+				RefreshOnly:   true,
+				RequireOpen:   true,
+				DisallowDraft: !cfg.Triggers.AllowDrafts,
 			})
 		},
 	})

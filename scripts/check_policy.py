@@ -23,7 +23,7 @@ assert (
     and not rules.carry_unchanged_diff
 )
 assert rules.gate_context == "review" and not rules.dependency_update_exemption
-assert rules.required_checks == ("checks", "public-content", "dependency-review")
+assert rules.required_checks == ("checks", "container", "public-content", "dependency-review")
 assert rules.review_workflow == "merge-guard-review.yml"
 assert rules.merge_workflow == "merge-guard-merge.yml"
 

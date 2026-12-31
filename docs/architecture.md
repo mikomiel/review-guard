@@ -17,9 +17,10 @@
 | Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
 | Composite GitHub Action (`action.yml`), poller and webhook server (`internal/daemon`) | Implemented (M3) | The action needs a released version. `review-guard poll` handles review labels and clean refreshes; `review-guard serve` receives the same events as webhooks. |
 | GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
-| Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
+| Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented (M4.2) | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
+| Evaluation runner (`review-guard eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
 | Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command uses it yet. |
-| Classifier | **Planned (M4)** | Not yet implemented. |
+| External classifiers & local `pre-review` | **Planned (M4.3)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -53,6 +54,7 @@ Fetches the pull request and validates:
 
 - `BaseSHA` and `HeadSHA` are valid 40-character hex commit SHAs (normalized to lowercase).
 - Optional `--expected-base` (`BASE_MISMATCH`) and `--expected-head` (`HEAD_MISMATCH`).
+- Merge conflicts (open or empty-state PRs): `hasOpenMergeConflict` refuses with `MERGE_CONFLICT` when `mergeable` is `false` or `mergeable_state` is `"dirty"` (also checked in `review-guard verify` before `CompareDiff`).
 - Fork policy (fail-closed): when `pr.IsFork` is `true`, `routing.CheckForkPolicy` enforces `allow_fork_reviews = true` (`FORK_HEAD`), a non-empty `HeadRepoFullName` (deleted/unavailable forks fail closed with `FORK_HEAD`), and case-insensitive membership in `fork_review_repositories` when configured (`FORK_HEAD`). `routing.FilterForkChain` filters active reviewer chains to `fork_allowed_reviewers` and fails closed with `FORK_REVIEWER_REFUSED` if empty.
 - Author separation: case-insensitive match between `identity` and `pr.Author` refuses with `IDENTITY_IS_AUTHOR`.
 
@@ -206,7 +208,7 @@ When the text is larger than `60,000` bytes, whole findings are left out, blocki
 Inside the lock:
 
 1. `fetchHistory` + `hasOwnDuplicateForChange`: refuses with `REVIEW_EXISTS` if a matching review (including `DISMISSED`) or issue comment (for `--post comment`) appeared.
-2. `verifyUnmoved`: re-fetches the PR and refuses with `HEAD_MOVED` if either `BaseSHA` or `HeadSHA` changed, or `IDENTITY_IS_AUTHOR` if authorship now matches. A run with a receipt does this once more before the receipt becomes `publication_uncertain`.
+2. `verifyUnmoved`: re-fetches the PR and refuses with `HEAD_MOVED` if either `BaseSHA` or `HeadSHA` changed (or if `requireOpen` / `disallowDraft` trips), `MERGE_CONFLICT` if an open or empty-state PR now reports `mergeable: false` or `mergeable_state: "dirty"`, or `IDENTITY_IS_AUTHOR` if authorship now matches. A run with a receipt does this once more before the receipt becomes `publication_uncertain`.
 3. `postAndRecover`: does the check of step 2, then sends the POST once. On `FORGE_ERROR`, `FORGE_TIMEOUT`, or `FORGE_INVALID_JSON`:
    - Reads the same history listing (`ListReviews` for `review`, `ListIssueComments` for `comment`) matching `identity` and the base and head of this change.
    - If found: returns the recovered `PostedReview` without retrying. A run with a receipt accepts only its own body and otherwise refuses with `REVIEW_EXISTS`.
