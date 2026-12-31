@@ -88,7 +88,7 @@ to `action.yml`):
 
 | Output | Description |
 | --- | --- |
-| `result` | Deterministic `review-guard.v1` JSON object printed to `stdout`. |
+| `result` | Deterministic `review-guard.v1` JSON object from `review-guard review` (captured into this output rather than printed raw to workflow logs). |
 | `exit-code` | Process exit code (`0`, `1`, or `2`). |
 | `ok` | `"true"` on success, `"false"` on refusal or error. |
 | `refusal-code` | Closed `RefusalCode` when `ok` is `"false"`. |

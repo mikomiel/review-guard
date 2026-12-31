@@ -54,8 +54,10 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertIn('--source-ref "refs/tags/v${RG_VERSION}"', joined_run)
         self.assertIn("trap cleanup_stage EXIT", joined_run)
         self.assertIn("--proto '=https' --tlsv1.2", joined_run)
-        self.assertIn('exit "$rc"', joined_run)
-        self.assertIn('if [[ "$suppress" == "true" ]]; then', joined_run)
+        self.assertNotIn('cat "$out_file"', joined_run)
+        self.assertIn("::stop-commands::", joined_run)
+        self.assertIn("raise SystemExit(0)", joined_run)
+        self.assertIn("raise SystemExit(rc)", joined_run)
 
     def test_workflows_pinned_and_safe_triggers(self) -> None:
         for path in (REUSABLE_PATH, EXAMPLE_PATH):
@@ -233,7 +235,9 @@ class ActionAndWorkflowTest(unittest.TestCase):
         run_step = next(s for s in action["runs"]["steps"] if s.get("id") == "run")
         script = run_step["run"]
 
-        def run_action(allow_existing: str, fake_rc: int, payload: str) -> tuple[int, dict[str, str]]:
+        def run_action(
+            allow_existing: str, fake_rc: int, payload: str, fake_stderr: str = ""
+        ) -> tuple[int, dict[str, str], str, str]:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 cfg = root / "review-guard.toml"
@@ -243,6 +247,9 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     "#!/usr/bin/env python3\n"
                     "import os, sys\n"
                     "sys.stdout.write(os.environ['FAKE_RG_OUT'])\n"
+                    "err = os.environ.get('FAKE_RG_ERR', '')\n"
+                    "if err:\n"
+                    "    sys.stderr.write(err)\n"
                     "raise SystemExit(int(os.environ['FAKE_RG_RC']))\n",
                     encoding="utf-8",
                 )
@@ -253,6 +260,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     "RUNNER_TEMP": str(root),
                     "GITHUB_OUTPUT": str(out_file),
                     "FAKE_RG_OUT": payload,
+                    "FAKE_RG_ERR": fake_stderr,
                     "FAKE_RG_RC": str(fake_rc),
                     "RG_BIN": str(fake_bin),
                     "RG_CONFIG": str(cfg),
@@ -275,7 +283,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
                 for line in out_file.read_text(encoding="utf-8").splitlines():
                     k, v = line.split("=", 1)
                     kv[k] = v
-                return res.returncode, kv
+                return res.returncode, kv, res.stdout, res.stderr
 
         review_exists_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "REVIEW_EXISTS"})
         head_moved_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "HEAD_MOVED"})
@@ -288,27 +296,61 @@ class ActionAndWorkflowTest(unittest.TestCase):
             }
         )
 
-        rc, kv = run_action("true", 2, review_exists_json)
+        rc, kv, _, _ = run_action("true", 2, review_exists_json)
         self.assertEqual(rc, 0)
         self.assertEqual(kv["exit-code"], "2")
         self.assertEqual(kv["ok"], "false")
         self.assertEqual(kv["refusal-code"], "REVIEW_EXISTS")
 
-        rc, kv = run_action("false", 2, review_exists_json)
+        rc, kv, _, _ = run_action("false", 2, review_exists_json)
         self.assertEqual(rc, 2)
         self.assertEqual(kv["refusal-code"], "REVIEW_EXISTS")
 
-        rc, kv = run_action("true", 2, head_moved_json)
+        rc, kv, _, _ = run_action("true", 2, head_moved_json)
         self.assertEqual(rc, 2)
         self.assertEqual(kv["refusal-code"], "HEAD_MOVED")
 
-        rc, kv = run_action("true", 2, forge_err_json)
+        rc, kv, _, _ = run_action("true", 2, forge_err_json)
         self.assertEqual(rc, 2)
         self.assertEqual(kv["refusal-code"], "FORGE_ERROR")
 
-        rc, kv = run_action("true", 1, review_exists_json)
+        rc, kv, _, _ = run_action("true", 1, review_exists_json)
         self.assertEqual(rc, 1)
         self.assertEqual(kv["exit-code"], "1")
+
+        # Command-like filenames in review JSON stay in output, never raw in logs.
+        injected_json = json.dumps(
+            {
+                "schema": "review-guard.v1",
+                "ok": True,
+                "changed_paths": ["##[add-path]example", "::error::forged"],
+                "verdict": {"verdict": "APPROVE"},
+            }
+        )
+        rc, kv, stdout, stderr = run_action("false", 0, injected_json)
+        self.assertEqual(rc, 0)
+        self.assertEqual(kv["ok"], "true")
+        self.assertEqual(kv["verdict"], "APPROVE")
+        self.assertIn("##[add-path]example", kv["result"])
+        self.assertNotIn("##[add-path]example", stdout)
+        self.assertNotIn("::error::forged", stdout)
+        self.assertNotIn("##[add-path]example", stderr)
+        self.assertNotIn("::error::forged", stderr)
+        self.assertEqual(stdout.strip(), "review-guard: ok=true exit_code=0 verdict=APPROVE")
+
+        # Command-like text on binary stderr is wrapped in stop-commands on stdout.
+        rc, _, stdout, stderr = run_action(
+            "false",
+            2,
+            review_exists_json,
+            fake_stderr="review-guard: tarball entry ##[add-path]example refused\n",
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(stderr, "")
+        self.assertRegex(
+            stdout,
+            r"::stop-commands::([0-9a-f]{32})\nreview-guard: tarball entry ##\[add-path\]example refused\n::\1::",
+        )
 
     @unittest.skipIf(os.name == "nt", "runs bash validation script")
     def test_validate_step_accepts_good_and_rejects_bad_inputs(self) -> None:
