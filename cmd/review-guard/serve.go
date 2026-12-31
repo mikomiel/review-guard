@@ -101,11 +101,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		RemoveLabel: client.RemoveLabel,
 		ReviewPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
 			return executeReviewWithClient(runCtx, cfg, client, "", engine.RunRequest{
-				Repository:   req.Repository,
-				PullRequest:  req.PullRequest,
-				Post:         engine.PostReview,
-				ExpectedBase: req.BaseSHA,
-				ExpectedHead: req.HeadSHA,
+				Repository:    req.Repository,
+				PullRequest:   req.PullRequest,
+				Post:          engine.PostReview,
+				ExpectedBase:  req.BaseSHA,
+				ExpectedHead:  req.HeadSHA,
+				RequireOpen:   true,
+				DisallowDraft: !cfg.Triggers.AllowDrafts,
 			}, stderr)
 		},
 		RefreshPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
@@ -123,12 +125,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				return nil, err
 			}
 			return eng.Review(runCtx, engine.RunRequest{
-				Repository:   req.Repository,
-				PullRequest:  req.PullRequest,
-				Post:         engine.PostReview,
-				ExpectedBase: req.BaseSHA,
-				ExpectedHead: req.HeadSHA,
-				RefreshOnly:  true,
+				Repository:    req.Repository,
+				PullRequest:   req.PullRequest,
+				Post:          engine.PostReview,
+				ExpectedBase:  req.BaseSHA,
+				ExpectedHead:  req.HeadSHA,
+				RefreshOnly:   true,
+				RequireOpen:   true,
+				DisallowDraft: !cfg.Triggers.AllowDrafts,
 			})
 		},
 	})

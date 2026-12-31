@@ -1167,3 +1167,149 @@ func TestEngineRefreshOnlyDeclinedSkipsTarballAndReviewer(t *testing.T) {
 		assertRefusal(t, err, contract.RefusalArgumentInvalid)
 	})
 }
+
+type callbackReviewer struct {
+	calls  int
+	fn     func()
+	result reviewer.Result
+}
+
+func (r *callbackReviewer) Review(context.Context, reviewer.Request) (reviewer.Result, error) {
+	r.calls++
+	if r.fn != nil {
+		r.fn()
+	}
+	return r.result, nil
+}
+
+func TestEngineOpenAndDraftEligibility(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RequireOpen refuses closed PR at verifyPR", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.pr.State = "closed"
+		rev := &fakeReviewer{result: approveResult()}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+			RequireOpen: true,
+		})
+		assertRefusal(t, err, contract.RefusalHeadMoved)
+		ff.mu.Lock()
+		posts := ff.postReviewCalls
+		ff.mu.Unlock()
+		if rev.calls != 0 || posts != 0 {
+			t.Fatalf("expected zero reviewer/post calls, got reviewer=%d posts=%d", rev.calls, posts)
+		}
+	})
+
+	t.Run("RequireOpen refuses PR closed before posting", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		rev := &callbackReviewer{
+			result: approveResult(),
+			fn: func() {
+				ff.mu.Lock()
+				ff.pr.State = "closed"
+				ff.mu.Unlock()
+			},
+		}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+			RequireOpen: true,
+		})
+		assertRefusal(t, err, contract.RefusalHeadMoved)
+		ff.mu.Lock()
+		posts := ff.postReviewCalls
+		ff.mu.Unlock()
+		if rev.calls != 1 || posts != 0 {
+			t.Fatalf("expected reviewer=1 posts=0, got reviewer=%d posts=%d", rev.calls, posts)
+		}
+	})
+
+	t.Run("DisallowDraft refuses draft PR at verifyPR", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.pr.Draft = true
+		rev := &fakeReviewer{result: approveResult()}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = eng.Review(context.Background(), RunRequest{
+			Repository:    testRepo,
+			PullRequest:   42,
+			Post:          PostReview,
+			DisallowDraft: true,
+		})
+		assertRefusal(t, err, contract.RefusalHeadMoved)
+		ff.mu.Lock()
+		posts := ff.postReviewCalls
+		ff.mu.Unlock()
+		if rev.calls != 0 || posts != 0 {
+			t.Fatalf("expected zero reviewer/post calls, got reviewer=%d posts=%d", rev.calls, posts)
+		}
+	})
+
+	t.Run("DisallowDraft refuses PR converted to draft before posting", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		rev := &callbackReviewer{
+			result: approveResult(),
+			fn: func() {
+				ff.mu.Lock()
+				ff.pr.Draft = true
+				ff.mu.Unlock()
+			},
+		}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = eng.Review(context.Background(), RunRequest{
+			Repository:    testRepo,
+			PullRequest:   42,
+			Post:          PostReview,
+			DisallowDraft: true,
+		})
+		assertRefusal(t, err, contract.RefusalHeadMoved)
+		ff.mu.Lock()
+		posts := ff.postReviewCalls
+		ff.mu.Unlock()
+		if rev.calls != 1 || posts != 0 {
+			t.Fatalf("expected reviewer=1 posts=0, got reviewer=%d posts=%d", rev.calls, posts)
+		}
+	})
+
+	t.Run("default allows explicit manual review on closed draft PR", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.pr.State = "closed"
+		ff.pr.Draft = true
+		rev := &fakeReviewer{result: approveResult()}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("expected default manual review to succeed, got res=%+v err=%v", res, err)
+		}
+	})
+}

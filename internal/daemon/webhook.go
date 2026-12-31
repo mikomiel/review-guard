@@ -37,8 +37,9 @@ const (
 )
 
 var (
-	errPRHeadMoved = errors.New("pull request head moved mid-run")
-	webhookRepoRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
+	errPRHeadMoved        = errors.New("pull request head moved mid-run")
+	errPRConvertedToDraft = errors.New("pull request converted to draft mid-run")
+	webhookRepoRe         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
 )
 
 // WebhookRequest holds normalized trigger metadata delivered to ReviewPR or RefreshPR.
@@ -71,8 +72,14 @@ type prKey struct {
 	number int
 }
 
+type prLifecycleState struct {
+	closed bool
+	draft  bool
+}
+
 type activeJob struct {
 	id        uint64
+	baseSHA   string
 	headSHA   string
 	mode      string
 	cancelled bool
@@ -115,6 +122,8 @@ type WebhookServer struct {
 	queueClosed  bool
 	nextJobID    uint64
 	active       map[prKey][]*activeJob
+	prState      map[prKey]prLifecycleState
+	prStateQueue []prKey
 	dedup        map[string]struct{}
 	dedupQueue   []string
 
@@ -255,6 +264,7 @@ func NewWebhookServer(opts WebhookOptions) (*WebhookServer, error) {
 		workerBaseCtx:    baseCtx,
 		workerBaseCancel: baseCancel,
 		active:           make(map[prKey][]*activeJob),
+		prState:          make(map[prKey]prLifecycleState),
 		dedup:            make(map[string]struct{}),
 	}
 
@@ -356,7 +366,6 @@ func (s *WebhookServer) Shutdown(ctx context.Context) error {
 			s.shutdownErr = httpErr
 		case <-ctx.Done():
 			s.workerBaseCancel()
-			<-workersDone
 			s.shutdownErr = ctx.Err()
 		}
 	})
@@ -495,19 +504,8 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	headSHA := ""
 
 	if event == "pull_request" {
-		if p.Action == "closed" {
-			cancelled := s.cancelAllForPR(key, errPRClosedOrMerged)
-			s.recordDelivery(deliveryID)
-			status := "ignored"
-			if cancelled > 0 {
-				status = "cancelled"
-			}
-			s.logDelivery(deliveryID, event, p.Action, repo, prNum, strings.ToLower(p.PullRequest.Head.SHA), "", status, "", 0, nil, "")
-			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
-			return
-		}
 		switch p.Action {
-		case "labeled", "synchronize", "reopened", "ready_for_review":
+		case "closed", "converted_to_draft", "labeled", "synchronize", "reopened", "ready_for_review":
 			if !isFullCommitSHA(p.PullRequest.Base.SHA) || !isFullCommitSHA(p.PullRequest.Head.SHA) {
 				s.recordDelivery(deliveryID)
 				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "bad_request", "", 0, nil, "")
@@ -517,8 +515,33 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			baseSHA = strings.ToLower(p.PullRequest.Base.SHA)
 			headSHA = strings.ToLower(p.PullRequest.Head.SHA)
 		}
-		if p.Action == "synchronize" {
-			s.cancelStaleHeadForPR(key, headSHA, errPRHeadMoved)
+		switch p.Action {
+		case "closed":
+			cancelled := s.applyClose(key, errPRClosedOrMerged)
+			s.recordDelivery(deliveryID)
+			status := "ignored"
+			if cancelled > 0 {
+				status = "cancelled"
+			}
+			s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
+			return
+		case "converted_to_draft":
+			cancelled := s.applyConvertedToDraft(key, errPRConvertedToDraft)
+			s.recordDelivery(deliveryID)
+			status := "ignored"
+			if cancelled > 0 {
+				status = "cancelled"
+			}
+			s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
+			return
+		case "reopened":
+			s.setPRLifecycleAndCancelStale(key, true, false, p.PullRequest.Draft, baseSHA, headSHA, errPRHeadMoved)
+		case "ready_for_review":
+			s.setPRLifecycleAndCancelStale(key, false, false, false, baseSHA, headSHA, errPRHeadMoved)
+		case "synchronize", "labeled":
+			s.cancelStaleRefForPR(key, baseSHA, headSHA, errPRHeadMoved)
 		}
 	}
 
@@ -557,6 +580,12 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	case enqueueAlreadyInFlight:
 		s.logDelivery(deliveryID, event, p.Action, repo, prNum, req.HeadSHA, mode, "already_in_flight", "", 0, nil, "")
 		writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "already_in_flight"})
+	case enqueueClosed:
+		s.logDelivery(deliveryID, event, p.Action, repo, prNum, req.HeadSHA, mode, "ignored", "", 0, nil, "")
+		writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request is closed"})
+	case enqueueDraft:
+		s.logDelivery(deliveryID, event, p.Action, repo, prNum, req.HeadSHA, mode, "ignored", "", 0, nil, "")
+		writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "draft pull request skipped"})
 	case enqueueShuttingDown:
 		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "shutting_down"})
 	case enqueueBusy:
@@ -634,6 +663,8 @@ const (
 	enqueueAccepted enqueueResult = iota
 	enqueueDuplicate
 	enqueueAlreadyInFlight
+	enqueueClosed
+	enqueueDraft
 	enqueueShuttingDown
 	enqueueBusy
 )
@@ -648,8 +679,20 @@ func (s *WebhookServer) enqueue(key prKey, deliveryID, mode string, req WebhookR
 		s.mu.Unlock()
 		return enqueueDuplicate
 	}
+	if st, ok := s.prState[key]; ok {
+		if st.closed {
+			s.recordDeliveryLocked(deliveryID)
+			s.mu.Unlock()
+			return enqueueClosed
+		}
+		if st.draft && !s.cfg.AllowDrafts {
+			s.recordDeliveryLocked(deliveryID)
+			s.mu.Unlock()
+			return enqueueDraft
+		}
+	}
 	for _, aj := range s.active[key] {
-		if !aj.cancelled && req.HeadSHA != "" && aj.headSHA == req.HeadSHA && aj.mode == mode {
+		if !aj.cancelled && aj.mode == mode && req.BaseSHA != "" && req.HeadSHA != "" && aj.baseSHA == req.BaseSHA && aj.headSHA == req.HeadSHA {
 			s.recordDeliveryLocked(deliveryID)
 			s.mu.Unlock()
 			return enqueueAlreadyInFlight
@@ -671,6 +714,7 @@ func (s *WebhookServer) enqueue(key prKey, deliveryID, mode string, req WebhookR
 	case s.queue <- job:
 		s.active[key] = append(s.active[key], &activeJob{
 			id:      jobID,
+			baseSHA: req.BaseSHA,
 			headSHA: req.HeadSHA,
 			mode:    mode,
 			cancel:  cancel,
@@ -721,7 +765,7 @@ func (s *WebhookServer) runJob(job *webhookJob) {
 	if err != nil {
 		status := "refused"
 		var refCode contract.RefusalCode
-		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) {
+		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) {
 			status = "cancelled"
 		} else if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
 			refCode = ref.Code
@@ -762,12 +806,27 @@ func (s *WebhookServer) removeActive(key prKey, id uint64) {
 	}
 }
 
-func (s *WebhookServer) cancelAllForPR(key prKey, cause error) int {
+func (s *WebhookServer) applyClose(key prKey, cause error) int {
 	s.mu.Lock()
-	cancels := make([]context.CancelCauseFunc, 0, len(s.active[key]))
-	for _, aj := range s.active[key] {
-		aj.cancelled = true
-		cancels = append(cancels, aj.cancel)
+	st := s.prState[key]
+	st.closed = true
+	s.setPRStateLocked(key, st)
+	cancels := s.collectAllCancelsLocked(key)
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(cause)
+	}
+	return len(cancels)
+}
+
+func (s *WebhookServer) applyConvertedToDraft(key prKey, cause error) int {
+	s.mu.Lock()
+	st := s.prState[key]
+	st.draft = true
+	s.setPRStateLocked(key, st)
+	var cancels []context.CancelCauseFunc
+	if !s.cfg.AllowDrafts {
+		cancels = s.collectAllCancelsLocked(key)
 	}
 	s.mu.Unlock()
 	for _, cancel := range cancels {
@@ -776,19 +835,74 @@ func (s *WebhookServer) cancelAllForPR(key prKey, cause error) int {
 	return len(cancels)
 }
 
-func (s *WebhookServer) cancelStaleHeadForPR(key prKey, newHead string, cause error) {
+func (s *WebhookServer) setPRLifecycleAndCancelStale(key prKey, updateClosed, closed, draft bool, baseSHA, headSHA string, cause error) int {
 	s.mu.Lock()
-	var cancels []context.CancelCauseFunc
-	for _, aj := range s.active[key] {
-		if aj.headSHA != newHead {
-			aj.cancelled = true
-			cancels = append(cancels, aj.cancel)
-		}
+	st := s.prState[key]
+	if updateClosed {
+		st.closed = closed
 	}
+	st.draft = draft
+	s.setPRStateLocked(key, st)
+	cancels := s.collectStaleRefCancelsLocked(key, baseSHA, headSHA)
 	s.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel(cause)
 	}
+	return len(cancels)
+}
+
+func (s *WebhookServer) setPRStateLocked(key prKey, st prLifecycleState) {
+	if _, exists := s.prState[key]; exists {
+		s.prState[key] = st
+		return
+	}
+	s.prState[key] = st
+	s.prStateQueue = append(s.prStateQueue, key)
+	for len(s.prStateQueue) > s.dedupMaxEntries {
+		oldest := s.prStateQueue[0]
+		copy(s.prStateQueue, s.prStateQueue[1:])
+		s.prStateQueue[len(s.prStateQueue)-1] = prKey{}
+		s.prStateQueue = s.prStateQueue[:len(s.prStateQueue)-1]
+		delete(s.prState, oldest)
+	}
+}
+
+func (s *WebhookServer) collectAllCancelsLocked(key prKey) []context.CancelCauseFunc {
+	cancels := make([]context.CancelCauseFunc, 0, len(s.active[key]))
+	for _, aj := range s.active[key] {
+		if aj.cancelled {
+			continue
+		}
+		aj.cancelled = true
+		cancels = append(cancels, aj.cancel)
+	}
+	return cancels
+}
+
+func (s *WebhookServer) collectStaleRefCancelsLocked(key prKey, baseSHA, headSHA string) []context.CancelCauseFunc {
+	var cancels []context.CancelCauseFunc
+	for _, aj := range s.active[key] {
+		if aj.cancelled {
+			continue
+		}
+		baseMoved := aj.baseSHA != "" && baseSHA != "" && aj.baseSHA != baseSHA
+		headMoved := aj.headSHA != "" && headSHA != "" && aj.headSHA != headSHA
+		if baseMoved || headMoved {
+			aj.cancelled = true
+			cancels = append(cancels, aj.cancel)
+		}
+	}
+	return cancels
+}
+
+func (s *WebhookServer) cancelStaleRefForPR(key prKey, baseSHA, headSHA string, cause error) int {
+	s.mu.Lock()
+	cancels := s.collectStaleRefCancelsLocked(key, baseSHA, headSHA)
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(cause)
+	}
+	return len(cancels)
 }
 
 func (s *WebhookServer) isShuttingDown() bool {

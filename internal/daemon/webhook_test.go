@@ -380,7 +380,7 @@ func TestWebhookConcurrencySyncCancelCloseAndShutdown(t *testing.T) {
 
 	// Closing PR#2 cancels active PR#2 and PR#3 cancels queued PR#3 even with busy pool.
 	closeBody := func(pr int) []byte {
-		return []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"closed","head":{"sha":"%s"}}}`, pr, strings.Repeat(fmt.Sprintf("%d", pr), 40)))
+		return []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"closed","base":{"sha":"%s"},"head":{"sha":"%s"}}}`, pr, strings.Repeat("a", 40), strings.Repeat(fmt.Sprintf("%d", pr), 40)))
 	}
 	rrClose2 := postWebhook(t, ws.Handler(), "pull_request", "close-2", signWebhook(secret, closeBody(2)), closeBody(2))
 	if rrClose2.Code != http.StatusOK || !strings.Contains(rrClose2.Body.String(), `"cancelled"`) {
@@ -648,17 +648,228 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		firstCancelled := make(chan struct{})
 		allowFirstExit := make(chan struct{})
 		secondRan := make(chan struct{}, 1)
-		var callCount atomic.Int32
 
 		ws, err := NewWebhookServer(WebhookOptions{
 			Triggers: baseWebhookTriggers(),
 			Secret:   secret,
-			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
-				if callCount.Add(1) == 1 {
+			ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+				if req.DeliveryID == "fp-1" {
 					close(firstStarted)
 					<-ctx.Done()
 					close(firstCancelled)
 					<-allowFirstExit
+					return nil, ctx.Err()
+				}
+				if req.DeliveryID == "fp-2" {
+					secondRan <- struct{}{}
+				}
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base := strings.Repeat("a", 40)
+		head1 := strings.Repeat("b", 40)
+		head2 := strings.Repeat("c", 40)
+		makeSync := func(h string) []byte {
+			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, h))
+		}
+
+		b1 := makeSync(head1)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-1", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
+			t.Fatalf("fp-1 code = %d, want 202", rr.Code)
+		}
+		<-firstStarted
+
+		// Force-push head1 -> head2 cancels fp-1 while keeping fp-1 unwinding inside ReviewPR.
+		b2 := makeSync(head2)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-move", signWebhook(secret, b2), b2); rr.Code != http.StatusAccepted {
+			t.Fatalf("fp-move code = %d, want 202 (%s)", rr.Code, rr.Body.String())
+		}
+		<-firstCancelled
+
+		// Force-push back to head1 before fp-1 exits: must be accepted (202), not already_in_flight (200).
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-2", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
+			t.Fatalf("fp-2 code = %d, want 202 (%s)", rr.Code, rr.Body.String())
+		}
+		close(allowFirstExit)
+		select {
+		case <-secondRan:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for re-enqueued same-SHA job to run")
+		}
+	})
+
+	t.Run("base-only-change-cancels-and-re-enqueues", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		firstCancelled := make(chan error, 1)
+		secondBase := make(chan string, 1)
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+				if req.DeliveryID == "base-1" {
+					close(firstStarted)
+					<-ctx.Done()
+					firstCancelled <- context.Cause(ctx)
+					return nil, ctx.Err()
+				}
+				secondBase <- req.BaseSHA
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base1 := strings.Repeat("1", 40)
+		base2 := strings.Repeat("2", 40)
+		head := strings.Repeat("a", 40)
+		makePR := func(action, bSHA, hSHA string) []byte {
+			return []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":12,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, action, bSHA, hSHA))
+		}
+
+		body1 := makePR("labeled", base1, head)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "base-1", signWebhook(secret, body1), body1); rr.Code != http.StatusAccepted {
+			t.Fatalf("base-1 code = %d, want 202", rr.Code)
+		}
+		<-firstStarted
+
+		body2 := makePR("labeled", base2, head)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "base-2", signWebhook(secret, body2), body2); rr.Code != http.StatusAccepted {
+			t.Fatalf("base-2 code = %d, want 202 (%s)", rr.Code, rr.Body.String())
+		}
+		select {
+		case cause := <-firstCancelled:
+			if !errors.Is(cause, errPRHeadMoved) {
+				t.Fatalf("base-1 cancel cause = %v, want errPRHeadMoved", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for base-1 cancellation")
+		}
+		select {
+		case got := <-secondBase:
+			if got != base2 {
+				t.Fatalf("base-2 BaseSHA = %q, want %q", got, base2)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for base-2 run")
+		}
+
+		// Also verify synchronize with base-only change cancels and re-enqueues.
+		syncStarted := make(chan struct{})
+		syncCancelled := make(chan error, 1)
+		syncSecondBase := make(chan string, 1)
+		ws2, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+				if req.DeliveryID == "sbase-1" {
+					close(syncStarted)
+					<-ctx.Done()
+					syncCancelled <- context.Cause(ctx)
+					return nil, ctx.Err()
+				}
+				syncSecondBase <- req.BaseSHA
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer ws2: %v", err)
+		}
+		defer func() { _ = ws2.Shutdown(context.Background()) }()
+
+		sb1 := makePR("synchronize", base1, head)
+		if rr := postWebhook(t, ws2.Handler(), "pull_request", "sbase-1", signWebhook(secret, sb1), sb1); rr.Code != http.StatusAccepted {
+			t.Fatalf("sbase-1 code = %d, want 202", rr.Code)
+		}
+		<-syncStarted
+		sb2 := makePR("synchronize", base2, head)
+		if rr := postWebhook(t, ws2.Handler(), "pull_request", "sbase-2", signWebhook(secret, sb2), sb2); rr.Code != http.StatusAccepted {
+			t.Fatalf("sbase-2 code = %d, want 202 (%s)", rr.Code, rr.Body.String())
+		}
+		select {
+		case cause := <-syncCancelled:
+			if !errors.Is(cause, errPRHeadMoved) {
+				t.Fatalf("sbase-1 cancel cause = %v, want errPRHeadMoved", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sbase-1 cancellation")
+		}
+		select {
+		case got := <-syncSecondBase:
+			if got != base2 {
+				t.Fatalf("sbase-2 BaseSHA = %q, want %q", got, base2)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sbase-2 run")
+		}
+	})
+
+	t.Run("persistent-closed-state-ignores-stale-open-until-reopened", func(t *testing.T) {
+		var calls atomic.Int32
+		done := make(chan struct{}, 2)
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				calls.Add(1)
+				done <- struct{}{}
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base := strings.Repeat("a", 40)
+		head := strings.Repeat("b", 40)
+		closeBody := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":13,"state":"closed","base":{"sha":%q},"head":{"sha":%q}}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "pc-close", signWebhook(secret, closeBody), closeBody); rr.Code != http.StatusOK {
+			t.Fatalf("close code = %d, want 200", rr.Code)
+		}
+
+		staleLabeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "pc-stale-label", signWebhook(secret, staleLabeled), staleLabeled); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+			t.Fatalf("stale labeled = %d %s, want 200 ignored", rr.Code, rr.Body.String())
+		}
+
+		staleCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":13,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`)
+		if rr := postWebhook(t, ws.Handler(), "issue_comment", "pc-stale-cmd", signWebhook(secret, staleCmd), staleCmd); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+			t.Fatalf("stale issue_comment = %d %s, want 200 ignored", rr.Code, rr.Body.String())
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("calls while closed = %d, want 0", got)
+		}
+
+		reopenBody := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "pc-reopen", signWebhook(secret, reopenBody), reopenBody); rr.Code != http.StatusAccepted {
+			t.Fatalf("reopened = %d %s, want 202", rr.Code, rr.Body.String())
+		}
+		<-done
+	})
+
+	t.Run("converted-to-draft-cancels-and-persists-until-ready", func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan error, 1)
+		secondRan := make(chan struct{}, 1)
+		var calls atomic.Int32
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+				calls.Add(1)
+				if req.DeliveryID == "dr-1" {
+					close(started)
+					<-ctx.Done()
+					cancelled <- context.Cause(ctx)
 					return nil, ctx.Err()
 				}
 				secondRan <- struct{}{}
@@ -672,32 +883,127 @@ func TestWebhookAuditRegressions(t *testing.T) {
 
 		base := strings.Repeat("a", 40)
 		head := strings.Repeat("b", 40)
-		makeSync := func(h string) []byte {
-			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, h))
+		labeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-1", signWebhook(secret, labeled), labeled); rr.Code != http.StatusAccepted {
+			t.Fatalf("dr-1 = %d, want 202", rr.Code)
+		}
+		<-started
+
+		toDraft := []byte(fmt.Sprintf(`{"action":"converted_to_draft","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":14,"state":"open","draft":true,"base":{"sha":%q},"head":{"sha":%q}}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-draft", signWebhook(secret, toDraft), toDraft); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"cancelled"`) {
+			t.Fatalf("converted_to_draft = %d %s, want 200 cancelled", rr.Code, rr.Body.String())
+		}
+		select {
+		case cause := <-cancelled:
+			if !errors.Is(cause, errPRConvertedToDraft) {
+				t.Fatalf("cancel cause = %v, want errPRConvertedToDraft", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for errPRConvertedToDraft")
 		}
 
-		b1 := makeSync(head)
-		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-1", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
-			t.Fatalf("fp-1 code = %d, want 202", rr.Code)
+		// Stale draft:false labeled delivery is ignored until ready_for_review clears draft state.
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-stale", signWebhook(secret, labeled), labeled); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+			t.Fatalf("stale labeled while draft = %d %s, want 200 ignored", rr.Code, rr.Body.String())
 		}
-		<-firstStarted
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls while draft = %d, want 1", got)
+		}
 
-		// Cancel first job via close while keeping it unwinding inside ReviewPR.
-		closeBody := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"closed","head":{"sha":%q}}}`, head))
-		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-close", signWebhook(secret, closeBody), closeBody); rr.Code != http.StatusOK {
-			t.Fatalf("fp-close code = %d, want 200", rr.Code)
+		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-ready", signWebhook(secret, ready), ready); rr.Code != http.StatusAccepted {
+			t.Fatalf("ready_for_review = %d %s, want 202", rr.Code, rr.Body.String())
 		}
-		<-firstCancelled
-
-		// Re-enqueue the exact same SHA before first job exits: must be accepted (202), not already_in_flight (200).
-		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-2", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
-			t.Fatalf("fp-2 code = %d, want 202 (%s)", rr.Code, rr.Body.String())
-		}
-		close(allowFirstExit)
 		select {
 		case <-secondRan:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for re-enqueued same-SHA job to run")
+			t.Fatal("timed out waiting for ready_for_review run")
+		}
+	})
+
+	t.Run("malformed-closed-returns-400-without-cancelling", func(t *testing.T) {
+		inWorker := make(chan struct{})
+		release := make(chan struct{})
+		var cancelled atomic.Bool
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+				close(inWorker)
+				select {
+				case <-ctx.Done():
+					cancelled.Store(true)
+					return nil, ctx.Err()
+				case <-release:
+					return &contract.ReviewResult{OK: true}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base := strings.Repeat("a", 40)
+		head := strings.Repeat("b", 40)
+		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":15,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "mc-good", signWebhook(secret, good), good); rr.Code != http.StatusAccepted {
+			t.Fatalf("mc-good = %d, want 202", rr.Code)
+		}
+		<-inWorker
+
+		for i, bad := range []string{
+			fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":15,"state":"closed","head":{"sha":%q}}}`, head),
+			fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":15,"state":"closed","base":{"sha":%q},"head":{"sha":"short"}}}`, base),
+		} {
+			rr := postWebhook(t, ws.Handler(), "pull_request", fmt.Sprintf("mc-bad-%d", i), signWebhook(secret, []byte(bad)), []byte(bad))
+			if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid pull request commit sha") {
+				t.Fatalf("mc-bad-%d = %d %s, want 400 invalid sha", i, rr.Code, rr.Body.String())
+			}
+		}
+		close(release)
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if cancelled.Load() {
+			t.Fatal("malformed closed delivery cancelled active job")
+		}
+	})
+
+	t.Run("shutdown-timeout-returns-promptly-on-stuck-callback", func(t *testing.T) {
+		inWorker := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				close(inWorker)
+				<-release
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+
+		body := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":16,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, strings.Repeat("a", 40), strings.Repeat("b", 40)))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "stuck-1", signWebhook(secret, body), body); rr.Code != http.StatusAccepted {
+			t.Fatalf("stuck-1 = %d, want 202", rr.Code)
+		}
+		<-inWorker
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err = ws.Shutdown(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("Shutdown blocked too long: %v", elapsed)
 		}
 	})
 }

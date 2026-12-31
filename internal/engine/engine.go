@@ -82,6 +82,8 @@ type RunRequest struct {
 	Focus          string
 	NoCleanRefresh bool
 	RefreshOnly    bool
+	RequireOpen    bool
+	DisallowDraft  bool
 }
 
 // Engine executes exact-head reviews with fail-closed invariants.
@@ -529,6 +531,13 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	result.Head = headSHA
 	result.Author = prCopy.Author
 
+	if req.RequireOpen && !strings.EqualFold(prCopy.State, "open") {
+		return nil, contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request is not open (state=%q)", prCopy.State))
+	}
+	if req.DisallowDraft && prCopy.Draft {
+		return nil, contract.NewRefusal(contract.RefusalHeadMoved, "pull request is a draft")
+	}
+
 	if req.ExpectedBase != "" && baseSHA != req.ExpectedBase {
 		return nil, contract.NewRefusal(contract.RefusalBaseMismatch, fmt.Sprintf("pull request base %s does not match expected %s", baseSHA, req.ExpectedBase))
 	}
@@ -747,7 +756,7 @@ func (e *Engine) tryCleanRefresh(
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes); err != nil {
+	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
 		return nil, err
 	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, true)
@@ -780,7 +789,7 @@ func (e *Engine) tryCleanRefresh(
 		ReviewedHead: cand.reviewedHead,
 		ReviewID:     cand.elig.ReviewID,
 	})
-	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes, func() (*contract.PostedReview, error) {
+	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -967,7 +976,7 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes); err != nil {
+	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
 		return nil, err
 	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment)
@@ -979,7 +988,7 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	}
 
 	if req.Post == PostComment {
-		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 			return e.forge.PostComment(ctx, forge.PostCommentRequest{
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
@@ -989,7 +998,7 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	}
 
 	event := string(v.Verdict)
-	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1000,7 +1009,7 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	})
 }
 
-func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64) error {
+func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64, requireOpen, disallowDraft bool) error {
 	cur, err := e.forge.GetPullRequest(ctx, repo, prNum)
 	if err != nil {
 		return err
@@ -1012,6 +1021,12 @@ func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig
 	headSHA, err := normalizeSHA40(cur.HeadSHA, "pull request head_sha")
 	if err != nil {
 		return err
+	}
+	if requireOpen && !strings.EqualFold(cur.State, "open") {
+		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request is no longer open before posting (state=%q)", cur.State))
+	}
+	if disallowDraft && cur.Draft {
+		return contract.NewRefusal(contract.RefusalHeadMoved, "pull request converted to draft before posting")
 	}
 	if baseSHA != orig.BaseSHA || headSHA != orig.HeadSHA {
 		return contract.NewRefusal(contract.RefusalHeadMoved, fmt.Sprintf("pull request moved from %s..%s to %s..%s before posting", orig.BaseSHA, orig.HeadSHA, baseSHA, headSHA))
@@ -1035,6 +1050,8 @@ func (e *Engine) postAndRecover(
 	overrideReviewer string,
 	changedPaths []string,
 	diffBytes int64,
+	requireOpen bool,
+	disallowDraft bool,
 	doPost func() (*contract.PostedReview, error),
 ) (*contract.PostedReview, error) {
 	posted, err := doPost()
@@ -1061,7 +1078,7 @@ func (e *Engine) postAndRecover(
 	if ref.Code == contract.RefusalForgeInvalidJSON {
 		return nil, err
 	}
-	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes); moveErr != nil {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
 		return nil, moveErr
 	}
 	return doPost()
