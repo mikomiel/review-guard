@@ -1,0 +1,34 @@
+[Unit]
+Description=review-guard single-pass GitHub pull request poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# max_retries_per_head is tracked in memory per daemon process, so --once timer
+# runs reset retry counts each tick; run `review-guard poll` without --once as a
+# continuous Type=simple service if persistent in-memory retry capping is needed.
+# DynamicUser=yes with PrivateTmp=true assigns a fresh ephemeral UID and /tmp per
+# run, isolating /tmp/review-guard-locks-<uid>. Use a dedicated User=review-guard
+# (plus PrivateTmp=false or a shared LockRoot) to share host-local flock locks and
+# read a 0600 private_key_file (or pass the key via LoadCredential=).
+DynamicUser=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+EnvironmentFile=/etc/review-guard/env
+ReadOnlyPaths=/etc/review-guard
+ExecStart=/usr/local/bin/review-guard poll --config /etc/review-guard/review-guard.toml --once
+TimeoutStartSec=15min
+StandardOutput=journal
+StandardError=journal

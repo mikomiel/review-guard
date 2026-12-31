@@ -81,6 +81,7 @@ type RunRequest struct {
 	SinceHead      string
 	Focus          string
 	NoCleanRefresh bool
+	RefreshOnly    bool
 }
 
 // Engine executes exact-head reviews with fail-closed invariants.
@@ -193,7 +194,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 	// Step 4: check_existing_reviews.
 	t = time.Now()
-	wantCleanRefresh := req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh
+	wantCleanRefresh := req.RefreshOnly || (req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh)
 	reviews, issueComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment || wantCleanRefresh)
 	if err == nil && req.Post != PostNone {
 		if hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
@@ -242,6 +243,14 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 			}
 			result.OK = true
 			return result, nil
+		}
+		if req.RefreshOnly {
+			reason := "not a clean refresh"
+			if result.CleanRefresh != nil && result.CleanRefresh.Reason != "" {
+				reason = result.CleanRefresh.Reason
+			}
+			tel.step("clean_refresh", "refusal", time.Since(t), contract.RefusalNotACleanRefresh)
+			return fail(contract.NewRefusal(contract.RefusalNotACleanRefresh, reason))
 		}
 		tel.step("clean_refresh", "skipped", time.Since(t), "")
 	} else if req.Post == PostReview {
@@ -465,6 +474,9 @@ func validateRunRequest(req *RunRequest) error {
 	case PostReview, PostComment, PostNone:
 	default:
 		return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("invalid post mode %q", req.Post))
+	}
+	if req.RefreshOnly && req.Post != PostReview {
+		return contract.NewRefusal(contract.RefusalArgumentInvalid, "refresh_only requires post mode \"review\"")
 	}
 	var err error
 	if req.ExpectedBase, err = normalizeOptionalSHA40(req.ExpectedBase, "expected_base"); err != nil {
