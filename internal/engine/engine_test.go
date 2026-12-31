@@ -82,6 +82,7 @@ type fakeForge struct {
 	diff          string
 	compareDiffFn func(baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error)
 	tarball       []byte
+	tarballCalls  int
 
 	postReviewErrs   []error
 	postReviewEvent  string
@@ -181,6 +182,7 @@ func (f *fakeForge) CompareDiff(_ context.Context, _, baseSHA, headSHA string, m
 
 func (f *fakeForge) DownloadTarball(_ context.Context, _, _ string, _ int64, dst io.Writer) (int64, error) {
 	f.mu.Lock()
+	f.tarballCalls++
 	data := f.tarball
 	f.mu.Unlock()
 	n, err := dst.Write(data)
@@ -1091,5 +1093,77 @@ func TestEngineWithRouterTelemetryAndForkPolicy(t *testing.T) {
 		if rev.calls != 0 || ff.postReviewCalls != 0 {
 			t.Fatalf("disallowed policy-only reviewer must not run or post (calls=%d posts=%d)", rev.calls, ff.postReviewCalls)
 		}
+	})
+}
+
+func TestEngineRefreshOnlyDeclinedSkipsTarballAndReviewer(t *testing.T) {
+	t.Parallel()
+
+	oldBase := strings.Repeat("a", 40)
+	oldHead := strings.Repeat("b", 40)
+	standingReview := forge.ReviewRecord{
+		ID:          10,
+		NodeID:      "PRR_10",
+		Author:      "my-reviewer[bot]",
+		State:       "APPROVED",
+		SubmittedAt: "2026-01-01T10:00:00Z",
+		Body:        "<!-- review-guard:" + oldHead + " -->\n<!-- review-guard-base:" + oldBase + " -->\n\nReviewed-Head: " + oldHead,
+	}
+
+	t.Run("declined refresh returns NOT_A_CLEAN_REFRESH before tarball or reviewer", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.reviews = []forge.ReviewRecord{standingReview}
+		rev := &fakeReviewer{result: approveResult()}
+		eng, err := New(Options{
+			Forge:    ff,
+			Reviewer: rev,
+			LockRoot: t.TempDir(),
+			ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+				return contract.CleanRefreshResult{
+					Approved: false,
+					Reason:   "non-merge commit found",
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostReview,
+			RefreshOnly: true,
+		})
+		assertRefusal(t, err, contract.RefusalNotACleanRefresh)
+		if res == nil || res.CleanRefresh == nil || res.CleanRefresh.Reason != "non-merge commit found" {
+			t.Fatalf("unexpected clean refresh result: %+v", res)
+		}
+		if res.RefusalDetail != "non-merge commit found" {
+			t.Fatalf("RefusalDetail = %q, want %q", res.RefusalDetail, "non-merge commit found")
+		}
+		ff.mu.Lock()
+		tarballCalls := ff.tarballCalls
+		posts := ff.postReviewCalls
+		ff.mu.Unlock()
+		if tarballCalls != 0 || rev.calls != 0 || posts != 0 {
+			t.Fatalf("expected zero tarball/reviewer/post calls, got tarball=%d reviewer=%d posts=%d", tarballCalls, rev.calls, posts)
+		}
+	})
+
+	t.Run("refresh_only requires post mode review", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		eng, err := New(Options{Forge: ff, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = eng.Review(context.Background(), RunRequest{
+			Repository:  testRepo,
+			PullRequest: 42,
+			Post:        PostNone,
+			RefreshOnly: true,
+		})
+		assertRefusal(t, err, contract.RefusalArgumentInvalid)
 	})
 }
