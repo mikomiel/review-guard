@@ -109,6 +109,24 @@ func executeVerify(ctx context.Context, cfgPath, repo string, prNum int, expecte
 	if err != nil {
 		return err
 	}
+	return executeVerifyWithClient(ctx, client, *cfg.Policy.MaxDiffBytes, repo, prNum, expectedBase, expectedHead, result)
+}
+
+func executeVerifyWithClient(
+	ctx context.Context,
+	client *github.Client,
+	maxDiffBytes int64,
+	repo string,
+	prNum int,
+	expectedBase, expectedHead string,
+	result *contract.ReviewResult,
+) error {
+	if err := validateVerifySHA(expectedBase, "--expected-base"); err != nil {
+		return err
+	}
+	if err := validateVerifySHA(expectedHead, "--expected-head"); err != nil {
+		return err
+	}
 
 	identity, err := client.GetIdentity(ctx)
 	if err != nil {
@@ -136,7 +154,7 @@ func executeVerify(ctx context.Context, cfgPath, repo string, prNum int, expecte
 		return contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("pull request head %s does not match expected %s", pr.HeadSHA, expectedHead))
 	}
 
-	diff, err := client.CompareDiff(ctx, repo, pr.BaseSHA, pr.HeadSHA, *cfg.Policy.MaxDiffBytes)
+	diff, err := client.CompareDiff(ctx, repo, pr.BaseSHA, pr.HeadSHA, maxDiffBytes)
 	if err != nil {
 		return err
 	}

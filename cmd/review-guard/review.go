@@ -123,6 +123,32 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
 	}
 
+	var maxDiffBytes int64
+	if cfg.Policy.MaxDiffBytes != nil {
+		maxDiffBytes = *cfg.Policy.MaxDiffBytes
+	}
+
+	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	if err != nil {
+		return result, err
+	}
+	return executeReviewWithClient(ctx, cfg, client, requestedReviewer, req, stderr)
+}
+
+func executeReviewWithClient(
+	ctx context.Context,
+	cfg *config.Config,
+	client *github.Client,
+	requestedReviewer string,
+	req engine.RunRequest,
+	stderr io.Writer,
+) (*contract.ReviewResult, error) {
+	result := &contract.ReviewResult{
+		Schema:      contract.SchemaVersion,
+		Repository:  req.Repository,
+		PullRequest: req.PullRequest,
+	}
+
 	overrideName := strings.TrimSpace(requestedReviewer)
 	if overrideName != "" {
 		if _, ok := cfg.Reviewers[overrideName]; !ok {
@@ -154,10 +180,6 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		return result, err
 	}
 
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
-	if err != nil {
-		return result, err
-	}
 	eng, err := engine.New(engine.Options{
 		Forge:                client,
 		Router:               router,

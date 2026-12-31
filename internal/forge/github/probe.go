@@ -106,7 +106,7 @@ func (c *Client) GitFetchOptions(ctx context.Context, repo, baseRef, headRef str
 	}
 
 	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-	c.redactor.add(basic)
+	c.redactor.addEphemeral(basic)
 
 	return gitproof.FetchOptions{
 		RemoteURL: strings.TrimRight(remoteBase, "/") + "/" + owner + "/" + name + ".git",
