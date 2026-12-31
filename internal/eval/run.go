@@ -58,6 +58,10 @@ type Plan struct {
 	Runs          int      `json:"runs"`
 	Reviews       int      `json:"reviews"`
 	MaxModelCalls int      `json:"max_model_calls"`
+	// The digests and the prompt make the free plan a freeze record.
+	CorpusSHA256 string               `json:"corpus_sha256"`
+	Prompt       *contract.PromptInfo `json:"prompt,omitzero"`
+	ConfigSHA256 string               `json:"config_sha256"`
 }
 
 type preparedCase struct {
@@ -96,6 +100,10 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 		return nil, err
 	}
 	if ev.router, err = routing.NewRouter(opts.Config, ev.meteredFactory); err != nil {
+		return nil, err
+	}
+	ev.plan.CorpusSHA256, ev.plan.Prompt = opts.CorpusSHA256, ev.opts.Profile.Info()
+	if ev.plan.ConfigSHA256, err = ev.router.Fingerprint(); err != nil {
 		return nil, err
 	}
 	for _, tc := range opts.Corpus.Cases {
@@ -266,10 +274,11 @@ func (ev *Evaluation) Run(ctx context.Context) *Report {
 	report := &Report{
 		Schema: ReportSchema, Version: ev.opts.Version, CorpusSHA256: ev.opts.CorpusSHA256,
 		Cases: ev.plan.Cases, Runs: ev.opts.Runs, MaxCalls: ev.opts.MaxCalls,
-		Prompt: ev.opts.Profile.Info(),
+		Prompt: ev.plan.Prompt, ConfigSHA256: ev.plan.ConfigSHA256,
 	}
 	for _, name := range ev.opts.Reviewers {
-		rr := ReviewerReport{Name: name}
+		rc := ev.opts.Config.Reviewers[name] // zero for @routing
+		rr := ReviewerReport{Name: name, Effort: rc.Effort, MaxTurns: rc.MaxTurns}
 		for _, pc := range ev.cases {
 			for run := 1; run <= ev.opts.Runs && report.StopReason == ""; run++ {
 				before := ev.meter.used.Load()

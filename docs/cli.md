@@ -173,6 +173,7 @@ Runs configured reviewers on a local corpus and scores the results. It never con
 
 ```text
 Usage: review-guard eval --corpus FILE --config FILE [options]
+       review-guard eval compare A.json[#reviewer] B.json[#reviewer]
 ```
 
 | Flag | Default | Description |
@@ -187,7 +188,9 @@ Usage: review-guard eval --corpus FILE --config FILE [options]
 | `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
 | `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
 
-The JSON report has `prompt`: `{profile, digest}`, as in the result schema below.
+The plan and the JSON report have `corpus_sha256`, `config_sha256`, and `prompt`: `{profile, digest}`, as in the result schema below.
+
+`eval compare` reads two reports, sends nothing, and needs no configuration. It writes JSON to `stdout` and a short text to `stderr`. It exits `0` when it made the comparison and `2` when it refuses. See [Compare two reports](evals.md#compare-two-reports).
 
 ## `review-guard.v1` Result Schema
 
