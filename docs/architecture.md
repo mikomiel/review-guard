@@ -14,7 +14,7 @@
 | Tiered routing, watchdogs, fallback chains, fork confinement (`internal/routing`) | Implemented (M2.1) | 3-tier classification, 2-stage protected escalation, monotonic budget, stall/idle watchdogs, `SingleProviderWarnings`. |
 | Engine orchestration & posting lock (`internal/engine`) | Implemented (M1/M2.1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery, router integration. |
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
-| Stdio MCP server & PyPI wheels | **Planned (M2.3)** | Not yet implemented. |
+| Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
 | Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
 | Forgejo adapter, classifier, stop-rule engine | **Planned (M4)** | Not yet implemented. |
 
