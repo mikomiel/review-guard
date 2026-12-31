@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -44,12 +43,23 @@ type boundedWriter struct {
 	onLimit  func()
 }
 
+type gitExitError struct {
+	code   int
+	stderr string
+}
+
+func (e *gitExitError) Error() string {
+	return fmt.Sprintf("git exited with status %d", e.code)
+}
+
 func (w *boundedWriter) Write(p []byte) (int, error) {
 	if !w.overflow {
 		if rem := w.limit - int64(w.buf.Len()); int64(len(p)) > rem {
 			w.buf.Write(p[:max(rem, 0)])
 			w.overflow = true
-			w.onLimit()
+			if w.onLimit != nil {
+				w.onLimit()
+			}
 		} else {
 			w.buf.Write(p)
 		}
@@ -79,19 +89,19 @@ func isGitExit(err error, codes ...int) bool {
 	if _, isRefusal := errors.AsType[*contract.RefusalError](err); isRefusal {
 		return false
 	}
-	exitErr, ok := errors.AsType[*exec.ExitError](err)
-	return ok && slices.Contains(codes, exitErr.ExitCode())
+	exitErr, ok := errors.AsType[*gitExitError](err)
+	return ok && slices.Contains(codes, exitErr.code)
 }
 
 func runROGit(ctx context.Context, dir string, limit int64, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull, "-c", "diff.external=", "-c", "core.pager=cat", "-c", "core.sshCommand=false", "-c", "protocol.allow=never"}, args...)...)
-	cmd.Dir, cmd.Stdin, cmd.Stderr = dir, nil, io.Discard
-	cmd.Env = append(minimalEnv(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=")
+	cmd.Dir, cmd.Stdin = dir, nil
+	cmd.Env = append(minimalEnv(), "LC_MESSAGES=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=")
 	configureProc(cmd)
-	out := &boundedWriter{limit: limit, onLimit: cancel}
-	cmd.Stdout = out
+	out, stderr := &boundedWriter{limit: limit, onLimit: cancel}, &boundedWriter{limit: 1 << 10}
+	cmd.Stdout, cmd.Stderr = out, stderr
 	err := cmd.Run()
 	switch {
 	case out.overflow:
@@ -102,6 +112,9 @@ func runROGit(ctx context.Context, dir string, limit int64, args ...string) ([]b
 		return nil, contract.WrapRefusal(contract.RefusalCancelled, "git inspection cancelled", ctx.Err())
 	case runCtx.Err() != nil:
 		return nil, contract.WrapRefusal(contract.RefusalCancelled, "git command timed out", runCtx.Err())
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return nil, &gitExitError{code: exitErr.ExitCode(), stderr: stderr.buf.String()}
 	}
 	return nil, err
 }
@@ -121,6 +134,7 @@ func neutralizeGitArgs(ctx context.Context, root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// --attr-source is a top-level git(1) option (Git 2.40+), not a diff subcommand flag.
 	safe := []string{"--attr-source=" + strings.TrimSpace(string(emptyRaw))}
 	cfgRaw, err := runROGit(ctx, root, maxMetaBytes, "config", "--includes", "--null", "--name-only", "--get-regexp", `^(filter|diff)\..*\.(clean|smudge|process|required|command|textconv)$`)
 	if err != nil && !isGitExit(err, 1) {
@@ -160,13 +174,14 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 		maxDiff = DefaultMaxDiffBytes
 	}
 	topRaw, err := runROGit(ctx, opts.Dir, maxMetaBytes, "rev-parse", "--show-toplevel")
-	if isGitExit(err, 128) {
-		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "directory is not inside a git worktree")
-	} else if err != nil {
+	if err != nil {
+		if ge, ok := errors.AsType[*gitExitError](err); ok && ge.code == 128 && strings.Contains(strings.ToLower(ge.stderr), "not a git repository") {
+			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "directory is not inside a git worktree")
+		}
 		return nil, err
 	}
 	rep := &WorktreeReport{RepoRoot: strings.TrimSpace(string(topRaw)), BaseRef: opts.BaseRef}
-	if headRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", "HEAD"); isGitExit(err, 1, 128) {
+	if headRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", "HEAD"); isGitExit(err, 1) {
 		rep.UnbornHead = true
 	} else if err != nil {
 		return nil, err
@@ -180,13 +195,13 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 	case rep.UnbornHead:
 		targets = [][]string{{"--cached"}, nil}
 	case opts.BaseRef != "":
-		if _, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", opts.BaseRef+"^{commit}"); isGitExit(err, 1, 128) {
+		if _, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", opts.BaseRef+"^{commit}"); isGitExit(err, 1) {
 			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "base_ref does not resolve to a commit")
 		} else if err != nil {
 			return nil, err
 		}
 		mbRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "merge-base", opts.BaseRef, "HEAD")
-		if isGitExit(err, 1, 128) {
+		if isGitExit(err, 1) {
 			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "cannot compute merge-base for base_ref")
 		} else if err != nil {
 			return nil, err

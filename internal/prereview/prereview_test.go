@@ -105,6 +105,14 @@ func TestInspectWorktree(t *testing.T) {
 	cCancel()
 	_, err = InspectWorktree(cCtx, InspectOptions{Dir: dir})
 	requireRefusal(t, err, contract.RefusalCancelled)
+	badCfgDir := t.TempDir()
+	gitRaw(t, badCfgDir, "init", "--quiet", "--initial-branch=main")
+	writeF(t, badCfgDir, ".git/config", "[broken\n")
+	if crep, err := InspectWorktree(context.Background(), InspectOptions{Dir: badCfgDir}); err == nil || crep != nil {
+		t.Fatalf("corrupt config: rep=%+v err=%v", crep, err)
+	} else if _, isRefusal := errors.AsType[*contract.RefusalError](err); isRefusal || !isGitExit(err, 128) {
+		t.Fatalf("corrupt config: got %T (%v), want gitExitError(128)", err, err)
+	}
 	if runtime.GOOS != "windows" {
 		fdir, marker := t.TempDir(), filepath.Join(t.TempDir(), "ran")
 		gitRaw(t, fdir, "init", "--quiet", "--initial-branch=main")
