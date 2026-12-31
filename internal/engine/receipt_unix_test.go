@@ -9,11 +9,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/receipt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/stoprule"
 )
 
 const receiptHelperEnv = "ENGINE_TEST_RECEIPT_DIR"
@@ -86,4 +90,64 @@ func TestSecondProcessHoldsReceipt(t *testing.T) {
 		t.Fatalf("run after the kill = %+v, %v", res, err)
 	}
 	h.want(1, 1)
+}
+
+// age moves the last write of every state file past the retention.
+func (h *harness) age() {
+	h.t.Helper()
+	names, _ := filepath.Glob(filepath.Join(h.opts.StateDir, "*"))
+	old := time.Now().Add(-receipt.Retention - time.Hour)
+	for _, name := range names {
+		if err := os.Chtimes(name, old, old); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func TestOldReceiptsAreRemovedButStreaksCount(t *testing.T) {
+	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
+	h.reject(1, 2)
+	h.age()
+	h.head(3)
+	res, err, _ := h.run()
+	if err != nil || res.Verdict.Verdict != contract.VerdictApprove || len(res.DemotedFindings) != 1 {
+		t.Fatalf("run after two old rejections = %+v, %v", res, err)
+	}
+	stored := h.stored()
+	if n := strings.Count(stored, receipt.Schema); n != 1 || !strings.Contains(stored, stoprule.Schema) {
+		t.Fatalf("%d receipts are left, want the new one and the streak:\n%s", n, stored)
+	}
+
+	// Without its receipt, a reviewed head is still not reviewed or posted again.
+	h.head(1)
+	_, err, _ = h.run()
+	assertRefusal(t, err, contract.RefusalReviewExists)
+	h.want(3, 3)
+}
+
+func TestCleanupFailureDoesNotFailTheReview(t *testing.T) {
+	h := newHarness(t, approveResult())
+	h.head(1)
+	if _, err, _ := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	h.age()
+	names, _ := filepath.Glob(filepath.Join(h.opts.StateDir, "*.json"))
+	if len(names) != 1 {
+		t.Fatalf("state files = %v", names)
+	}
+	if err := os.Chmod(names[0], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.logs.Reset()
+	h.head(2)
+	if res, err, _ := h.run(); err != nil || !res.OK {
+		t.Fatalf("run = %+v, %v", res, err)
+	}
+	if !strings.Contains(h.logs.String(), `"step":"prune_receipts","status":"refusal"`) {
+		t.Fatalf("the failed cleanup is not logged:\n%s", h.logs.String())
+	}
+	if _, err := os.Stat(names[0]); err != nil {
+		t.Fatalf("the unsafe file was touched: %v", err)
+	}
 }

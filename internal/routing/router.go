@@ -429,7 +429,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 	var lastErr error
 
 	for i, name := range chain {
-		// Only the usage of an earlier unusable answer is kept.
+		// Only the usage of an earlier incomplete answer is kept.
 		cr.verdict, cr.rawOutput, cr.filesRead, cr.reviewerUsed, cr.model = nil, "", nil, "", ""
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < r.fallbackMargin {
@@ -441,7 +441,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		effStep := min(r.stepTimeout, remaining)
 
 		rev, ferr := r.factory(name)
-		var res reviewer.Result
+		res := reviewer.Result{NoModelCall: true} // until a reviewer runs
 		var err error
 		if ferr != nil {
 			err = asUnavailableRefusal(name, ferr)
@@ -461,15 +461,15 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 				IdleTimeout:          r.idleTimeout,
 				StepTimeout:          effStep,
 			})
-			cr.modelCalled = cr.modelCalled || err == nil || !res.NoModelCall
 			cr.usage = addUsage(cr.usage, res.Usage)
 		}
+		cr.modelCalled = cr.modelCalled || err == nil || !res.NoModelCall
 
 		if err == nil {
 			var parsed *contract.Verdict
 			parsed, err = validateOutputVerdict(res)
 			if err == nil && parsed.Verdict == contract.VerdictIncomplete {
-				err = contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+				parsed, err = nil, contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
 			}
 			cr.reviewerUsed = name
 			cr.model = res.Model
@@ -496,7 +496,10 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			Detail:   capUTF8(err.Error(), maxFallbackDetailByte),
 		})
 
-		if namesRejection(res) || (!contract.IsRetryableReviewerRefusal(code) && !isUnusableAnswer(code)) {
+		// An incomplete answer decides nothing and names no blocking finding, so the
+		// next reviewer can decide. Every other bad verdict stops the chain: it can
+		// be a rejection that nobody can read, and an approval must not hide it.
+		if !contract.IsRetryableReviewerRefusal(code) && code != contract.RefusalVerdictIncomplete {
 			return cr, err
 		}
 	}
@@ -504,34 +507,6 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		lastErr = contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewers available in chain")
 	}
 	return cr, lastErr
-}
-
-// isUnusableAnswer reports whether a reviewer answered, but its answer holds no
-// usable decision. Another reviewer can still decide, so the chain goes on.
-func isUnusableAnswer(code contract.RefusalCode) bool {
-	switch code {
-	case contract.RefusalVerdictMissing,
-		contract.RefusalVerdictAmbiguous,
-		contract.RefusalVerdictNotTerminal,
-		contract.RefusalVerdictFenced,
-		contract.RefusalVerdictIncomplete,
-		contract.RefusalVerdictInconsistent,
-		contract.RefusalVerdictInvalid:
-		return true
-	default:
-		return false
-	}
-}
-
-// namesRejection reports whether an unusable answer asks for changes, holds a
-// blocking finding, or keeps an earlier finding open. The next reviewer must not approve over it, so the chain
-// stops there. A backend that refused the answer itself reports it as a flag.
-func namesRejection(res reviewer.Result) bool {
-	if res.NamesRejection || strings.TrimSpace(res.RawOutput) != "" {
-		return res.NamesRejection || reviewer.NamesRejection(res.RawOutput)
-	}
-	data, err := contract.MarshalDeterministicJSON(res.Verdict)
-	return err != nil || reviewer.NamesRejection(string(data))
 }
 
 func asUnavailableRefusal(name string, err error) error {

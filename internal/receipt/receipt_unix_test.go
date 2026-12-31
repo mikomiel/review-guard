@@ -322,3 +322,49 @@ func TestAcquireWaitsForStatusReader(t *testing.T) {
 	}()
 	acquire(t, dir)
 }
+
+func TestPruneRemovesOnlyOldFinishedReceipts(t *testing.T) {
+	for state, finished := range map[receipt.State]bool{
+		receipt.StateLive:                 false,
+		receipt.StateCompleted:            false,
+		receipt.StatePublicationUncertain: false,
+		receipt.StatePublished:            true,
+		receipt.StateFailed:               true,
+	} {
+		for _, tc := range []struct {
+			name          string
+			age           time.Duration
+			held, damaged bool
+			removed       bool
+		}{
+			{name: "old", age: receipt.Retention + time.Hour, removed: finished},
+			{name: "recent", age: receipt.Retention - time.Hour},
+			{name: "old and locked", age: receipt.Retention + time.Hour, held: true},
+			{name: "old and damaged", age: receipt.Retention + time.Hour, damaged: true},
+		} {
+			t.Run(string(state)+"/"+tc.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "state")
+				a := acquire(t, dir)
+				must(t, stateSteps[state](a))
+				if !tc.held {
+					a.Close()
+				}
+				path := receiptFile(t, dir)
+				if tc.damaged {
+					data, err := os.ReadFile(path)
+					must(t, err)
+					must(t, os.WriteFile(path, data[1:], 0o600))
+				}
+				last := time.Now().Add(-tc.age)
+				must(t, os.Chtimes(path, last, last))
+				must(t, receipt.Prune(dir))
+				if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) != tc.removed {
+					t.Fatalf("stat after Prune = %v, want removed = %v", err, tc.removed)
+				}
+				if _, err := os.Stat(strings.TrimSuffix(path, ".json") + ".lock"); err != nil {
+					t.Fatalf("lock file: %v", err)
+				}
+			})
+		}
+	}
+}

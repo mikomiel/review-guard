@@ -239,6 +239,12 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
 			if attempt, err = e.openReceipt(req, receiptID); err == nil {
 				defer attempt.Close()
+				// Runs before the Close, so it cannot remove the receipt of this run.
+				defer func() {
+					t := time.Now()
+					status, code := stepStatus(receipt.Prune(e.stateDir))
+					tel.step("prune_receipts", status, time.Since(t), code)
+				}()
 				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
 			}
 		}
@@ -1041,6 +1047,7 @@ func reviewBody(base, head string, result *contract.ReviewResult) string {
 		Head:    head,
 		Verdict: result.Verdict,
 		Demoted: result.DemotedFindings,
+		Omitted: result.FindingsOmitted,
 	})
 }
 

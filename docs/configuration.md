@@ -199,10 +199,22 @@ not posted twice. A receipt holds the review result, findings included.
   network connection to the provider or its proxy could be opened, or the first
   request got HTTP `401`, `402`, `403`, or `429`. If any reviewer of the
   chain did run, or there is no such proof, the attempt counts.
-- Old receipts are never removed. When no run is active, you can delete files of
-  closed pull requests.
+- A receipt keeps at most 500 findings or 512 KiB of findings, blocking ones
+  first. A larger review is posted as it is stored: the text says how many
+  findings were cut off, and the result has `findings_omitted`.
+- Each run with a receipt removes, at its end, other receipts of posted and
+  failed reviews whose last write is more than 30 days old. The time is fixed.
+  After that, a head that is blocked (`RECEIPT_BLOCKED`) can be reviewed again.
+  A head whose review is still on the forge is not: the run refuses with
+  `REVIEW_EXISTS`.
+- These files are never removed: receipts of interrupted reviews, of results that
+  are not posted, and of uncertain publications; receipts that another run has
+  locked; damaged files; the small streak file of each pull request; and the
+  empty lock file of each review. A failed cleanup does not fail the review.
+  When no run is active, you can delete the files of closed pull requests.
 - On Windows and other non-Unix systems the lock covers one process only. Do not
-  share a state directory between processes there.
+  share a state directory between processes there. Old receipts are not removed
+  there, because a run cannot see the lock of another process.
 
 ## `[stop_rule]`
 
@@ -223,6 +235,9 @@ finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
 counts and demotes. A rejection counts after the forge confirms the posted
 review. A posted approval resets the count; a clean refresh does not change it.
 Each reviewer identity has its own count.
+
+The stop rule does not run for pull requests from forks, because these write no
+receipt: their rejections are not counted, and no finding is demoted.
 
 ## `[triggers]` *(webhook server planned for M3)*
 

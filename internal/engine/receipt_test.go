@@ -841,19 +841,42 @@ func TestStopRuleIgnoresComments(t *testing.T) {
 	}
 }
 
-// A stored review with dropped findings must not be posted as if it were whole.
-func TestTruncatedStoredReviewIsNotPosted(t *testing.T) {
+// A review that is too large to store is posted as it is stored, with a note, so
+// that a run after a crash finds its own review and never posts a second one.
+func TestCutOffReviewIsPostedAsStored(t *testing.T) {
+	die := func() { panic(crash{}) }
 	v := contract.Verdict{Verdict: contract.VerdictRequestChanges}
-	for range receipt.MaxFindings + 1 {
-		v.Findings = append(v.Findings, contract.Finding{Severity: contract.SeverityBlocker, Path: "hello.go", Summary: "synthetic"})
+	for range receipt.MaxFindings {
+		v.Findings = append(v.Findings, contract.Finding{Severity: contract.SeverityOptional, Path: "hello.go", Summary: "synthetic"})
 	}
+	v.Findings = append(v.Findings, contract.Finding{Severity: contract.SeverityBlocker, Path: "hello.go", Summary: testFinding})
 	raw, _ := contract.MarshalDeterministicJSON(v)
-	h := newHarness(t, reviewer.Result{RawOutput: string(raw)})
-	if _, _, crashed := h.run(func(f *landingForge) { f.onUnmoved = func() { panic(crash{}) } }); !crashed {
-		t.Fatal("run did not crash")
+	for name, hook := range map[string]func(*landingForge){
+		"no crash":       nil,
+		"after complete": func(f *landingForge) { f.onUnmoved = die },
+		"after post":     func(f *landingForge) { f.afterPost = die },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, reviewer.Result{RawOutput: string(raw)})
+			if hook != nil {
+				if _, _, crashed := h.run(hook); !crashed {
+					t.Fatal("run did not crash")
+				}
+			}
+			res, err, _ := h.run()
+			if err != nil || !res.OK || res.Posted == nil {
+				t.Fatalf("run = %+v, %v", res, err)
+			}
+			if len(res.Verdict.Findings) != receipt.MaxFindings || res.FindingsOmitted != 1 {
+				t.Fatalf("result has %d findings and %d omitted", len(res.Verdict.Findings), res.FindingsOmitted)
+			}
+			body := h.forge.lastReviewReq.Body
+			if !strings.Contains(body, "**Findings cut off:** 1 more finding(s)") || !strings.Contains(body, testFinding) ||
+				strings.Count(body, "**OPTIONAL**") != receipt.MaxFindings-1 {
+				t.Fatalf("posted body does not match the stored review:\n%.400s", body)
+			}
+			h.want(1, 1)
+			h.wantState(receipt.StatePublished)
+		})
 	}
-	_, err, _ := h.run()
-	assertRefusal(t, err, contract.RefusalReceiptBlocked)
-	h.want(1, 0)
-	h.wantState(receipt.StateCompleted)
 }

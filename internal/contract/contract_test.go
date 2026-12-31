@@ -5,6 +5,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"testing"
 )
 
@@ -158,6 +162,29 @@ func TestIsValidRefusalCode(t *testing.T) {
 		if IsValidRefusalCode(code) {
 			t.Fatalf("IsValidRefusalCode(%q) = true, want false", code)
 		}
+	}
+
+	// A count of the refusal codes in the docs must match the enum.
+	docs, err := filepath.Glob("../../docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := regexp.MustCompile(`(?i)(\d+) refusal codes|refusal codes \((\d+)\)`)
+	found := 0
+	for _, path := range docs {
+		text, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, match := range count.FindAllStringSubmatch(string(text), -1) {
+			found++
+			if match[1]+match[2] != strconv.Itoa(len(allCodes)) {
+				t.Errorf("%s says %q, want %d", path, match[0], len(allCodes))
+			}
+		}
+	}
+	if found == 0 {
+		t.Error("no refusal code count found in docs")
 	}
 }
 

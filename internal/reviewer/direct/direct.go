@@ -69,11 +69,15 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 // Review runs the direct tool loop inside an os.Root-confined snapshot and
 // returns a validated structured verdict with accumulated usage and files read.
 func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
-	called := false
+	var usage contract.Usage
 	defer func() {
+		if err != nil {
+			res.Usage = usage // a refused run was paid for too
+		}
 		err = scrubRefusal(err, r.apiKey)
-		res.NoModelCall = err != nil && !called
 	}()
+	called := false
+	defer func() { res.NoModelCall = err != nil && !called }()
 	if err := ctx.Err(); err != nil {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 	}
@@ -126,7 +130,6 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 
 	specs := tb.Specs()
 	messages := []Message{{Role: "user", Text: req.UserPrompt}}
-	var usage contract.Usage
 	modelUsed := r.cfg.Model
 	start := time.Now()
 	reminded := false
@@ -151,7 +154,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
-			return reviewer.Result{Usage: usage, NamesRejection: reviewer.NamesRejection(comp.Text)}, cerr
+			return reviewer.Result{}, cerr
 		}
 		if req.OnProgress != nil {
 			req.OnProgress()
@@ -173,7 +176,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if len(comp.ToolCalls) == 0 {
 			parsed, verr := verdict.ParseAndValidate([]byte(comp.Text))
 			if verr != nil {
-				return reviewer.Result{Usage: usage, NamesRejection: reviewer.NamesRejection(comp.Text)}, verr
+				return reviewer.Result{}, verr
 			}
 			// An APPROVE counts only when read calls returned the whole change.
 			if parsed.Verdict == contract.VerdictApprove {

@@ -2,6 +2,7 @@ package receipt
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -110,8 +111,10 @@ func (a *Attempt) FailUncalled(code contract.RefusalCode) error {
 // The result must describe this exact review, have a decisive verdict (APPROVE
 // or REQUEST_CHANGES), and not be posted yet. For any other review call Fail,
 // which keeps the retry count.
-// Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy;
-// the verdict decision and the total count are kept.
+// Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy,
+// the blocking ones last; the verdict decision and the total count are kept.
+// Publish the stored copy from Status, never the argument, because only a stored
+// review can be recognized on the forge later.
 func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -137,9 +140,18 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	next := a.next(StateCompleted)
 	next.Result, next.FindingsStatus, next.FindingsTotal = &res, FindingsComplete, len(v.Findings)
 	if keep < len(v.Findings) {
+		blocking := func(f contract.Finding) bool {
+			return f.Severity == contract.SeverityBlocker || f.Severity == contract.SeverityImportant
+		}
+		sorted := slices.DeleteFunc(slices.Clone(v.Findings), func(f contract.Finding) bool { return !blocking(f) })
+		sorted = append(sorted, slices.DeleteFunc(slices.Clone(v.Findings), blocking)...)
+		if keep, err = boundedFindings(sorted); err != nil {
+			return err
+		}
 		next.FindingsStatus = FindingsOverflow
-		v.Findings = v.Findings[:keep]
+		v.Findings = sorted[:keep]
 	}
+	res.FindingsOmitted = next.FindingsTotal - keep
 	return a.store(next)
 }
 
@@ -159,9 +171,8 @@ func boundedFindings(findings []contract.Finding) (int, error) {
 
 // Publish durably records publication_uncertain, runs post, and records its
 // result. When post fails, returns nil, or the process dies, the receipt stays
-// publication_uncertain, and only a Reconcile call can leave that state. The
-// caller must check FindingsStatus first: a result with dropped findings cannot
-// render the full review body. post must not call methods of this Attempt.
+// publication_uncertain, and only a Reconcile call can leave that state. post
+// must not call methods of this Attempt.
 func (a *Attempt) Publish(post func() (*contract.PostedReview, error)) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

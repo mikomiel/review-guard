@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
 )
 
 const maxNDJSONLineBytes int64 = 4 << 20
@@ -32,7 +31,6 @@ type streamResult struct {
 	sawProgressEvnt   bool
 	sawTerminal       bool
 	notStarted        bool // set with an error when no process was started
-	namesRejection    bool // set with an error when a cut off answer rejects
 }
 
 func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgress, _ func()) (streamResult, error) {
@@ -87,7 +85,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart); err != nil {
-				return streamResult{namesRejection: out.namesRejection}, err
+				return streamResult{}, err
 			}
 		}
 		if eof {
@@ -500,7 +498,6 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				case "error":
 					return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer assistant message stopped with error")
 				case "length", "max_tokens":
-					out.namesRejection = reviewer.NamesRejection(extractContentText(msg["content"]))
 					return contract.NewRefusal(contract.RefusalReviewerTruncated, "CLI reviewer assistant message was truncated")
 				}
 				if stopReason != "" {

@@ -10,7 +10,10 @@ import (
 	"syscall"
 )
 
-const openNoFollow = syscall.O_NOFOLLOW
+const (
+	openNoFollow   = syscall.O_NOFOLLOW
+	seesOtherLocks = true
+)
 
 func checkPrivate(info fs.FileInfo, want fs.FileMode) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)

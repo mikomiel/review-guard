@@ -368,6 +368,7 @@ type ReviewResult struct {
 	ChangedPaths     []string            `json:"changed_paths,omitzero"`
 	Verdict          *Verdict            `json:"verdict,omitzero"`
 	DemotedFindings  []Finding           `json:"demoted_findings,omitzero"`
+	FindingsOmitted  int                 `json:"findings_omitted,omitzero"` // cut off for storage
 	Usage            *Usage              `json:"usage,omitzero"`
 	Posted           *PostedReview       `json:"posted,omitzero"`
 	Seconds          float64             `json:"seconds,omitzero"`

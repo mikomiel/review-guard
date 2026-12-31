@@ -30,6 +30,7 @@ type FrameOptions struct {
 	Head             string
 	Verdict          *contract.Verdict
 	Demoted          []contract.Finding // findings that the stop rule demoted
+	Omitted          int                // findings that were cut off for storage
 	ReviewerText     string
 	MarkerPrefix     string
 	BaseMarkerPrefix string
@@ -71,7 +72,7 @@ func FrameReviewBody(opts FrameOptions) string {
 
 	var content strings.Builder
 	if opts.Verdict != nil {
-		renderVerdictMarkdown(&content, opts.Verdict, opts.Demoted)
+		renderVerdictMarkdown(&content, opts)
 	}
 	if opts.ReviewerText != "" {
 		if content.Len() > 0 {
@@ -200,9 +201,13 @@ func sanitizeMarkerValue(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict, demoted []contract.Finding) {
+func renderVerdictMarkdown(b *strings.Builder, opts FrameOptions) {
+	v, demoted := opts.Verdict, opts.Demoted
 	fmt.Fprintf(b, "**Verdict:** `%s`", v.Verdict)
-	// The notice comes first, so that the size cap cannot cut it off.
+	// The notices come first, so that the size cap cannot cut them off.
+	if opts.Omitted > 0 {
+		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this review, because it was too large to store.", opts.Omitted)
+	}
 	if len(demoted) > 0 {
 		fmt.Fprintf(b, "\n\n### Demoted by the stop rule\n"+
 			"Earlier heads of this pull request were rejected repeatedly. %d finding(s) below were reported as `%s` and now count as `%s`:\n",

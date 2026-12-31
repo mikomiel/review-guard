@@ -150,6 +150,7 @@ type ReviewToolOutput struct {
 	ChangedPaths     []string                     `json:"changed_paths"`
 	Verdict          *contract.Verdict            `json:"verdict,omitempty"`
 	DemotedFindings  []contract.Finding           `json:"demoted_findings,omitempty"`
+	FindingsOmitted  int                          `json:"findings_omitted,omitempty"`
 	Usage            *contract.Usage              `json:"usage,omitempty"`
 	Posted           *contract.PostedReview       `json:"posted,omitempty"`
 	Seconds          float64                      `json:"seconds,omitempty"`
@@ -548,6 +549,7 @@ func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOut
 		ChangedPaths:     changedPaths,
 		Verdict:          verdictCopy,
 		DemotedFindings:  slices.Clone(res.DemotedFindings),
+		FindingsOmitted:  res.FindingsOmitted,
 		Usage:            usageCopy,
 		Posted:           postedCopy,
 		Seconds:          res.Seconds,

@@ -289,6 +289,12 @@ func TestFindingsBounds(t *testing.T) {
 			if r.Result.Verdict.Verdict != contract.VerdictRequestChanges || len(r.Result.Verdict.Findings) != tc.stored {
 				t.Fatalf("stored verdict %s with %d findings", r.Result.Verdict.Verdict, len(r.Result.Verdict.Findings))
 			}
+			if r.Result.FindingsOmitted != tc.total-tc.stored {
+				t.Fatalf("%d findings omitted", r.Result.FindingsOmitted)
+			}
+			if tc.stored < tc.total && r.Result.Verdict.Findings[0].Severity != contract.SeverityImportant {
+				t.Fatal("a blocking finding was dropped before the others")
+			}
 			if len(tc.result.Verdict.Findings) != tc.total {
 				t.Fatal("Complete changed the caller result")
 			}

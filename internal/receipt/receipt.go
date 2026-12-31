@@ -29,10 +29,14 @@ const (
 	MaxFindings      = 500
 	MaxFindingsBytes = 512 << 10
 
+	// Retention is how long Prune keeps a published or failed receipt after its
+	// last write.
+	Retention = 30 * 24 * time.Hour
+
 	maxAttempts      = 2 // the first attempt and one automatic retry
 	maxIdentityBytes = 1024
 
-	// lockWait covers the moment in which a ReadStatus call has the shared lock.
+	// lockWait covers the moment in which a ReadStatus or Prune call has the lock.
 	lockWait = 100 * time.Millisecond
 )
 
@@ -204,6 +208,18 @@ func ReadStatus(dir string, id Identity) (Status, error) {
 	return s, nil
 }
 
+// Prune removes the published and failed receipts in dir whose last write is
+// older than Retention, except those that a live handle has locked. Receipts in
+// every other state, streaks, damaged files, and all lock files stay. It removes
+// nothing on !unix platforms, where the lock of another process is not visible.
+func Prune(dir string) error {
+	return privfile.Prune(dir, MaxBytes, time.Now().Add(-Retention), func(key string, data []byte) bool {
+		r := &Receipt{}
+		return privfile.Decode(data, r) == nil && r.Identity.key() == key && r.validate() == nil &&
+			(r.State == StatePublished || r.State == StateFailed)
+	})
+}
+
 // decode returns nil for absent data.
 func decode(data []byte, id Identity) (*Receipt, error) {
 	if data == nil {
@@ -272,7 +288,8 @@ func (r *Receipt) validateResult() error {
 		return errors.New("review result has no decisive verdict")
 	}
 	stored := len(res.Verdict.Findings)
-	if r.FindingsStatus == FindingsComplete && r.FindingsTotal != stored ||
+	if r.FindingsTotal-stored != res.FindingsOmitted ||
+		r.FindingsStatus == FindingsComplete && r.FindingsTotal != stored ||
 		r.FindingsStatus == FindingsOverflow && r.FindingsTotal <= stored {
 		return fmt.Errorf("findings total %d does not fit %d stored findings", r.FindingsTotal, stored)
 	}

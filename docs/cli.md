@@ -197,6 +197,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
 | `demoted_findings` | `array` | Findings that the stop rule demoted, as the reviewer wrote them. In `verdict` the same findings are `OPTIONAL`. |
+| `findings_omitted` | `int` | Number of findings that were cut off because the review was too large to store. They are neither in `verdict` nor in the posted text. |
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). Together with `ok: false` it means that the forge has the review, but the local state could not be written. Run the same review again to settle it. |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
@@ -212,7 +213,7 @@ During `review`, the engine writes newline-delimited JSON objects to `stderr` vi
 Fields emitted per step:
 
 - `event`: always `"review_step"`
-- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`). `receipt` and `complete_receipt` appear only when `state.dir` is set and the run writes a receipt. When a stored result is reused, `run_reviewer` is `"skipped"`.
+- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`, `prune_receipts`). `receipt`, `complete_receipt`, and `prune_receipts` appear only when `state.dir` is set and the run writes a receipt. A refusal in `prune_receipts` does not change the result. When a stored result is reused, `run_reviewer` is `"skipped"`.
 - `status`: `"ok"`, `"refusal"`, `"skipped"`, or `"error"`
 - `duration_ms`: step duration in milliseconds
 - `repository`: target `OWNER/NAME`
@@ -260,7 +261,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |
 | `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this head SHA, or clean refresh did not return `APPROVED`. |
 | `RECEIPT_BUSY` | Another process runs this exact review now. No model call was made. Wait for it, then run again. |
-| `RECEIPT_BLOCKED` | The receipt permits no automatic step: both attempts failed or were interrupted, the failure cannot be retried, the stored findings are cut off, or the forge no longer shows a review that was posted. The detail names the file in `state.dir`; remove it to permit a new review. |
+| `RECEIPT_BLOCKED` | The receipt permits no automatic step: both attempts failed or were interrupted, the failure cannot be retried, or the forge no longer shows a review that was posted. The detail names the file in `state.dir`; remove it to permit a new review. |
 | `PUBLICATION_UNCERTAIN` | An earlier run may have posted this review, and the forge history could not be read to prove it. Nothing was posted. Run again when the forge answers. |
 | `HISTORY_UNREADABLE` | A stored receipt or streak is damaged (never overwritten), review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
 | `DIFF_TOO_LARGE` | Candidate diff, earlier review, compressed tarball, or decompressed tarball stream exceeds configured limits. |
@@ -291,15 +292,13 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 
 ### Verdict Validation and Cancellation (8)
 
-Every `VERDICT_*` code advances a fallback chain to its next reviewer, unless the unusable answer names a rejection. It becomes the refusal of the run when no reviewer is left.
-
 | Code | Meaning |
 |---|---|
 | `VERDICT_MISSING` | Verdict input or `verdict` field is empty/missing. |
 | `VERDICT_AMBIGUOUS` | Reserved refusal code for ambiguous multi-verdict output. |
 | `VERDICT_NOT_TERMINAL` | Reserved refusal code for non-terminal verdict output. |
 | `VERDICT_FENCED` | Reviewer wrapped verdict JSON in Markdown code fences. |
-| `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, the `direct` reviewer did not read all of `candidate.diff` before `APPROVE`, or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). |
-| `VERDICT_INCONSISTENT` | `APPROVE` included `BLOCKER`/`IMPORTANT` findings or `still_present` earlier findings, or `REQUEST_CHANGES` lacked any blocking/`still_present` finding. |
+| `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, the `direct` reviewer did not read all of `candidate.diff` before `APPROVE`, or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). A fallback chain goes on to its next reviewer. |
+| `VERDICT_INCONSISTENT` | `APPROVE` or `REVIEW_INCOMPLETE` included `BLOCKER`/`IMPORTANT` findings or `still_present` earlier findings, or `REQUEST_CHANGES` lacked any blocking/`still_present` finding. |
 | `VERDICT_INVALID` | Verdict exceeds `1 MiB`, is not a JSON object, has unknown/duplicate/case-mismatched/trailing tokens, contains invalid UTF-8, or fails closed enum/field checks. |
 | `CANCELLED` | Caller context was canceled (or caller deadline expired) during the run. |

@@ -174,7 +174,10 @@ func (d *Doc) Write(data []byte) error {
 		return contract.NewRefusal(contract.RefusalArgumentInvalid,
 			fmt.Sprintf("document is %d bytes, limit is %d", len(data), d.max))
 	}
-	err := d.replace(data)
+	err := d.verifyUnchanged()
+	if err == nil {
+		err = d.dir.write(d.key+".json", data)
+	}
 	if err != nil {
 		d.closeLocked()
 		return err
@@ -183,7 +186,9 @@ func (d *Doc) Write(data []byte) error {
 	return nil
 }
 
-func (d *Doc) replace(data []byte) error {
+// verifyUnchanged proves that this handle still owns the document and that the
+// stored content is what it last saw.
+func (d *Doc) verifyUnchanged() error {
 	if err := d.dir.verify(); err != nil {
 		return errors.Join(Conflict("handle directory was replaced"), err)
 	}
@@ -197,7 +202,56 @@ func (d *Doc) replace(data []byte) error {
 	if (cur == nil) != (d.last == nil) || !bytes.Equal(cur, d.last) {
 		return Conflict("stored document changed under the handle")
 	}
-	return d.dir.write(d.key+".json", data)
+	return nil
+}
+
+// Prune removes the documents in dir that were last written before cutoff and
+// for which remove returns true. It decides under the exclusive lock of each
+// document and skips one that another handle holds. An error of one document
+// does not stop the others. Where locks of other processes are not visible, it
+// does nothing.
+func Prune(dir string, maxBytes int, cutoff time.Time, remove func(key string, data []byte) bool) error {
+	if !seesOtherLocks {
+		return nil
+	}
+	d, err := openDir(dir, false)
+	if err != nil {
+		return err
+	}
+	defer d.close()
+	names, err := d.names()
+	if err != nil {
+		return err
+	}
+	old := func(name string) bool {
+		info, err := d.root.Lstat(name)
+		return err == nil && info.ModTime().Before(cutoff)
+	}
+	var errs []error
+	for _, name := range names {
+		key, ok := strings.CutSuffix(name, ".json")
+		if !ok || len(key) != hex.EncodedLen(sha256.Size) || !old(name) {
+			continue
+		}
+		doc, err := Open(dir, key, maxBytes, 0)
+		if errors.Is(err, ErrBusy) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		// Look at the time again, because it could change before the lock.
+		if doc.last != nil && old(name) && remove(key, doc.last) {
+			if err := doc.verifyUnchanged(); err != nil {
+				errs = append(errs, err)
+			} else if err := doc.dir.root.Remove(name); err != nil {
+				errs = append(errs, unsafeErr("remove stored document", err))
+			}
+		}
+		doc.Close()
+	}
+	return errors.Join(errs...)
 }
 
 // Close releases the lock. It is safe to call more than once.
@@ -294,6 +348,20 @@ func (d *directory) verify() error {
 }
 
 func (d *directory) close() { _ = d.root.Close() }
+
+// names lists the directory.
+func (d *directory) names() ([]string, error) {
+	f, err := d.root.Open(".")
+	if err != nil {
+		return nil, unsafeErr("open state directory", err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, unsafeErr("list state directory", err)
+	}
+	return names, nil
+}
 
 // inspect checks the named file without following a symlink.
 func (d *directory) inspect(name string) (fs.FileInfo, error) {

@@ -142,10 +142,6 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 			return false, blocked(fmt.Sprintf("the review was interrupted in attempt %d", s.Receipt.Attempts))
 		}
 	}
-	if posted == nil && s.Receipt.FindingsStatus != receipt.FindingsComplete {
-		return false, blocked(fmt.Sprintf("the stored review keeps %d of %d findings and cannot be posted in full",
-			len(s.Receipt.Result.Verdict.Findings), s.Receipt.FindingsTotal))
-	}
 	*result = *s.Receipt.Result
 	result.Repository, result.Posted = req.Repository, posted
 	return true, nil
@@ -187,7 +183,7 @@ func failReceipt(attempt *receipt.Attempt, err error, uncalled bool) error {
 }
 
 // completeReceipt applies the stop rule to the validated verdict in result and
-// stores what will be posted.
+// stores what will be posted. After it, result has exactly the stored findings.
 func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *receipt.Attempt, result *contract.ReviewResult) error {
 	if e.usesStopRule(req) {
 		policy := e.effectivePolicy()
@@ -207,7 +203,15 @@ func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *r
 	}
 	stored := *result
 	stored.Repository = id.Repository
-	return attempt.Complete(&stored)
+	if err := attempt.Complete(&stored); err != nil {
+		return err
+	}
+	s, err := attempt.Status()
+	if err != nil {
+		return err
+	}
+	result.Verdict, result.FindingsOmitted = s.Receipt.Result.Verdict, s.Receipt.Result.FindingsOmitted
+	return nil
 }
 
 // publish runs post inside the receipt. The new streak is committed after the

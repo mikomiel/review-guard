@@ -258,17 +258,6 @@ func runHelperProcess(mode string, args []string) {
 		_, _ = os.Stdout.Write(append(ev, '\n'))
 		os.Exit(0)
 
-	case "cut-off-verdict":
-		line, _ := contract.MarshalDeterministicJSON(map[string]any{"type": "message_end", "message": map[string]any{
-			"role": "assistant", "stopReason": "length",
-			"content": []any{map[string]any{"type": "text", "text": `{"verdict":"` + args[0] + `","verdict_ba`}}}})
-		_, _ = fmt.Println(string(line))
-		os.Exit(0)
-
-	case "fenced-verdict":
-		_, _ = fmt.Fprintf(os.Stdout, "```json\n{\"verdict\":%q}\n```", args[0])
-		os.Exit(0)
-
 	case "invalid-verdict-short-secret":
 		key := os.Getenv("MY_CLI_KEY")
 		rawVerdict, _ := json.Marshal(map[string]any{"verdict": key})
@@ -1084,35 +1073,6 @@ func TestNoModelCallNeedsProof(t *testing.T) {
 				t.Fatalf("NoModelCall = %v, want %v", res.NoModelCall, tc.want)
 			}
 		})
-	}
-}
-
-// The answer text is dropped after a failed validation, so the flag is the only
-// sign that the reviewer wanted changes.
-func TestRefusedAnswerNamesRejection(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		kind, mode string
-		want       contract.RefusalCode
-	}{
-		{"command", "fenced-verdict", contract.RefusalVerdictFenced},
-		{"vibe", "cut-off-verdict", contract.RefusalReviewerTruncated},
-	} {
-		for verdict, names := range map[string]bool{"REQUEST_CHANGES": true, "APPROVE": false} {
-			a, err := New(config.ReviewerConfig{Kind: tc.kind, Binary: exe, Args: append(helperArgs(tc.mode), verdict)},
-				Options{TempBaseDir: t.TempDir(), LookPath: func(name string) (string, error) { return name, nil }})
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
-			assertRefusal(t, err, tc.want)
-			if res.NamesRejection != names || res.RawOutput != "" {
-				t.Fatalf("%s %s: NamesRejection = %v, raw output %q", tc.mode, verdict, res.NamesRejection, res.RawOutput)
-			}
-		}
 	}
 }
 
