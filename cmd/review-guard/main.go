@@ -65,11 +65,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	switch rest[0] {
 	case "version":
-		if len(rest) != 1 {
-			_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments for version: %v\n", binaryName, rest[1:])
-			return contract.ExitRefusal
-		}
-		return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
+		return runVersion(rest[1:], stdout, stderr)
 	case "config":
 		return runConfig(ctx, rest[1:], stdout, stderr)
 	case "doctor":
@@ -92,6 +88,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, rest[0])
 		return contract.ExitRefusal
 	}
+}
+
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	short := fs.Bool("short", false, "print only the version string")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if _, werr := fmt.Fprintf(stdout, "Usage: %s version [--short]\n", binaryName); werr != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: write usage: %v\n", binaryName, werr)
+				return contract.ExitUnexpected
+			}
+			return contract.ExitOK
+		}
+		return contract.ExitRefusal
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: unexpected arguments for version: %v\n", binaryName, fs.Args())
+		return contract.ExitRefusal
+	}
+	if *short {
+		if _, err := fmt.Fprintf(stdout, "%s\n", buildinfo.Version()); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: write version: %v\n", binaryName, err)
+			return contract.ExitUnexpected
+		}
+		return contract.ExitOK
+	}
+	return writeJSON(stdout, stderr, versionOutput{Name: binaryName, Version: buildinfo.Version()})
 }
 
 func writeJSON(stdout, stderr io.Writer, v any) int {
@@ -121,7 +146,7 @@ func writeUsage(w io.Writer) error {
 			"  review         Run an exact-head pull request review\n"+
 			"  serve          Run the HTTP webhook server for GitHub pull request events\n"+
 			"  verify         Verify forge identity, pull request SHAs, and compare diff\n"+
-			"  version        Print version information as JSON\n\n"+
+			"  version        Print version information (JSON, or --short)\n\n"+
 			"Options:\n"+
 			"  -version, --version    Print version information as JSON\n"+
 			"  -h, --help             Print this usage message\n",

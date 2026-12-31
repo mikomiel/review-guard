@@ -2,6 +2,7 @@ package contract
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -389,5 +390,61 @@ func TestMarshalDeterministicJSON(t *testing.T) {
 	}
 	if len(roundTrip.FallbackAttempts) != 1 || roundTrip.FallbackAttempts[0].Code != RefusalReviewerStalled {
 		t.Fatalf("roundTrip.FallbackAttempts = %+v", roundTrip.FallbackAttempts)
+	}
+	withOutcome := ReviewResult{Schema: SchemaVersion, OK: true, Outcome: OutcomeOK}
+	gotOutcome, err := MarshalDeterministicJSON(withOutcome)
+	if err != nil {
+		t.Fatalf("MarshalDeterministicJSON(withOutcome) error = %v", err)
+	}
+	if string(gotOutcome) != `{"schema":"review-guard.v1","ok":true,"outcome":"ok"}` {
+		t.Fatalf("withOutcome json = %s", gotOutcome)
+	}
+}
+
+func TestOutcomeAndOutcomeFor(t *testing.T) {
+	t.Parallel()
+
+	for _, o := range []Outcome{OutcomeOK, OutcomeInvalidRequest, OutcomeRefused, OutcomeCanceled, OutcomeUncertain} {
+		if !IsValidOutcome(o) {
+			t.Fatalf("IsValidOutcome(%q) = false, want true", o)
+		}
+	}
+	for _, o := range []Outcome{"", "OK", "failed"} {
+		if IsValidOutcome(o) {
+			t.Fatalf("IsValidOutcome(%q) = true, want false", o)
+		}
+	}
+
+	tests := []struct {
+		name string
+		res  *ReviewResult
+		err  error
+		want Outcome
+	}{
+		{name: "nil both", want: OutcomeUncertain},
+		{name: "ok result", res: &ReviewResult{OK: true}, want: OutcomeOK},
+		{name: "non-ok without code", res: &ReviewResult{OK: false}, want: OutcomeRefused},
+		{name: "non-ok invalid request", res: &ReviewResult{OK: false, RefusalCode: RefusalArgumentInvalid}, want: OutcomeInvalidRequest},
+		{name: "non-ok uncertain", res: &ReviewResult{OK: false, RefusalCode: RefusalPublicationUncertain}, want: OutcomeUncertain},
+		{name: "non-ok canceled", res: &ReviewResult{OK: false, RefusalCode: RefusalCancelled}, want: OutcomeCanceled},
+		{name: "non-ok merge conflict", res: &ReviewResult{OK: false, RefusalCode: RefusalMergeConflict}, want: OutcomeRefused},
+		{name: "non-ok unknown code", res: &ReviewResult{OK: false, RefusalCode: RefusalCode("UNKNOWN")}, want: OutcomeUncertain},
+		{name: "err arg invalid", err: NewRefusal(RefusalArgumentInvalid, "bad"), want: OutcomeInvalidRequest},
+		{name: "err ref invalid", err: NewRefusal(RefusalRefInvalid, "bad"), want: OutcomeInvalidRequest},
+		{name: "err config invalid", err: NewRefusal(RefusalConfigInvalid, "bad"), want: OutcomeInvalidRequest},
+		{name: "err pub uncertain", err: NewRefusal(RefusalPublicationUncertain, "maybe"), want: OutcomeUncertain},
+		{name: "err cancelled", err: NewRefusal(RefusalCancelled, "stop"), want: OutcomeCanceled},
+		{name: "err wrapped refusal", err: fmt.Errorf("wrap: %w", NewRefusal(RefusalHeadMismatch, "moved")), want: OutcomeRefused},
+		{name: "err raw canceled", err: fmt.Errorf("wrap: %w", context.Canceled), want: OutcomeCanceled},
+		{name: "err raw deadline", err: context.DeadlineExceeded, want: OutcomeCanceled},
+		{name: "err unexpected", err: errors.New("boom"), want: OutcomeUncertain},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := OutcomeFor(tc.res, tc.err); got != tc.want {
+				t.Fatalf("OutcomeFor(%+v, %v) = %q, want %q", tc.res, tc.err, got, tc.want)
+			}
+		})
 	}
 }
