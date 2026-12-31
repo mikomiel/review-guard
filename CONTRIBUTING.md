@@ -83,8 +83,8 @@ For a first pull request from a fork, GitHub pauses workflow runs until a
 maintainer approves them. A pending `review` status means the exact current
 commit has not yet been approved by the configured reviewer app.
 
-The required checks are `checks`, `public-content`, `dependency-review`, and
-`review`. Each revision requires an exact-head approval from the configured
+The required checks are `checks`, `container`, `public-content`,
+`dependency-review`, and `review`. Each revision requires an exact-head approval from the configured
 Gandalf App (`ecomwizards-gandalf[bot]`, ID `351676210`). A human approval does
 not substitute for the App approval, and a historical green status cannot
 authorize a merge. If `main` moves, update your branch and obtain a fresh

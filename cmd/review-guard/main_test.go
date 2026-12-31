@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,8 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge/github"
 	"github.com/mikomiel/review-guard/internal/mcpserver"
+	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 type failingWriter struct {
@@ -1538,4 +1541,329 @@ webhook_secret_env = %q
 			t.Fatal("serve output leaked webhook secret")
 		}
 	})
+}
+
+func TestExecuteStatusBaseHeadMatching(t *testing.T) {
+	const (
+		repo    = "example-org/example-repo"
+		envKey  = "REVIEW_GUARD_STATUS_MATCH_KEY"
+		base1   = "1111111111111111111111111111111111111111"
+		base2   = "2222222222222222222222222222222222222222"
+		headSHA = "3333333333333333333333333333333333333333"
+	)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	t.Setenv(envKey, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+
+	bodyMatch := verdict.FrameReviewBody(verdict.FrameOptions{Base: base2, Head: headSHA, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}})
+	bodyOldBase := verdict.FrameReviewBody(verdict.FrameOptions{Base: base1, Head: headSHA, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}})
+	bodyLegacy := "<!-- github-review:" + headSHA + " -->\n\nLegacy review\n\nReviewed-Head: " + headSHA
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeResp := func(status int, v any) {
+			data, _ := json.Marshal(v, json.Deterministic(true))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(data)
+		}
+		switch r.URL.Path {
+		case "/app":
+			writeResp(http.StatusOK, map[string]any{
+				"id":          123,
+				"slug":        "my-reviewer",
+				"permissions": map[string]string{"contents": "read", "issues": "read", "metadata": "read", "pull_requests": "write"},
+			})
+		case "/app/installations/789/access_tokens":
+			var b struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			_ = json.UnmarshalRead(r.Body, &b)
+			writeResp(http.StatusCreated, map[string]any{
+				"token":       "test-status-tok-" + "01",
+				"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+				"permissions": b.Permissions,
+			})
+		case "/repos/" + repo + "/pulls/7":
+			writeResp(http.StatusOK, map[string]any{
+				"number": 7,
+				"state":  "open",
+				"user":   map[string]string{"login": "contributor"},
+				"base":   map[string]any{"ref": "main", "sha": base2, "repo": map[string]string{"full_name": repo}},
+				"head":   map[string]any{"ref": "topic", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+			})
+		case "/repos/" + repo + "/pulls/7/reviews":
+			writeResp(http.StatusOK, []map[string]any{
+				{"id": 10, "user": map[string]string{"login": "my-reviewer[bot]"}, "state": "APPROVED", "submitted_at": "2026-05-01T10:00:00Z", "body": bodyMatch},
+				{"id": 11, "user": map[string]string{"login": "my-reviewer[bot]"}, "state": "APPROVED", "submitted_at": "2026-05-01T09:00:00Z", "body": bodyOldBase},
+				{"id": 12, "user": map[string]string{"login": "my-reviewer[bot]"}, "state": "COMMENTED", "submitted_at": "2026-05-01T08:00:00Z", "body": bodyLegacy},
+			})
+		case "/repos/" + repo + "/issues/7/comments":
+			writeResp(http.StatusOK, []map[string]any{
+				{"id": 20, "user": map[string]string{"login": "my-reviewer[bot]"}, "body": bodyMatch},
+				{"id": 21, "user": map[string]string{"login": "my-reviewer[bot]"}, "body": bodyOldBase},
+				{"id": 22, "user": map[string]string{"login": "my-reviewer[bot]"}, "body": bodyLegacy},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := github.NewClient(config.GitHubConfig{
+		AppID:          123,
+		InstallationID: 789,
+		Identity:       "my-reviewer[bot]",
+		PrivateKeyEnv:  envKey,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	out, err := executeStatusWithClient(context.Background(), client, mcpserver.StatusInput{
+		Repository:  repo,
+		PullRequest: 7,
+	})
+	if err != nil {
+		t.Fatalf("executeStatusWithClient: %v", err)
+	}
+	wantMarkers := []string{"review:10", "review:12", "comment:20", "comment:22"}
+	if !slices.Equal(out.MatchingMarkers, wantMarkers) {
+		t.Fatalf("MatchingMarkers = %v, want %v", out.MatchingMarkers, wantMarkers)
+	}
+	wantMatch := map[int64]bool{10: true, 11: false, 12: true}
+	if len(out.OwnReviews) != 3 {
+		t.Fatalf("len(OwnReviews) = %d, want 3", len(out.OwnReviews))
+	}
+	for _, r := range out.OwnReviews {
+		if r.MatchesHead != wantMatch[r.ID] {
+			t.Errorf("review %d MatchesHead = %v, want %v", r.ID, r.MatchesHead, wantMatch[r.ID])
+		}
+	}
+}
+
+func TestExecutePollEnforcesRequireOpenAndDisallowDraft(t *testing.T) {
+	const (
+		repo    = "example-org/example-repo"
+		envKey  = "REVIEW_GUARD_POLL_GUARD_KEY"
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "2222222222222222222222222222222222222222"
+		oldHead = "3333333333333333333333333333333333333333"
+	)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	t.Setenv(envKey, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+
+	var llmCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		llmCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer llmSrv.Close()
+
+	cases := []struct {
+		name         string
+		hasLabel     bool
+		restState    string
+		restDraft    bool
+		wantAction   string
+		wantRefusal  contract.RefusalCode
+		wantReasonIn string
+	}{
+		{
+			name:         "labeled PR closed before verifyPR refused HEAD_MOVED",
+			hasLabel:     true,
+			restState:    "closed",
+			restDraft:    false,
+			wantAction:   "refused",
+			wantRefusal:  contract.RefusalHeadMoved,
+			wantReasonIn: "not open",
+		},
+		{
+			name:         "labeled PR converted to draft before verifyPR refused HEAD_MOVED",
+			hasLabel:     true,
+			restState:    "open",
+			restDraft:    true,
+			wantAction:   "refused",
+			wantRefusal:  contract.RefusalHeadMoved,
+			wantReasonIn: "draft",
+		},
+		{
+			name:         "auto-refresh PR converted to draft before verifyPR skipped HEAD_MOVED",
+			hasLabel:     false,
+			restState:    "open",
+			restDraft:    true,
+			wantAction:   "skipped",
+			wantRefusal:  contract.RefusalHeadMoved,
+			wantReasonIn: "draft",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llmCalls.Store(0)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeResp := func(status int, v any) {
+					data, _ := json.Marshal(v, json.Deterministic(true))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = w.Write(data)
+				}
+				switch r.URL.Path {
+				case "/app":
+					writeResp(http.StatusOK, map[string]any{
+						"id":          123,
+						"slug":        "my-reviewer",
+						"permissions": map[string]string{"contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write"},
+					})
+				case "/app/installations/456/access_tokens":
+					var req struct {
+						Permissions map[string]string `json:"permissions"`
+					}
+					_ = json.UnmarshalRead(r.Body, &req)
+					writeResp(http.StatusCreated, map[string]any{
+						"token":       "test-poll-guard-" + "01",
+						"expires_at":  time.Now().Add(time.Hour).Format(time.RFC3339),
+						"permissions": req.Permissions,
+					})
+				case "/graphql":
+					labels := []map[string]string{}
+					events := []map[string]any{}
+					reviews := []map[string]any{}
+					if tc.hasLabel {
+						labels = append(labels, map[string]string{"name": "review-guard"})
+						events = append(events, map[string]any{
+							"__typename": "LabeledEvent",
+							"createdAt":  "2026-01-01T10:00:00Z",
+							"actor":      map[string]string{"login": "maintainer"},
+							"label":      map[string]string{"name": "review-guard"},
+						})
+					} else {
+						reviews = append(reviews, map[string]any{
+							"databaseId":  9,
+							"id":          "PRR_9",
+							"state":       "APPROVED",
+							"body":        "<!-- review-guard:" + oldHead + " -->",
+							"submittedAt": "2026-01-01T09:00:00Z",
+							"author":      map[string]string{"login": "my-reviewer[bot]"},
+						})
+					}
+					writeResp(http.StatusOK, map[string]any{
+						"data": map[string]any{
+							"repo0": map[string]any{
+								"nameWithOwner": repo,
+								"pullRequests": map[string]any{
+									"pageInfo": map[string]bool{"hasNextPage": false},
+									"nodes": []map[string]any{{
+										"number":      1,
+										"state":       "OPEN",
+										"isDraft":     false,
+										"baseRefName": "main",
+										"baseRefOid":  baseSHA,
+										"headRefName": "feat",
+										"headRefOid":  headSHA,
+										"labels":      map[string]any{"pageInfo": map[string]bool{"hasNextPage": false}, "nodes": labels},
+										"timelineItems": map[string]any{
+											"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+											"nodes":    events,
+										},
+										"reviews": map[string]any{
+											"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
+											"nodes":    reviews,
+										},
+									}},
+								},
+							},
+						},
+					})
+				case "/repos/" + repo + "/pulls/1":
+					writeResp(http.StatusOK, map[string]any{
+						"number": 1,
+						"state":  tc.restState,
+						"draft":  tc.restDraft,
+						"user":   map[string]string{"login": "contributor"},
+						"base":   map[string]any{"ref": "main", "sha": baseSHA, "repo": map[string]string{"full_name": repo}},
+						"head":   map[string]any{"ref": "feat", "sha": headSHA, "repo": map[string]string{"full_name": repo}},
+					})
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			cfgTOML := fmt.Sprintf(`
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = %q
+api_base_url = %q
+
+[reviewers.primary]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "model-a"
+api_key_env = "REVIEW_GUARD_POLL_LLM_KEY"
+
+[routing]
+default_reviewer = "primary"
+
+[triggers]
+repositories = [%q]
+label = "review-guard"
+allowed_requesters = ["maintainer"]
+allow_drafts = false
+auto_refresh_approved = true
+`, envKey, srv.URL, llmSrv.URL, repo)
+			cfg, err := config.Parse([]byte(cfgTOML))
+			if err != nil {
+				t.Fatalf("config.Parse: %v", err)
+			}
+			client, err := github.NewClient(cfg.Forge.GitHub)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := executePollWithClient(context.Background(), cfg, client, prompt.Profile{}, true, false, &stdout, &stderr)
+			if code != contract.ExitOK {
+				t.Fatalf("executePollWithClient exit = %d, stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if llmCalls.Load() != 0 {
+				t.Fatalf("expected 0 LLM calls, got %d", llmCalls.Load())
+			}
+			var report struct {
+				Decisions []struct {
+					Action      string               `json:"action"`
+					RefusalCode contract.RefusalCode `json:"refusal_code"`
+					Reason      string               `json:"reason"`
+				} `json:"decisions"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatalf("unmarshal report %q: %v", stdout.String(), err)
+			}
+			if len(report.Decisions) != 1 {
+				t.Fatalf("len(decisions) = %d, want 1", len(report.Decisions))
+			}
+			got := report.Decisions[0]
+			if got.Action != tc.wantAction || got.RefusalCode != tc.wantRefusal || !strings.Contains(got.Reason, tc.wantReasonIn) {
+				t.Fatalf("got decision %+v, want action=%q code=%q reason containing %q", got, tc.wantAction, tc.wantRefusal, tc.wantReasonIn)
+			}
+		})
+	}
 }
