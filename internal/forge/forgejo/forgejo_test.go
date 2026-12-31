@@ -24,7 +24,9 @@ import (
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/snapshot"
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
@@ -1684,7 +1686,7 @@ func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
 			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
 			assertNoToken(t, "ListIssueComments author", err.Error())
 			_, err = c.GetPullRequest(context.Background(), "example-org/example-repo", prNum)
-			assertRefusal(t, err, contract.RefusalForgeError)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
 			assertNoToken(t, "GetPullRequest author", err.Error())
 		}
 
@@ -1875,4 +1877,206 @@ func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
 			})
 		}
 	})
+}
+
+type stubApproveReviewer struct{}
+
+func (stubApproveReviewer) Review(context.Context, reviewer.Request) (reviewer.Result, error) {
+	v := contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: "looks good"}
+	raw, err := contract.MarshalDeterministicJSON(v)
+	if err != nil {
+		return reviewer.Result{}, err
+	}
+	return reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "stub-model"}, nil
+}
+
+func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
+	// Lowercase hex dynamic token tested in raw lowercase, uppercase, and \u00xx-escaped JSON forms.
+	dynTok := strings.Repeat("a1b2c3d4", 3)
+	dynTokUpper := strings.ToUpper(dynTok)
+	dynTokEscaped := `\u00` + strconv.FormatInt(int64(dynTok[0]), 16) + dynTok[1:]
+	t.Setenv("TEST_JSON_TOK", dynTok)
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	assertNoToken := func(t *testing.T, label, s string) {
+		t.Helper()
+		if strings.Contains(s, dynTok) || strings.Contains(s, dynTokUpper) {
+			t.Fatalf("%s leaked token: %q", label, s)
+		}
+	}
+
+	variants := []struct {
+		name string
+		val  string
+	}{
+		{name: "lower", val: dynTok},
+		{name: "upper", val: dynTokUpper},
+		{name: "unicode_escaped", val: dynTokEscaped},
+	}
+
+	for _, vr := range variants {
+		for _, field := range []string{"pr_title", "pr_body", "pr_base_sha", "pr_head_sha", "review_body", "review_url", "comment_url", "post_review_url"} {
+			t.Run(field+"_"+vr.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/1"):
+						title, body, bSHA, hSHA := "Clean", "Normal docs prose", headSHA, headSHA
+						switch field {
+						case "pr_title":
+							title = vr.val
+						case "pr_body":
+							body = "ref " + vr.val
+						case "pr_base_sha":
+							bSHA = vr.val
+						case "pr_head_sha":
+							hSHA = vr.val
+						}
+						_, _ = w.Write([]byte(`{"number":1,"user":{"login":"alice"},"title":"` + title + `","body":"` + body + `","base":{"ref":"main","sha":"` + bSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"f","sha":"` + hSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`))
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/1/reviews"):
+						rb, ru := "ok", "https://forge.example.test/r/1"
+						if field == "review_body" {
+							rb = vr.val
+						} else if field == "review_url" {
+							ru = "https://forge.example.test/" + vr.val
+						}
+						w.Header().Set("X-Total-Count", "1")
+						_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"my-reviewer"},"state":"APPROVED","body":"` + rb + `","commit_id":"` + headSHA + `","html_url":"` + ru + `"}]`))
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/1/comments"):
+						cu := "https://forge.example.test/" + vr.val
+						w.Header().Set("X-Total-Count", "1")
+						_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"body":"ok","html_url":"` + cu + `"}]`))
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls/1/reviews"):
+						_, _ = w.Write([]byte(`{"id":5,"user":{"login":"my-reviewer"},"state":"APPROVED","commit_id":"` + headSHA + `","html_url":"https://forge.example.test/` + vr.val + `"}`))
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_JSON_TOK"})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				switch field {
+				case "pr_title", "pr_body", "pr_base_sha", "pr_head_sha":
+					_, err = c.GetPullRequest(context.Background(), "example-org/example-repo", 1)
+				case "review_body", "review_url":
+					_, err = c.ListReviews(context.Background(), "example-org/example-repo", 1)
+				case "comment_url":
+					_, err = c.ListIssueComments(context.Background(), "example-org/example-repo", 1)
+				case "post_review_url":
+					_, err = c.PostReview(context.Background(), forge.PostReviewRequest{
+						Repository: "example-org/example-repo", PullRequest: 1, CommitID: headSHA, Event: "APPROVE", Body: "ok",
+					})
+				}
+				assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+				assertNoToken(t, field+"_"+vr.name, err.Error())
+			})
+		}
+	}
+
+	// Normal PR body mentioning unrelated documentation text succeeds cleanly.
+	t.Run("normal_pr_prose_no_false_positive", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"number":1,"user":{"login":"alice"},"title":"Docs update","body":"Documents Authorization: bearer example-placeholder and sample config.","base":{"ref":"main","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"f","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`))
+		}))
+		t.Cleanup(srv.Close)
+		c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_JSON_TOK"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		pr, err := c.GetPullRequest(context.Background(), "example-org/example-repo", 1)
+		if err != nil || pr.Number != 1 {
+			t.Fatalf("GetPullRequest normal prose = (%+v, %v), want PR 1 and nil err", pr, err)
+		}
+	})
+
+	// Engine recovery path: POST returning {} or null with a mis-anchored review in GET
+	// fails closed with HISTORY_UNREADABLE and sends exactly 1 POST (no retry, no false recovery).
+	for _, tc := range []struct {
+		name     string
+		postBody string
+	}{
+		{name: "empty_object", postBody: "{}"},
+		{name: "json_null", postBody: "null"},
+	} {
+		t.Run("engine_invalid_post_id_"+tc.name, func(t *testing.T) {
+			fix := setupFixtureBareRepo(t)
+			var (
+				mu        sync.Mutex
+				postCount int
+			)
+			misAnchoredBody := verdict.FrameReviewBody(verdict.FrameOptions{
+				Base:    fix.baseSHA,
+				Head:    fix.headSHA,
+				Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/user":
+					_, _ = w.Write([]byte(`{"login":"my-reviewer"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7":
+					_, _ = w.Write([]byte(`{"number":7,"user":{"login":"alice"},"base":{"ref":"main","sha":"` + fix.baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feature","sha":"` + fix.headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open","draft":false,"title":"PR","body":"Body"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/issues/7/comments":
+					w.Header().Set("X-Total-Count", "0")
+					_, _ = w.Write([]byte(`[]`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+					mu.Lock()
+					postCount++
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.postBody))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+					mu.Lock()
+					posted := postCount > 0
+					mu.Unlock()
+					if !posted {
+						w.Header().Set("X-Total-Count", "0")
+						_, _ = w.Write([]byte(`[]`))
+						return
+					}
+					w.Header().Set("X-Total-Count", "1")
+					_ = json.MarshalWrite(w, []forgejoReview{{
+						ID:          55,
+						User:        forgejoUser{Login: "my-reviewer"},
+						State:       "APPROVED",
+						CommitID:    fix.baseSHA, // wrong commit_id!
+						Body:        misAnchoredBody,
+						SubmittedAt: "2026-12-30T10:00:00Z",
+					}})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			c, err := New(config.ForgejoConfig{
+				BaseURL:           srv.URL,
+				Identity:          "my-reviewer",
+				TokenEnv:          "TEST_JSON_TOK",
+				LocalBareRepoRoot: fix.bareRoot,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			eng, err := engine.New(engine.Options{
+				Forge:       c,
+				Reviewer:    stubApproveReviewer{},
+				LockRoot:    t.TempDir(),
+				TempBaseDir: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("engine.New: %v", err)
+			}
+			_, err = eng.Review(context.Background(), engine.RunRequest{
+				Repository:  "example-org/example-repo",
+				PullRequest: 7,
+				Post:        engine.PostReview,
+			})
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			mu.Lock()
+			gotPosts := postCount
+			mu.Unlock()
+			if gotPosts != 1 {
+				t.Fatalf("POST count = %d, want 1 (no retry)", gotPosts)
+			}
+		})
+	}
 }

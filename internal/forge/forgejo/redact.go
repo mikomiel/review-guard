@@ -1,6 +1,8 @@
 package forgejo
 
 import (
+	"bytes"
+	"encoding/json/jsontext"
 	"regexp"
 	"slices"
 	"strings"
@@ -175,7 +177,7 @@ func (r *redactor) sanitize(s string) string {
 	return strings.TrimSpace(out)
 }
 
-func (r *redactor) containsSecretFold(s string) bool {
+func (r *redactor) containsRegisteredSecretFold(s string) bool {
 	if s == "" {
 		return false
 	}
@@ -187,6 +189,48 @@ func (r *redactor) containsSecretFold(s string) bool {
 		if containsFold(s, sec) {
 			return true
 		}
+	}
+	return false
+}
+
+func (r *redactor) containsRegisteredSecretInJSON(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	r.mu.RLock()
+	secrets := r.secrets
+	r.mu.RUnlock()
+	if len(secrets) == 0 {
+		return false
+	}
+
+	raw := string(data)
+	for _, sec := range secrets {
+		if containsFold(raw, sec) {
+			return true
+		}
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return false
+		}
+		if tok.Kind() != '"' {
+			continue
+		}
+		val := tok.String()
+		for _, sec := range secrets {
+			if containsFold(val, sec) {
+				return true
+			}
+		}
+	}
+}
+
+func (r *redactor) containsSecretFold(s string) bool {
+	if r.containsRegisteredSecretFold(s) {
+		return true
 	}
 	return pemBlockRegex.MatchString(s) ||
 		pemOpenRegex.MatchString(s) ||

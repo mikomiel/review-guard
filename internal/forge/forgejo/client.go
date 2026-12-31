@@ -390,6 +390,9 @@ func (c *Client) doJSON(ctx context.Context, method, apiPath string, query url.V
 		}
 		return nil, contract.NewRefusal(contract.RefusalForgeError, "read Forgejo API response body: "+c.redactor.sanitize(err.Error()))
 	}
+	if c.redactor.containsRegisteredSecretInJSON(data) {
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo API response contained registered credential")
+	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
 			return nil, contract.NewRefusal(contract.RefusalForgeInvalidJSON, "decode Forgejo JSON response: "+c.redactor.sanitize(err.Error()))
@@ -1029,7 +1032,7 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		return nil, err
 	}
 	if created.ID <= 0 {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo review submission returned invalid review ID")
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review submission returned invalid review ID")
 	}
 
 	// Read-back verification: confirm the submitted review is visible on the PR
@@ -1089,7 +1092,7 @@ func (c *Client) PostComment(ctx context.Context, req forge.PostCommentRequest) 
 		return nil, err
 	}
 	if created.ID <= 0 {
-		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo comment submission returned invalid ID")
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo comment submission returned invalid ID")
 	}
 	return &contract.PostedReview{
 		Kind: "comment",
