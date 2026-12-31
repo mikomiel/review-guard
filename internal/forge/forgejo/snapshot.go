@@ -286,14 +286,16 @@ func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA 
 		return nil, contract.NewRefusal(contract.RefusalForgeError, "invalid merge-base SHA from bare repository")
 	}
 
+	if !strings.EqualFold(mergeBase, baseSHA) {
+		return nil, contract.WrapRefusal(
+			contract.RefusalBaseMismatch,
+			fmt.Sprintf("base %s is not an ancestor of head %s", baseSHA, headSHA),
+			forge.ErrCompareNotAncestor,
+		)
+	}
 	status := "ahead"
-	switch {
-	case baseSHA == headSHA:
+	if baseSHA == headSHA {
 		status = "identical"
-	case mergeBase == headSHA:
-		status = "behind"
-	case mergeBase != baseSHA:
-		status = "diverged"
 	}
 
 	// List changed paths without reading blob contents and filter out private

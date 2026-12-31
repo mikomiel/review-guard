@@ -371,7 +371,7 @@ func TestClientAPIOperationsAndReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostReview(APPROVE) error = %v", err)
 	}
-	if posted.Kind != "review" || posted.Event != "APPROVE" || posted.ID != "10" {
+	if posted.Kind != "review" || posted.Event != "APPROVED" || posted.ID != "10" {
 		t.Fatalf("unexpected posted review: %+v", posted)
 	}
 
@@ -687,6 +687,13 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 		}
 	}
 
+	// Non-ancestor compare (baseSHA advanced past reviewedHead's merge base) fails closed.
+	_, err = client.CompareDiff(context.Background(), "example-org/example-repo", fix.baseSHA, fix.reviewedHead, 0)
+	assertRefusal(t, err, contract.RefusalBaseMismatch)
+	if !errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("expected ErrCompareNotAncestor wrap, got %v", err)
+	}
+
 	// Non-bare checkout must be refused.
 	nonBareRoot := filepath.Join(t.TempDir(), "nonbare")
 	nonBareDest := filepath.Join(nonBareRoot, "example-org", "example-repo.git")
@@ -721,6 +728,23 @@ func TestDownloadTarballWithPrivateGlobsWithoutLocalRepoRefused(t *testing.T) {
 	var buf bytes.Buffer
 	_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", strings.Repeat("a", 40), 1024, &buf)
 	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
+func TestDownloadTarballRemoteRejectsNonSHARef(t *testing.T) {
+	t.Setenv("TEST_TAR_SHA_TOK", "val-"+strings.Repeat("d", 12))
+	c, err := New(config.ForgejoConfig{
+		BaseURL:  "https://forge.example.test",
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_TAR_SHA_TOK",
+	})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	for _, badRef := range []string{"main", "refs/heads/main", "v1.0.0", strings.Repeat("a", 40) + ":private"} {
+		var buf bytes.Buffer
+		_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", badRef, 1024, &buf)
+		assertRefusal(t, err, contract.RefusalRefInvalid)
+	}
 }
 
 func TestRedactorStripsSecretsAndANSI(t *testing.T) {

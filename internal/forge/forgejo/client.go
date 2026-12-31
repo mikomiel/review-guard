@@ -739,9 +739,10 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 	if err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") {
-		return 0, contract.NewRefusal(contract.RefusalRefInvalid, "invalid tarball ref")
+	if !commitSHARe.MatchString(ref) {
+		return 0, contract.NewRefusal(contract.RefusalRefInvalid, "tarball ref must be a full commit SHA")
 	}
+	ref = strings.ToLower(ref)
 	if dst == nil {
 		return 0, contract.NewRefusal(contract.RefusalArgumentInvalid, "tarball destination writer is nil")
 	}
@@ -750,10 +751,7 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 		limit = c.maxTarballBytes
 	}
 	if c.localBareRepoRoot != "" {
-		if !commitSHARe.MatchString(ref) {
-			return 0, contract.NewRefusal(contract.RefusalRefInvalid, "local bare-repo tarball ref must be a full commit SHA")
-		}
-		return c.writeLocalTarGz(ctx, repo, strings.ToLower(ref), limit, dst)
+		return c.writeLocalTarGz(ctx, repo, ref, limit, dst)
 	}
 	if len(c.privatePathGlobs) > 0 {
 		return 0, contract.NewRefusal(contract.RefusalConfigInvalid, "private_path_globs requires local_bare_repo_root for filtered tarballs")
@@ -883,7 +881,7 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		Kind:  "review",
 		ID:    strconv.FormatInt(created.ID, 10),
 		URL:   matched.HTMLURL,
-		Event: strings.ToUpper(strings.TrimSpace(req.Event)),
+		Event: matched.State,
 	}, nil
 }
 
