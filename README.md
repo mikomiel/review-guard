@@ -82,6 +82,7 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - [Configuration reference](docs/configuration.md) — strict TOML schema, defaults, and planned sections.
 - [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
 - [Architecture](docs/architecture.md) — 10-step exact-head lifecycle, confinement, framing, and locking.
+- [Why we do it](docs/WHY-WE-DO-IT.md) and [why we do not do it](docs/WHY-WE-DO-NOT-DO-IT.md) — design decisions, rejected ideas, and the evidence for both.
 - [Releases](docs/releases.md) — release channels, checksums, provenance attestations, and roadmap.
 
 ## Policies and links
