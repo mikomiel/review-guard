@@ -1272,7 +1272,7 @@ func TestCompareMergeBaseErrorsAndGetPullRequestForkDetection(t *testing.T) {
 	if errors.Is(err, forge.ErrCompareNotAncestor) {
 		t.Fatalf("cancelled CompareDiff must not wrap ErrCompareNotAncestor: %v", err)
 	}
-	_, err = localClient.compareBareRepo(cancelledCtx, bareDir, shaMain, shaOrphan, 0)
+	_, err = localClient.compareBareRepo(cancelledCtx, bareDir, shaMain, shaOrphan, 0, true)
 	assertRefusal(t, err, contract.RefusalCancelled)
 	if errors.Is(err, forge.ErrCompareNotAncestor) {
 		t.Fatalf("cancelled compareBareRepo must not wrap ErrCompareNotAncestor: %v", err)
@@ -2542,4 +2542,133 @@ func TestDownloadTarballErrorsAndLocalSnapshotCancellation(t *testing.T) {
 		_, err = c.DownloadTarball(preCtx, "example-org/example-repo", fix.headSHA, 1<<20, &buf)
 		assertRefusal(t, err, contract.RefusalCancelled)
 	})
+}
+
+func TestCompareDiffMissingBaseInterdiffFallbackAndCurrentSnapshotFailClosed(t *testing.T) {
+	fix := setupFixtureBareRepo(t)
+	missing40 := strings.Repeat("9", 40)
+	wrongWidth64 := strings.Repeat("b", 64)
+	treeSHA := runTestGit(t, fix.bareDir, "rev-parse", fix.headSHA+"^{tree}")
+
+	t.Setenv("TEST_MISSING_BASE_TOK", "missing-base-placeholder")
+	c, err := New(config.ForgejoConfig{
+		BaseURL:           "https://forge.example.test",
+		Identity:          "my-reviewer",
+		TokenEnv:          "TEST_MISSING_BASE_TOK",
+		LocalBareRepoRoot: fix.bareRoot,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Missing base commit in CompareDiff wraps ErrCompareNotAncestor for interdiff fallback.
+	_, err = c.CompareDiff(context.Background(), "example-org/example-repo", missing40, fix.headSHA, 0)
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+	if !errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("missing base CompareDiff must wrap ErrCompareNotAncestor, got %v", err)
+	}
+
+	// Missing head, tree OID as base, and wrong-width base must NOT wrap ErrCompareNotAncestor.
+	for _, tc := range []struct {
+		name string
+		base string
+		head string
+	}{
+		{name: "missing_head", base: fix.baseSHA, head: missing40},
+		{name: "tree_oid_base", base: treeSHA, head: fix.headSHA},
+		{name: "wrong_width_base", base: wrongWidth64, head: fix.headSHA},
+	} {
+		_, err = c.CompareDiff(context.Background(), "example-org/example-repo", tc.base, tc.head, 0)
+		assertRefusal(t, err, contract.RefusalRefInvalid)
+		if errors.Is(err, forge.ErrCompareNotAncestor) {
+			t.Fatalf("%s must not wrap ErrCompareNotAncestor, got %v", tc.name, err)
+		}
+	}
+
+	// MaterializeSnapshot and DownloadTarball must fail closed without ErrCompareNotAncestor.
+	_, err = c.MaterializeSnapshot(context.Background(), SnapshotOptions{
+		Repository:  "example-org/example-repo",
+		BaseSHA:     missing40,
+		HeadSHA:     fix.headSHA,
+		TempBaseDir: t.TempDir(),
+	})
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+	if errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("MaterializeSnapshot(missing base) must not wrap ErrCompareNotAncestor, got %v", err)
+	}
+	var tarBuf bytes.Buffer
+	_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", missing40, 1<<20, &tarBuf)
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+	if errors.Is(err, forge.ErrCompareNotAncestor) {
+		t.Fatalf("DownloadTarball(missing ref) must not wrap ErrCompareNotAncestor, got %v", err)
+	}
+
+	// End-to-end repeated review via engine.New: prior CHANGES_REQUESTED recorded a
+	// missing 40-hex commit absent from the bare repo; review completes cleanly with
+	// InterdiffStatus == not_ancestor.
+	prevBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base: fix.baseSHA,
+		Head: missing40,
+		Verdict: &contract.Verdict{
+			Verdict:      contract.VerdictRequestChanges,
+			VerdictBasis: "prior finding",
+		},
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/user":
+			_, _ = w.Write([]byte(`{"login":"my-reviewer"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7":
+			_, _ = w.Write([]byte(`{"number":7,"user":{"login":"alice"},"base":{"ref":"main","sha":"` + fix.baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feature","sha":"` + fix.headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open","draft":false,"title":"PR","body":"Body"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/issues/7/comments":
+			w.Header().Set("X-Total-Count", "0")
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.MarshalWrite(w, []forgejoReview{{
+				ID:          41,
+				User:        forgejoUser{Login: "my-reviewer"},
+				State:       "REQUEST_CHANGES",
+				CommitID:    missing40,
+				Body:        prevBody,
+				SubmittedAt: "2026-12-30T09:00:00Z",
+			}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ec, err := New(config.ForgejoConfig{
+		BaseURL:           srv.URL,
+		Identity:          "my-reviewer",
+		TokenEnv:          "TEST_MISSING_BASE_TOK",
+		LocalBareRepoRoot: fix.bareRoot,
+	})
+	if err != nil {
+		t.Fatalf("New(ec): %v", err)
+	}
+	eng, err := engine.New(engine.Options{
+		Forge:       ec,
+		Reviewer:    stubApproveReviewer{},
+		LockRoot:    t.TempDir(),
+		TempBaseDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	res, err := eng.Review(context.Background(), engine.RunRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		Post:        engine.PostNone,
+	})
+	if err != nil {
+		t.Fatalf("eng.Review repeated review error = %v", err)
+	}
+	if !res.OK || res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+		t.Fatalf("unexpected review result: %+v", res)
+	}
+	if res.InterdiffStatus != string(snapshot.InterdiffNotAncestor) {
+		t.Fatalf("InterdiffStatus = %q, want %q", res.InterdiffStatus, snapshot.InterdiffNotAncestor)
+	}
 }

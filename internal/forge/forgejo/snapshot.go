@@ -35,7 +35,8 @@ const (
 )
 
 var (
-	allowedBaseGitEnv = map[string]bool{
+	errCommitObjectMissing = errors.New("bare repository commit object missing")
+	allowedBaseGitEnv      = map[string]bool{
 		"PATH":          true,
 		"SYSTEMROOT":    true,
 		"WINDIR":        true,
@@ -257,7 +258,7 @@ func (c *Client) MaterializeSnapshot(ctx context.Context, opts SnapshotOptions) 
 	}
 
 	// Compute filtered diff and changed paths BEFORE exposing any repository tree.
-	cmp, err := c.compareBareRepo(ctx, bareDir, baseSHA, headSHA, maxDiff)
+	cmp, err := c.compareBareRepo(ctx, bareDir, baseSHA, headSHA, maxDiff, false)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +349,7 @@ func (c *Client) compareLocalDiff(ctx context.Context, repo, baseSHA, headSHA st
 	if err != nil {
 		return nil, err
 	}
-	return c.compareBareRepo(ctx, bareDir, baseSHA, headSHA, maxBytes)
+	return c.compareBareRepo(ctx, bareDir, baseSHA, headSHA, maxBytes, true)
 }
 
 func (c *Client) verifyCommitObject(ctx context.Context, bareDir, ref string) (string, error) {
@@ -379,29 +380,30 @@ func (c *Client) verifyCommitObject(ctx context.Context, bareDir, ref string) (s
 		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref length %d does not match %s object format", len(norm), objFmt))
 	}
 
-	oidOut, err := c.runLocalGit(ctx, bareDir, []string{"rev-parse", "--verify", "--end-of-options", norm + "^{commit}"}, 128)
+	out, err := c.runLocalGitWithStdin(ctx, bareDir, []string{"cat-file", "--batch-check=%(objectname) %(objecttype)"}, strings.NewReader(norm+"\n"), 128)
 	if err != nil {
 		var rerr *contract.RefusalError
 		if errors.As(err, &rerr) {
 			return "", err
 		}
-		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", err)
+		return "", contract.WrapRefusal(contract.RefusalForgeError, "inspect bare repository commit object", err)
 	}
-	if strings.ToLower(strings.TrimSpace(string(oidOut))) != norm {
+	trimmed := strings.TrimRight(string(out), "\r\n")
+	if strings.Contains(trimmed, "\n") {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, "unexpected multi-line response inspecting bare repository commit object")
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 2 && strings.EqualFold(fields[0], norm) && fields[1] == "missing" {
+		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", errCommitObjectMissing)
+	}
+	if len(fields) != 2 {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, "unexpected response inspecting bare repository commit object")
+	}
+	if !strings.EqualFold(fields[0], norm) {
 		return "", contract.NewRefusal(contract.RefusalRefInvalid, "bare repository ref did not resolve to the exact commit object ID")
 	}
-
-	typOut, err := c.runLocalGit(ctx, bareDir, []string{"cat-file", "-t", norm}, 64)
-	if err != nil {
-		var rerr *contract.RefusalError
-		if errors.As(err, &rerr) {
-			return "", err
-		}
-		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", err)
-	}
-	typ := strings.TrimSpace(string(typOut))
-	if typ != "commit" {
-		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref %s is %q, want commit", norm, typ))
+	if fields[1] != "commit" {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref %s is %q, want commit", norm, fields[1]))
 	}
 	return norm, nil
 }
@@ -430,9 +432,12 @@ func (e *gitExitError) Error() string {
 	return fmt.Sprintf("git exited with status %d", e.code)
 }
 
-func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error) {
+func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA string, maxBytes int64, allowMissingBaseNotAncestor bool) (*forge.CompareResult, error) {
 	normBase, err := c.verifyCommitObject(ctx, bareDir, baseSHA)
 	if err != nil {
+		if allowMissingBaseNotAncestor && errors.Is(err, errCommitObjectMissing) {
+			return nil, contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository base commit object not found", forge.ErrCompareNotAncestor)
+		}
 		return nil, err
 	}
 	normHead, err := c.verifyCommitObject(ctx, bareDir, headSHA)
@@ -1009,6 +1014,10 @@ func (c *Client) resolveBareRepo(ctx context.Context, repo string) (string, erro
 }
 
 func (c *Client) runLocalGit(ctx context.Context, repoDir string, args []string, maxStdout int) ([]byte, error) {
+	return c.runLocalGitWithStdin(ctx, repoDir, args, nil, maxStdout)
+}
+
+func (c *Client) runLocalGitWithStdin(ctx context.Context, repoDir string, args []string, stdin io.Reader, maxStdout int) ([]byte, error) {
 	if ctx == nil {
 		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "context is required")
 	}
@@ -1017,7 +1026,7 @@ func (c *Client) runLocalGit(ctx context.Context, repoDir string, args []string,
 
 	cmd := exec.CommandContext(runCtx, "git", buildIsolatedGitArgs(repoDir, args)...)
 	cmd.Env = buildIsolatedGitEnv(os.Environ())
-	cmd.Stdin = nil
+	cmd.Stdin = stdin
 	configureGitCmd(cmd)
 
 	stdout := &limitedBuf{limit: maxStdout, onLimit: cancel}
