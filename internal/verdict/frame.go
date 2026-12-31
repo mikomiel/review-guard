@@ -3,6 +3,7 @@ package verdict
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -29,6 +30,8 @@ type FrameOptions struct {
 	Base             string
 	Head             string
 	Verdict          *contract.Verdict
+	Demoted          []contract.Finding // findings that the stop rule demoted
+	Omitted          int                // findings that were cut off before
 	ReviewerText     string
 	MarkerPrefix     string
 	BaseMarkerPrefix string
@@ -50,7 +53,9 @@ type RefreshFrameOptions struct {
 
 // FrameReviewBody renders a Markdown review body with Line 1 head marker,
 // Line 2 base marker, neutralized and UTF-8-safely capped reviewer output,
-// and an authoritative final Reviewed-Head line.
+// and an authoritative final Reviewed-Head line. When not all findings fit, whole
+// findings are left out, the blocking ones last, and the body gives their number.
+// The text after the findings is cut first.
 func FrameReviewBody(opts FrameOptions) string {
 	markerPrefix := opts.MarkerPrefix
 	if markerPrefix == "" {
@@ -68,18 +73,22 @@ func FrameReviewBody(opts FrameOptions) string {
 	head := sanitizeMarkerValue(opts.Head)
 	base := sanitizeMarkerValue(opts.Base)
 
-	var content strings.Builder
-	if opts.Verdict != nil {
-		renderVerdictMarkdown(&content, opts.Verdict)
-	}
-	if opts.ReviewerText != "" {
-		if content.Len() > 0 {
-			content.WriteString("\n\n")
+	excerpt := neutralize(renderReview(opts))
+	if len(excerpt) > maxBytes && opts.Verdict != nil && len(opts.Verdict.Findings) > 0 {
+		v, omitted := *opts.Verdict, opts.Omitted
+		sorted := contract.BlockingFirst(v.Findings)
+		opts.Verdict = &v
+		fits := func(drop int) bool {
+			v.Findings, opts.Omitted = sorted[:len(sorted)-drop], omitted+drop
+			var b strings.Builder
+			renderFindings(&b, opts)
+			return len(neutralize(b.String())) <= maxBytes
 		}
-		content.WriteString(opts.ReviewerText)
+		// At least one finding stays, even when it must be cut.
+		fits(sort.Search(len(sorted)-1, fits))
+		excerpt = neutralize(renderReview(opts))
 	}
-
-	excerpt := neutralizeAndCap(content.String(), maxBytes)
+	excerpt = capExcerpt(excerpt, maxBytes)
 
 	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
 }
@@ -120,9 +129,23 @@ func FrameRefreshBody(opts RefreshFrameOptions) string {
 		content.WriteString(opts.Note)
 	}
 
-	excerpt := neutralizeAndCap(content.String(), maxBytes)
+	excerpt := capExcerpt(neutralize(content.String()), maxBytes)
 
 	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
+}
+
+func renderReview(opts FrameOptions) string {
+	var content strings.Builder
+	if opts.Verdict != nil {
+		renderVerdictMarkdown(&content, opts)
+	}
+	if opts.ReviewerText != "" {
+		if content.Len() > 0 {
+			content.WriteString("\n\n")
+		}
+		content.WriteString(opts.ReviewerText)
+	}
+	return content.String()
 }
 
 func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) string {
@@ -143,17 +166,19 @@ func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) str
 	return b.String()
 }
 
-func neutralizeAndCap(raw string, maxBytes int) string {
-	normalized := normalizeLineEndings(raw)
-	// Prefix every line matching (?im)^[ \t]*reviewed-head BEFORE truncation.
-	neutralized := reviewedHeadLineRe.ReplaceAllStringFunc(normalized, func(m string) string {
+// neutralize prefixes every line matching (?im)^[ \t]*reviewed-head. It must run
+// before capExcerpt.
+func neutralize(raw string) string {
+	return reviewedHeadLineRe.ReplaceAllStringFunc(normalizeLineEndings(raw), func(m string) string {
 		return reviewerOutputPrefix + m
 	})
-	if len(neutralized) <= maxBytes {
-		return neutralized
+}
+
+func capExcerpt(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	capped := truncateUTF8(neutralized, maxBytes)
-	return capped + truncationNotice
+	return truncateUTF8(s, maxBytes) + truncationNotice
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -176,6 +201,21 @@ func normalizeLineEndings(s string) string {
 	return s
 }
 
+// SameBody reports whether two framed bodies have the same text. It ignores what
+// a forge may change when it stores a body: line endings and white space at the
+// end of a line or around the body.
+func SameBody(a, b string) bool {
+	return normalizeStored(a) == normalizeStored(b)
+}
+
+func normalizeStored(s string) string {
+	lines := strings.Split(normalizeLineEndings(s), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
 func sanitizeMarkerValue(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", "")
@@ -184,10 +224,17 @@ func sanitizeMarkerValue(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict) {
-	fmt.Fprintf(b, "**Verdict:** `%s`", v.Verdict)
+func renderVerdictMarkdown(b *strings.Builder, opts FrameOptions) {
+	v := opts.Verdict
+	renderFindings(b, opts)
+	if len(opts.Demoted) > 0 {
+		b.WriteString("\n\n### Demoted by the stop rule\n")
+		for _, f := range opts.Demoted {
+			fmt.Fprintf(b, "- `%s`: %s\n", findingLocation(f), f.Summary)
+		}
+	}
 	if v.VerdictBasis != "" {
-		b.WriteString("\n\n")
+		b.WriteString("\n\n### Basis\n")
 		b.WriteString(v.VerdictBasis)
 	}
 	if len(v.EarlierFindings) > 0 {
@@ -200,32 +247,50 @@ func renderVerdictMarkdown(b *strings.Builder, v *contract.Verdict) {
 			b.WriteByte('\n')
 		}
 	}
-	if len(v.Findings) > 0 {
-		b.WriteString("\n\n### Findings\n")
-		for _, f := range v.Findings {
-			fmt.Fprintf(b, "- **%s**", f.Severity)
-			if f.Path != "" {
-				if f.Line > 0 {
-					fmt.Fprintf(b, " `%s:%d`", f.Path, f.Line)
-				} else {
-					fmt.Fprintf(b, " `%s`", f.Path)
-				}
-			}
-			fmt.Fprintf(b, ": %s\n", f.Summary)
-			if f.Detail != "" {
-				fmt.Fprintf(b, "  %s\n", f.Detail)
-			}
-			if f.Suggestion != "" {
-				fmt.Fprintf(b, "  Suggestion: %s\n", f.Suggestion)
-			}
-		}
-	}
 	if len(v.FilesNotReviewed) > 0 {
 		b.WriteString("\n\n### Files not reviewed\n")
 		for _, p := range v.FilesNotReviewed {
 			fmt.Fprintf(b, "- `%s`\n", p)
 		}
 	}
+}
+
+// renderFindings writes what the size cap must not hide: the decision, the
+// notices and the findings. Everything else comes after it.
+func renderFindings(b *strings.Builder, opts FrameOptions) {
+	fmt.Fprintf(b, "**Verdict:** `%s`", opts.Verdict.Verdict)
+	if opts.Omitted > 0 {
+		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this text, because the review was too large.", opts.Omitted)
+	}
+	if len(opts.Demoted) > 0 {
+		fmt.Fprintf(b, "\n\n**Demoted by the stop rule:** Earlier heads of this pull request were rejected repeatedly. "+
+			"%d finding(s) were reported as `%s` and now count as `%s`.",
+			len(opts.Demoted), contract.SeverityImportant, contract.SeverityOptional)
+	}
+	if len(opts.Verdict.Findings) == 0 {
+		return
+	}
+	b.WriteString("\n\n### Findings\n")
+	for _, f := range opts.Verdict.Findings {
+		fmt.Fprintf(b, "- **%s**", f.Severity)
+		if f.Path != "" {
+			fmt.Fprintf(b, " `%s`", findingLocation(f))
+		}
+		fmt.Fprintf(b, ": %s\n", f.Summary)
+		if f.Detail != "" {
+			fmt.Fprintf(b, "  %s\n", f.Detail)
+		}
+		if f.Suggestion != "" {
+			fmt.Fprintf(b, "  Suggestion: %s\n", f.Suggestion)
+		}
+	}
+}
+
+func findingLocation(f contract.Finding) string {
+	if f.Line > 0 {
+		return fmt.Sprintf("%s:%d", f.Path, f.Line)
+	}
+	return f.Path
 }
 
 // ExtractRecordedChange extracts the recorded base and head from a framed

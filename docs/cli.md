@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Supported runtime status: M1 GitHub CLI, built-in `direct` reviewer, and M2.1 tiered routing/fallback/watchdogs/fork confinement are implemented. Subprocess CLI reviewer adapters (M2.2), GitHub Action / poller / webhook triggers (M3), and Forgejo / classifier / stop-rule automation (M4) are **planned** and not yet implemented.
+- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter exists as a package, but no command uses it yet. The classifier is **planned**.
 
 ## Global Options and Commands
 
@@ -164,8 +164,6 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 
 CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
 
-> Note: Subprocess CLI reviewer adapters (M2.2) and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`. During fallback chains, non-`direct` reviewers return `REVIEWER_UNAVAILABLE` so fallback advances to the next configured reviewer.
-
 ### `eval`
 
 Runs configured reviewers on a local corpus and scores the results. It never contacts a forge. See [Test reviewers on your own cases](evals.md).
@@ -221,8 +219,10 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `diff_bytes` | `int64` | Byte length of the authoritative compare diff. |
 | `changed_paths` | `array` | Sorted repository-relative paths changed in the compare diff. |
 | `verdict` | `object` | Structured `Verdict`: `{verdict, verdict_basis, earlier_findings, findings, files_not_reviewed, files_read}`. |
+| `demoted_findings` | `array` | Findings that the stop rule demoted, as the reviewer wrote them. In `verdict` the same findings are `OPTIONAL`. |
+| `findings_omitted` | `int` | Number of findings that were cut off because the review was too large to store. They are neither in `verdict` nor in the posted text. The posted text can leave out more findings, because it has its own limit of 60,000 bytes; it gives the full number. |
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
-| `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
+| `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). Together with `ok: false` it means that the forge has the review, but the local state could not be written. Run the same review again to settle it. |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
 | `prompt` | `object` | Prompt texts used: `{profile, digest}`; `digest` is `sha256:` over the profile name and texts. Omitted when no prompt was built. |
 
@@ -237,14 +237,14 @@ During `review`, the engine writes newline-delimited JSON objects to `stderr` vi
 Fields emitted per step:
 
 - `event`: always `"review_step"`
-- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `post_review`)
+- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`, `prune_receipts`). `receipt`, `complete_receipt`, and `prune_receipts` appear only when `state.dir` is set and the run writes a receipt. `prune_receipts` removes state files that nobody wrote for 30 days; a refusal in it does not change the result. When a stored result is reused, `run_reviewer` is `"skipped"`.
 - `status`: `"ok"`, `"refusal"`, `"skipped"`, or `"error"`
 - `duration_ms`: step duration in milliseconds
 - `repository`: target `OWNER/NAME`
 - `pull_request`: pull request number
 - `refusal_code`: included only when `status` is `"refusal"`
 
-## Refusal Codes (46)
+## Refusal Codes (50)
 
 All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
 
@@ -253,7 +253,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | Code | Meaning |
 |---|---|
 | `ARGUMENT_INVALID` | Invalid CLI input, repository format, post mode, focus length, tarball entry, or diff header path. |
-| `CONFIG_INVALID` | Invalid TOML syntax, unknown/duplicate/case-colliding config field, inline secret, invalid endpoint URL, missing reviewer, or unsupported reviewer kind. |
+| `CONFIG_INVALID` | Invalid TOML syntax, unknown/duplicate/case-colliding config field, inline secret, invalid endpoint URL, missing reviewer, unsupported reviewer kind, `stop_rule` enabled without `state.dir`, or `max_rejections` outside `1..999`. |
 | `APP_CONFIG_MISSING` | `forge.github` is disabled or `app_id` is unset. |
 | `APP_CONFIG_UNSAFE` | Private-key file path is unsafe (relative, `..`, symlink, directory, or group/world-readable on Unix). |
 
@@ -272,7 +272,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `APP_TOKEN_INVALID` | Forge returned a malformed or empty installation token response. |
 | `APP_TOKEN_UNAVAILABLE` | Installation token could not be obtained. |
 
-### Refs, Authorization, History, and Snapshot Limits (11)
+### Refs, Authorization, History, and Snapshot Limits (15)
 
 | Code | Meaning |
 |---|---|
@@ -280,13 +280,17 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `BASE_MISMATCH` | Pull request base SHA does not match `--expected-base`, or compare merge base does not match. |
 | `HEAD_MISMATCH` | Pull request head SHA does not match `--expected-head`, or compare head does not match. |
 | `HEAD_MOVED` | Base or head SHA changed before posting (detected under the posting lock or prior to retry). |
+| `MERGE_CONFLICT` | The forge reports that the pull request conflicts with its base branch. Resolve the conflict, then run again. |
 | `IDENTITY_IS_AUTHOR` | Authenticated reviewer identity matches the pull request author (checked in `verify`, initial `verify_pr`, and inside the posting lock). |
 | `FORK_HEAD` | Pull request comes from a fork while `allow_fork_reviews` is `false`. |
 | `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |
-| `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this head SHA, or clean refresh did not return `APPROVED`. |
-| `HISTORY_UNREADABLE` | Review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
+| `REVIEW_EXISTS` | An existing review (including `DISMISSED`) or issue comment (for `--post comment`) from this identity already records this base and head SHA, or clean refresh did not return `APPROVED`. |
+| `RECEIPT_BUSY` | Another process runs this exact review now. No model call was made. Wait for it, then run again. |
+| `RECEIPT_BLOCKED` | The receipt permits no automatic step: both attempts failed or were interrupted, the failure cannot be retried, or the forge no longer shows a review that was posted. The detail names the file in `state.dir`; remove it to permit a new review. |
+| `PUBLICATION_UNCERTAIN` | An earlier run may have posted this review, and the forge history could not be read to prove it. Nothing was posted. Run again when the forge answers. |
+| `HISTORY_UNREADABLE` | A stored receipt or streak is damaged (never overwritten), review/comment pagination hit the safety cap, GraphQL timeline was truncated, or compare metadata hit 300 files without a complete parsed diff path list. |
 | `DIFF_TOO_LARGE` | Candidate diff, earlier review, compressed tarball, or decompressed tarball stream exceeds configured limits. |
-| `LOCK_UNSAFE` | Posting lock directory or lock file failed symlink, ownership, regular-file, permission (`0o077`), or `flock` checks. |
+| `LOCK_UNSAFE` | Posting lock directory, posting lock file, `state.dir`, or a file in it failed symlink, ownership, regular-file, permission (`0o077`), or `flock` checks. |
 
 ### Forge and Clean Refresh (5)
 
@@ -305,9 +309,9 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
-| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
+| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, its binary was not found, its `api_key_env` variable is not set, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
-| `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
+| `REVIEWER_NOT_STARTED` | CLI reviewer did not start, or ended without a usable result (no output, no reported token usage, or no final message). *(Retryable for fallback.)* |
 | `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`, or a CLI message with one of these stop reasons). *(Retryable for fallback only when the cut turn has no answer text.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |

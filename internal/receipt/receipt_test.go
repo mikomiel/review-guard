@@ -275,6 +275,9 @@ func TestFindingsBounds(t *testing.T) {
 		"complete": {testResult(many[1:]...), receipt.FindingsComplete, receipt.MaxFindings, receipt.MaxFindings},
 		"count":    {testResult(many...), receipt.FindingsOverflow, receipt.MaxFindings, receipt.MaxFindings + 1},
 		"bytes":    {testResult(important("a"), big), receipt.FindingsOverflow, 1, 2},
+		// The first one is never dropped: its texts are cut.
+		"one too large":   {testResult(big), receipt.FindingsComplete, 1, 1},
+		"first too large": {testResult(many[0], big, important("a")), receipt.FindingsComplete, 3, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "state")
@@ -289,7 +292,18 @@ func TestFindingsBounds(t *testing.T) {
 			if r.Result.Verdict.Verdict != contract.VerdictRequestChanges || len(r.Result.Verdict.Findings) != tc.stored {
 				t.Fatalf("stored verdict %s with %d findings", r.Result.Verdict.Verdict, len(r.Result.Verdict.Findings))
 			}
-			if len(tc.result.Verdict.Findings) != tc.total {
+			if r.Result.FindingsOmitted != tc.total-tc.stored {
+				t.Fatalf("%d findings omitted", r.Result.FindingsOmitted)
+			}
+			if tc.stored < tc.total && r.Result.Verdict.Findings[0].Severity != contract.SeverityImportant {
+				t.Fatal("a blocking finding was dropped before the others")
+			}
+			for _, f := range r.Result.Verdict.Findings {
+				if f.Summary == "" || f.Summary == big.Summary && !strings.HasSuffix(f.Detail, "d\n[text cut]") {
+					t.Fatalf("stored finding %q does not show that it was cut", f.Summary)
+				}
+			}
+			if len(tc.result.Verdict.Findings) != tc.total || len(big.Detail) != receipt.MaxFindingsBytes {
 				t.Fatal("Complete changed the caller result")
 			}
 			a = acquire(t, dir)
@@ -356,6 +370,27 @@ func TestResultWithoutVerdictIsAFailure(t *testing.T) {
 	}
 }
 
+// An incomplete review stored as completed would be handed to every later run as
+// a result, and no other reviewer would ever look at the change.
+func TestIncompleteReviewIsNotAResult(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	a := acquire(t, dir)
+	must(t, a.Start())
+	r := testResult()
+	r.Verdict.Verdict = contract.VerdictIncomplete
+	wantErr(t, a.Complete(r), contract.RefusalVerdictIncomplete, nil)
+	must(t, a.Fail(contract.RefusalVerdictIncomplete, true))
+	must(t, errors.Join(a.Start(), a.Complete(testResult())))
+	a.Close()
+
+	path := receiptFile(t, dir)
+	data, err := os.ReadFile(path)
+	must(t, err)
+	must(t, os.WriteFile(path, bytes.Replace(data, []byte(`"APPROVE"`), []byte(`"REVIEW_INCOMPLETE"`), 1), 0o600))
+	_, err = receipt.ReadStatus(dir, testIdentity())
+	wantErr(t, err, contract.RefusalHistoryUnreadable, receipt.ErrInvalid)
+}
+
 func TestCloseWaitsForPublish(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	a := acquire(t, dir)
@@ -384,6 +419,14 @@ func TestInvalidIdentity(t *testing.T) {
 		mutate(&id)
 		_, err := receipt.Acquire(t.TempDir(), id)
 		wantErr(t, err, contract.RefusalArgumentInvalid, nil)
+	}
+}
+
+func TestFileNameNamesTheStoredFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	must(t, acquire(t, dir).Start())
+	if got := filepath.Base(receiptFile(t, dir)); got != testIdentity().FileName() {
+		t.Fatalf("stored file = %s, FileName = %s", got, testIdentity().FileName())
 	}
 }
 
@@ -456,6 +499,31 @@ func TestInvalidContentFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailUncalledUsesNoAttempt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	step := func(fail func(*receipt.Attempt) error, want receipt.Action, attempts int) {
+		t.Helper()
+		a := acquire(t, dir)
+		must(t, a.Start())
+		must(t, fail(a))
+		a.Close()
+		if r := wantStatus(t, dir, receipt.StateFailed, want); r.Attempts != attempts {
+			t.Fatalf("attempts = %d, want %d", r.Attempts, attempts)
+		}
+	}
+	free := func(a *receipt.Attempt) error { return a.FailUncalled(contract.RefusalReviewerUnavailable) }
+	paid := func(a *receipt.Attempt) error { return a.Fail(contract.RefusalReviewerError, true) }
+	step(free, receipt.ActionRetry, 0)
+	step(free, receipt.ActionRetry, 0)
+	step(paid, receipt.ActionRetry, 1)
+	step(free, receipt.ActionRetry, 1)
+	step(paid, receipt.ActionOperator, 2)
+
+	a := acquire(t, dir)
+	defer a.Close()
+	wantErr(t, free(a), contract.RefusalLockUnsafe, receipt.ErrConflict)
 }
 
 func TestFailedWriteKeepsPreviousReceipt(t *testing.T) {

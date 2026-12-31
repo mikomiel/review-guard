@@ -124,7 +124,9 @@ func New(cfg config.ReviewerConfig, opts Options) (*Adapter, error) {
 // Review launches the configured CLI backend with allowlisted env, isolated
 // temporary files, optional bwrap sandboxing, process-group reaping, and
 // bounded constant-memory stdout/stderr processing.
-func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Result, error) {
+func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
+	started := false
+	defer func() { res.NoModelCall = err != nil && !started }()
 	if err := ctx.Err(); err != nil {
 		return reviewer.Result{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI review cancelled", err)
 	}
@@ -184,6 +186,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
+	started = !streamRes.notStarted
 	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected} // it was paid for too
 	if err != nil {
 		return refused, err

@@ -2,6 +2,7 @@ package verdict
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -324,6 +325,67 @@ func TestFrameNeutralizesBeforeTruncationBoundaryAndUTF8Safe(t *testing.T) {
 	}
 	if strings.Contains(framedRune, "😀") {
 		t.Fatalf("expected rune straddling cap to be excluded cleanly")
+	}
+}
+
+func TestFrameLeavesOutWholeFindingsAndCountsThem(t *testing.T) {
+	t.Parallel()
+	finding := func(sev contract.Severity, i, size int) contract.Finding {
+		return contract.Finding{Severity: sev, Path: "a.go", Summary: fmt.Sprintf("<%d>%s</%d>", i, strings.Repeat("s", size), i)}
+	}
+	v := &contract.Verdict{Verdict: contract.VerdictRequestChanges}
+	for i := range 499 {
+		v.Findings = append(v.Findings, finding(contract.SeverityOptional, i, 200))
+	}
+	v.Findings = append(v.Findings, finding(contract.SeverityBlocker, 499, 200))
+	body := FrameReviewBody(FrameOptions{Head: strings.Repeat("a", 40), Verdict: v, Omitted: 7})
+	shown := strings.Count(body, "- **")
+	if shown < 200 || len(body) > MaxExcerptBytes+200 || strings.Count(body, "</") != shown || strings.Contains(body, truncationNotice) {
+		t.Fatalf("%d findings in %d bytes, or a cut finding", shown, len(body))
+	}
+	if want := fmt.Sprintf("**Findings cut off:** %d more", 7+500-shown); !strings.Contains(body, want) {
+		t.Fatalf("body does not say %q:\n%.300s", want, body)
+	}
+	if !strings.Contains(body, "<499>") || len(v.Findings) != 500 || v.Findings[499].Severity != contract.SeverityBlocker {
+		t.Fatal("the blocking finding is missing, or the verdict was changed")
+	}
+
+	// One finding that is too large alone is cut, not left out.
+	v = &contract.Verdict{Verdict: contract.VerdictRequestChanges, Findings: []contract.Finding{
+		finding(contract.SeverityOptional, 0, 10), finding(contract.SeverityBlocker, 1, MaxExcerptBytes)}}
+	body = FrameReviewBody(FrameOptions{Head: strings.Repeat("a", 40), Verdict: v})
+	if !strings.Contains(body, "<1>") || !strings.Contains(body, truncationNotice) || !strings.Contains(body, "**Findings cut off:** 1 more") {
+		t.Fatalf("large finding is not shown:\n%.300s", body)
+	}
+}
+
+func TestFrameLongTextDoesNotHideFindings(t *testing.T) {
+	long := strings.Repeat("x", MaxExcerptBytes)
+	findings := []contract.Finding{
+		{Severity: contract.SeverityOptional, Path: "a.go", Summary: "OPTIONAL_SENTINEL"},
+		{Severity: contract.SeverityBlocker, Path: "b.go", Summary: "BLOCKER_SENTINEL"},
+	}
+	demoted := make([]contract.Finding, 500)
+	for i := range demoted {
+		demoted[i] = contract.Finding{Severity: contract.SeverityImportant, Path: "c.go", Summary: strings.Repeat("y", 200)}
+	}
+	for name, opts := range map[string]FrameOptions{
+		"basis":            {Verdict: &contract.Verdict{VerdictBasis: long}},
+		"earlier findings": {Verdict: &contract.Verdict{EarlierFindings: []contract.EarlierFinding{{Summary: long}}}},
+		"demoted findings": {Verdict: &contract.Verdict{}, Demoted: demoted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts.Verdict.Verdict, opts.Verdict.Findings = contract.VerdictRequestChanges, findings
+			body := FrameReviewBody(opts)
+			for _, want := range []string{"OPTIONAL_SENTINEL", "BLOCKER_SENTINEL", truncationNotice} {
+				if !strings.Contains(body, want) {
+					t.Errorf("the body does not contain %q", want)
+				}
+			}
+			if strings.Contains(body, "Findings cut off") {
+				t.Error("the body reports missing findings, but has all of them")
+			}
+		})
 	}
 }
 

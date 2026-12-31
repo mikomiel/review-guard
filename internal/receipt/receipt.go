@@ -7,6 +7,7 @@
 package receipt
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"regexp"
@@ -29,10 +30,13 @@ const (
 	MaxFindings      = 500
 	MaxFindingsBytes = 512 << 10
 
+	// Retention is how long Prune keeps a document after its last write.
+	Retention = 30 * 24 * time.Hour
+
 	maxAttempts      = 2 // the first attempt and one automatic retry
 	maxIdentityBytes = 1024
 
-	// lockWait covers the moment in which a ReadStatus call has the shared lock.
+	// lockWait covers the moment in which a ReadStatus or Prune call has the lock.
 	lockWait = 100 * time.Millisecond
 )
 
@@ -116,6 +120,10 @@ func (id Identity) validate() error {
 	return nil
 }
 
+// FileName returns the name of the receipt file of id in the state directory,
+// so that a refusal can tell the operator which file to inspect.
+func (id Identity) FileName() string { return id.key() + ".json" }
+
 func (id Identity) key() string {
 	return privfile.Key(id.Repository, strconv.Itoa(id.PullRequest), id.Base, id.Head, id.Reviewer, id.Policy)
 }
@@ -185,7 +193,7 @@ func ReadStatus(dir string, id Identity) (Status, error) {
 	if err := id.validate(); err != nil {
 		return Status{}, err
 	}
-	data, held, err := privfile.Peek(dir, id.key(), MaxBytes)
+	data, _, held, err := privfile.Peek(dir, id.key(), MaxBytes)
 	if err != nil {
 		return Status{}, err
 	}
@@ -198,6 +206,23 @@ func ReadStatus(dir string, id Identity) (Status, error) {
 		s.State = r.State
 	}
 	return s, nil
+}
+
+// Prune removes every document in dir, streaks included, whose last write is
+// older than Retention, together with its lock file, and every lock file of that
+// age without a document. Only a publication_uncertain receipt stays, because it
+// is the only record of a post that may exist. A damaged document goes too,
+// because no run can use it. Prune skips what a live handle has locked, and
+// removes nothing on !unix platforms, where the lock of another process is not
+// visible.
+func Prune(dir string) error {
+	return privfile.Prune(dir, MaxBytes, time.Now().Add(-Retention), func(data []byte) bool {
+		// Not strict, so that a receipt of a newer version is recognized.
+		var doc struct {
+			State State `json:"state"`
+		}
+		return json.Unmarshal(data, &doc) == nil && doc.State == StatePublicationUncertain
+	})
 }
 
 // decode returns nil for absent data.
@@ -222,7 +247,12 @@ func (r *Receipt) validate() error {
 	if r.Schema != Schema {
 		return errors.New("unknown receipt schema")
 	}
-	if r.Attempts < 1 || r.Attempts > maxAttempts {
+	// Only a failure that called no model can leave no counted attempt.
+	minAttempts := 1
+	if r.State == StateFailed && r.Retryable {
+		minAttempts = 0
+	}
+	if r.Attempts < minAttempts || r.Attempts > maxAttempts {
 		return errors.New("attempt count is out of range")
 	}
 	failed := r.State == StateFailed
@@ -259,8 +289,12 @@ func (r *Receipt) validateResult() error {
 	if res.Verdict == nil {
 		return errors.New("review result has no verdict")
 	}
+	if res.Verdict.Verdict == contract.VerdictIncomplete {
+		return errors.New("review result has no decisive verdict")
+	}
 	stored := len(res.Verdict.Findings)
-	if r.FindingsStatus == FindingsComplete && r.FindingsTotal != stored ||
+	if r.FindingsTotal-stored != res.FindingsOmitted ||
+		r.FindingsStatus == FindingsComplete && r.FindingsTotal != stored ||
 		r.FindingsStatus == FindingsOverflow && r.FindingsTotal <= stored {
 		return fmt.Errorf("findings total %d does not fit %d stored findings", r.FindingsTotal, stored)
 	}

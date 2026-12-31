@@ -5,6 +5,7 @@ package contract
 import (
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -45,6 +46,9 @@ const (
 	RefusalForkHead               RefusalCode = "FORK_HEAD"
 	RefusalForkReviewerRefused    RefusalCode = "FORK_REVIEWER_REFUSED"
 	RefusalReviewExists           RefusalCode = "REVIEW_EXISTS"
+	RefusalReceiptBusy            RefusalCode = "RECEIPT_BUSY"
+	RefusalReceiptBlocked         RefusalCode = "RECEIPT_BLOCKED"
+	RefusalPublicationUncertain   RefusalCode = "PUBLICATION_UNCERTAIN"
 	RefusalHistoryUnreadable      RefusalCode = "HISTORY_UNREADABLE"
 	RefusalDiffTooLarge           RefusalCode = "DIFF_TOO_LARGE"
 	RefusalLockUnsafe             RefusalCode = "LOCK_UNSAFE"
@@ -97,6 +101,9 @@ func IsValidRefusalCode(code RefusalCode) bool {
 		RefusalForkHead,
 		RefusalForkReviewerRefused,
 		RefusalReviewExists,
+		RefusalReceiptBusy,
+		RefusalReceiptBlocked,
+		RefusalPublicationUncertain,
 		RefusalHistoryUnreadable,
 		RefusalDiffTooLarge,
 		RefusalLockUnsafe,
@@ -300,6 +307,15 @@ type Verdict struct {
 	FilesRead        []FileRead       `json:"files_read,omitzero"`
 }
 
+// BlockingFirst returns a copy with the BLOCKER and IMPORTANT findings before
+// the others. The order is otherwise kept.
+func BlockingFirst(findings []Finding) []Finding {
+	blocking := func(f Finding) bool { return f.Severity == SeverityBlocker || f.Severity == SeverityImportant }
+	return append(
+		slices.DeleteFunc(slices.Clone(findings), func(f Finding) bool { return !blocking(f) }),
+		slices.DeleteFunc(slices.Clone(findings), blocking)...)
+}
+
 // Usage captures token, tool-call, and latency metrics for a review run.
 // InputTokens does not include the cached tokens, for any backend.
 type Usage struct {
@@ -370,6 +386,8 @@ type ReviewResult struct {
 	DiffBytes        int64               `json:"diff_bytes,omitzero"`
 	ChangedPaths     []string            `json:"changed_paths,omitzero"`
 	Verdict          *Verdict            `json:"verdict,omitzero"`
+	DemotedFindings  []Finding           `json:"demoted_findings,omitzero"`
+	FindingsOmitted  int                 `json:"findings_omitted,omitzero"` // cut off for storage
 	Usage            *Usage              `json:"usage,omitzero"`
 	Posted           *PostedReview       `json:"posted,omitzero"`
 	Prompt           *PromptInfo         `json:"prompt,omitzero"`

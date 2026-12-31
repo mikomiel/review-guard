@@ -225,7 +225,14 @@ threshold = 0.75
 [stop_rule]
 enabled = true
 max_rejections = 2
+
+[state]
+dir = "/var/lib/review-guard/state"
 `,
+		},
+		{
+			name: "stop_rule at the limit with a state dir",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 999\n[state]\ndir = \"/var/lib/review-guard/state\"\n",
 		},
 		{
 			name: "docs_forbidden allows distinct tier_docs reviewer",
@@ -523,6 +530,21 @@ binary = "./bin/reviewer"
 			name: "stop_rule enabled with zero max_rejections",
 			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 0\n",
 			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "stop_rule max_rejections over the limit",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 1000\n[state]\ndir = '/var/lib/review-guard/state'\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "stop_rule enabled without state dir",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 3\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "relative state dir",
+			toml: minimalValidTOML + "\n[state]\ndir = \"state\"\n",
+			want: contract.RefusalAppConfigUnsafe,
 		},
 		{
 			name: "triggers with both secret env and file",

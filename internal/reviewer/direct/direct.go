@@ -78,6 +78,8 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		}
 		err = scrubRefusal(err, r.apiKey)
 	}()
+	called := false
+	defer func() { res.NoModelCall = err != nil && !called }()
 	if err := ctx.Err(); err != nil {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 	}
@@ -145,12 +147,16 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if req.OnTurnStart != nil {
 			req.OnTurnStart()
 		}
+		called = true
 		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
 		usage.InputTokens += comp.Usage.InputTokens
 		usage.OutputTokens += comp.Usage.OutputTokens
 		usage.CacheReadTokens += comp.Usage.CacheReadTokens
 		usage.CacheWriteTokens += comp.Usage.CacheWriteTokens
 		if cerr != nil {
+			if _, ok := errors.AsType[notRunError](cerr); ok && turn == 0 {
+				called = false
+			}
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}

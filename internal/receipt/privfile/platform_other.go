@@ -8,7 +8,10 @@ import (
 	"sync"
 )
 
-const openNoFollow = 0
+const (
+	openNoFollow   = 0
+	seesOtherLocks = false // see tryLock
+)
 
 // checkPrivate is a no-op on !unix platforms, where os.FileInfo has no POSIX
 // owner or permission bits. The symlink and file-type checks still run.

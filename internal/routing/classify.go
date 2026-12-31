@@ -20,7 +20,7 @@ type Decision struct {
 // Classify assigns a review tier from changed paths, diff size, and policy.
 func Classify(changedPaths []string, diffBytes int64, policy config.PolicyConfig) Decision {
 	for _, p := range changedPaths {
-		if matchesAny(policy.ProtectedPaths, p) {
+		if IsProtected(p, policy) {
 			return Decision{Tier: TierProtected, Reason: "protected_path"}
 		}
 	}
@@ -34,6 +34,11 @@ func Classify(changedPaths []string, diffBytes int64, policy config.PolicyConfig
 		return Decision{Tier: TierDocs, Reason: "docs_only"}
 	}
 	return Decision{Tier: TierOrdinary, Reason: "ordinary"}
+}
+
+// IsProtected reports whether path matches a protected path of policy.
+func IsProtected(path string, policy config.PolicyConfig) bool {
+	return matchesAny(policy.ProtectedPaths, path)
 }
 
 func matchesAny(patterns []string, target string) bool {

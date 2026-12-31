@@ -3,11 +3,12 @@
 // such findings to OPTIONAL. It never demotes a BLOCKER, a finding on a
 // protected or unknown path, or an earlier finding that is still present.
 //
-// Order of use: Decide; for a rejection, Commit before the review is published;
-// for a reset, Commit only after the acceptance is published. A crash between
-// the two steps then leaves a longer streak on record, never a lost rejection.
-// Commit of a reset that a crash skipped is recovered by a new Decide with the
-// published verdict.
+// Order of use: Decide before the review is published, and Commit only after the
+// publication is proven, so that a review that nobody saw never counts. The
+// caller must keep a record that the commit is due until it is done; the engine
+// uses the publication_uncertain receipt for this. A commit that a crash skipped
+// is recovered by a new Decide with the published verdict and a nil Protected
+// function, which demotes nothing.
 package stoprule
 
 import (
@@ -29,6 +30,8 @@ const (
 	Schema = "review-guard.streak.v1"
 	// DefaultMaxRejections applies when Config.MaxRejections is zero.
 	DefaultMaxRejections = 3
+	// MaxMaxRejections is the highest usable limit: a longer streak is not stored.
+	MaxMaxRejections = maxHeads - 1
 
 	maxHeads     = 1000 // the streak stops growing here
 	maxBytes     = 64 << 10
@@ -120,7 +123,7 @@ func Decide(cfg Config, dir string, in Input) (Decision, error) {
 	if limit == 0 {
 		limit = DefaultMaxRejections
 	}
-	if limit < 0 || limit >= maxHeads || !validLane(in.Lane) || !receipt.ValidSHA(in.Head) {
+	if limit < 0 || limit > MaxMaxRejections || !validLane(in.Lane) || !receipt.ValidSHA(in.Head) {
 		return refuse(contract.NewRefusal(contract.RefusalArgumentInvalid, "stop rule limit, lane, or head is invalid"))
 	}
 	status := in.FindingsStatus
@@ -130,11 +133,11 @@ func Decide(cfg Config, dir string, in Input) (Decision, error) {
 	if err := receipt.ValidateVerdict(in.Verdict, status); err != nil {
 		return refuse(err)
 	}
-	data, _, err := privfile.Peek(dir, privfile.Key(in.Lane), maxBytes)
+	data, written, _, err := privfile.Peek(dir, privfile.Key(in.Lane), maxBytes)
 	if err != nil {
 		return refuse(err)
 	}
-	before, err := decode(data, in.Lane)
+	before, err := decode(data, written, in.Lane)
 	if err != nil {
 		return refuse(err)
 	}
@@ -230,7 +233,7 @@ func Commit(dir string, t Transition) error {
 		return err
 	}
 	defer doc.Close()
-	stored, err := decode(doc.Data(), t.Before.Lane)
+	stored, err := decode(doc.Data(), doc.Written(), t.Before.Lane)
 	if err != nil {
 		return err
 	}
@@ -251,8 +254,9 @@ func validLane(lane string) bool {
 	return lane != "" && len(lane) <= maxLaneBytes && utf8.ValidString(lane)
 }
 
-// decode returns the empty revision 0 streak for absent data.
-func decode(data []byte, lane string) (Streak, error) {
+// decode returns the empty revision 0 streak for absent data. A streak that is
+// older than receipt.Retention has no heads, also when its file is still there.
+func decode(data []byte, written time.Time, lane string) (Streak, error) {
 	if data == nil {
 		return Streak{Schema: Schema, Lane: lane}, nil
 	}
@@ -262,6 +266,9 @@ func decode(data []byte, lane string) (Streak, error) {
 	}
 	if err := s.validate(lane); err != nil {
 		return Streak{}, errors.Join(privfile.Invalid("stored streak is inconsistent"), err)
+	}
+	if time.Since(written) > receipt.Retention {
+		s.Heads = nil
 	}
 	return s, nil
 }

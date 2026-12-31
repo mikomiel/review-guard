@@ -6,10 +6,11 @@ reviews without merge authority, completing the AI SDLC triad alongside
 `mikomiel/pr-guard` and `mikomiel/merge-guard`.
 
 > **Status:** GitHub CLI (`init-app`, `config init`, `doctor`, `verify`,
-> `review`), `direct` and CLI reviewer adapters, MCP server, poller, webhook
-> server, GitHub Action, Forgejo adapter, and the evaluation runner are
-> implemented on `main`. Nothing is released until a tagged release says so.
-> (`docs/cli.md` and `docs/architecture.md` sync separately.)
+> `review`), `direct` and CLI reviewer adapters, tiered routing, review
+> receipts and the stop rule, MCP server, poller, webhook server, GitHub Action,
+> and the evaluation runner are implemented on `main`. The Forgejo adapter
+> exists as a package, but no command uses it yet. The classifier is planned.
+> Nothing is released until a tagged release says so.
 
 ## Install
 

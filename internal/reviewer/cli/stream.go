@@ -31,6 +31,7 @@ type streamResult struct {
 	sawTermUsage      bool
 	sawProgressEvnt   bool
 	sawTerminal       bool
+	notStarted        bool // set with an error when no process was started
 	// answered is true while the last assistant text has no tool call after it.
 	// Text before a tool call is a remark: a run that ends well ignores it too.
 	answered bool

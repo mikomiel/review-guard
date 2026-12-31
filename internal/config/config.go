@@ -20,6 +20,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/stoprule"
 )
 
 const (
@@ -80,6 +81,7 @@ type Config struct {
 	Routing    RoutingConfig             `toml:"routing"`
 	Classifier ClassifierConfig          `toml:"classifier"`
 	StopRule   StopRuleConfig            `toml:"stop_rule"`
+	State      StateConfig               `toml:"state"`
 	Triggers   TriggersConfig            `toml:"triggers"`
 }
 
@@ -241,6 +243,12 @@ type ClassifierConfig struct {
 type StopRuleConfig struct {
 	Enabled       bool `toml:"enabled"`
 	MaxRejections int  `toml:"max_rejections"`
+}
+
+// StateConfig names the private directory of review receipts and rejection
+// streaks. Without a directory no receipt is written.
+type StateConfig struct {
+	Dir string `toml:"dir"`
 }
 
 // TriggersConfig configures webhook secret references and polling triggers.
@@ -445,6 +453,13 @@ func (c *Config) validate() error {
 	}
 	if err := c.StopRule.validate(); err != nil {
 		return err
+	}
+	if c.State.Dir != "" {
+		if err := validatePrivateFilePath(c.State.Dir, "state.dir"); err != nil {
+			return err
+		}
+	} else if c.StopRule.Enabled {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, "stop_rule needs state.dir when enabled")
 	}
 	return c.Triggers.validate()
 }
@@ -893,8 +908,8 @@ func (cl *ClassifierConfig) validate() error {
 }
 
 func (s StopRuleConfig) validate() error {
-	if s.Enabled && s.MaxRejections < 1 {
-		return contract.NewRefusal(contract.RefusalConfigInvalid, "stop_rule.max_rejections must be >= 1 when enabled")
+	if s.Enabled && (s.MaxRejections < 1 || s.MaxRejections > stoprule.MaxMaxRejections) {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("stop_rule.max_rejections must be between 1 and %d when enabled", stoprule.MaxMaxRejections))
 	}
 	return nil
 }

@@ -176,6 +176,18 @@ An entry is never rewritten: a new entry supersedes it.
   one unknown name and refused each read. See [architecture](../architecture.md).
 - **Revisit when:** Vibe gets a search tool that works without a shell.
 
+## WHY-013: State files live 30 days, with one exception
+
+- **Status:** active, 2026-12-31
+- **Decision:** A file that nobody wrote for 30 days is removed with its lock, whatever
+  its state. Only a receipt of a post that may exist stays, because without it the same
+  review could be posted twice.
+- **Why:** Every review leaves files. With an exception for each kind of file, some kind
+  always grew without a limit.
+- **Rejected:** An exception for each kind of file.
+- **Evidence:** None counted. We found it by reading the code.
+- **Revisit when:** Pull requests often wait longer than 30 days between reviews.
+
 ## WHY-014: An own prompt file is complete and traced by its texts
 
 - **Status:** active, 2026-12-31

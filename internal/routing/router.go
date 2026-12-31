@@ -2,6 +2,8 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -60,6 +62,7 @@ type RunResult struct {
 	Stage1Reviewer   string
 	Stage1Model      string
 	Stage1Verdict    string
+	NoModelCall      bool // the run failed, and no reviewer called a model
 }
 
 // Router executes tiered reviewer chains, fork confinement, watchdogs,
@@ -96,6 +99,22 @@ func NewRouter(cfg *config.Config, factory Factory) (*Router, error) {
 // Policy returns a copy of the policy configuration governing this router.
 func (r *Router) Policy() config.PolicyConfig {
 	return r.cfg.Policy
+}
+
+// Fingerprint digests the reviewers, routes, and policy that decide how a change
+// is reviewed. It holds no secret: the configuration names environment
+// variables, never their values.
+func (r *Router) Fingerprint() (string, error) {
+	data, err := contract.MarshalDeterministicJSON(struct {
+		Reviewers map[string]config.ReviewerConfig
+		Routing   config.RoutingConfig
+		Policy    config.PolicyConfig
+	}{r.cfg.Reviewers, r.cfg.Routing, r.cfg.Policy})
+	if err != nil {
+		return "", contract.WrapRefusal(contract.RefusalConfigInvalid, "encode review route", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ValidateForkRoute verifies before clean-refresh or model execution that a
@@ -402,6 +421,7 @@ type chainResult struct {
 	primaryReviewer string
 	primaryRefusal  contract.RefusalCode
 	attempts        []contract.FallbackAttempt
+	modelCalled     bool // false only with a proof from every reviewer
 }
 
 func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, deadline time.Time) (chainResult, error) {
@@ -421,7 +441,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		effStep := min(r.stepTimeout, remaining)
 
 		rev, ferr := r.factory(name)
-		var res reviewer.Result
+		res := reviewer.Result{NoModelCall: true} // until a reviewer runs
 		var err error
 		if ferr != nil {
 			err = asUnavailableRefusal(name, ferr)
@@ -443,6 +463,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			})
 			cr.usage = addUsage(cr.usage, res.Usage)
 		}
+		cr.modelCalled = cr.modelCalled || err == nil || !res.NoModelCall
 
 		if err == nil {
 			var parsed *contract.Verdict
@@ -527,6 +548,7 @@ func applyChainMeta(out *RunResult, cr chainResult) {
 	out.PrimaryReviewer = cr.primaryReviewer
 	out.PrimaryRefusal = cr.primaryRefusal
 	out.FallbackAttempts = cr.attempts
+	out.NoModelCall = !cr.modelCalled
 }
 
 func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {

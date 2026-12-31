@@ -69,8 +69,9 @@ format, the verdict consistency rules, or the snapshot confinement.
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
 | `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
-| `[stop_rule]` | Schema validated now; stop-rule enforcement **planned for M4** |
-| `[triggers]` | Schema validated now; webhook/poller listeners **planned for M3** |
+| `[state]` | **Implemented** (private directory for review receipts and rejection streaks) |
+| `[stop_rule]` | **Implemented** (needs `[state]`) |
+| `[triggers]` | **Implemented** for the `poll` and `serve` commands |
 
 ## `[forge.github]`
 
@@ -117,7 +118,7 @@ and be unique case-insensitively.
 | `api_family` | required | `"openai"` or `"anthropic"`. |
 | `base_url` | required | `https://` or loopback `http://`. Trailing `/`, `/v1`, `/chat/completions`, or `/messages` are normalized. |
 | `model` | required | Non-empty model identifier. |
-| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. |
+| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. If the variable is empty or not set, the reviewer is not called (`REVIEWER_UNAVAILABLE`). For a local server that needs no key, set it to any placeholder. |
 | `max_turns` | `20` | Integer in `1..100`. |
 | `effort` | `""` | Optional provider-specific lowercase effort token matching `^[a-z0-9_-]{1,32}$` (for example `low`, `medium`, `high`, `xhigh`, or `max`). Passed through to the provider without assuming cost differences between aliased levels. |
 | `max_tokens` | `0` | Optional token cap: `0` (use backend default; Anthropic defaults to `8192`) or `1..1000000`. Sent as `max_completion_tokens` on OpenAI requests only when explicitly configured. |
@@ -139,7 +140,7 @@ fail-closed at config load and routing time.
 | `args` | `[]` | Optional string slice; no NUL bytes. |
 | `model` | `""` | Optional model identifier forwarded via `--model` (`pi`, `vibe`, `claude`) or `-m` (`codex`). |
 | `effort` | `""` | Optional lowercase token matching `^[a-z0-9_-]{1,32}$`; forwarded via `--thinking` (`pi`, `vibe`) or `--effort` (`claude`). `codex` and `command` ignore it. |
-| `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. |
+| `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. If you name a variable that is empty or not set, the CLI is not started (`REVIEWER_UNAVAILABLE`). Leave this key out when the CLI uses its own stored login. |
 | `sandbox` | `""` (`"none"`) | Optional: `""`, `"none"`, or `"bwrap"` (rejected on `kind = "direct"`). `"bwrap"` requires Linux Bubblewrap on `PATH` and fails closed with `REVIEWER_UNAVAILABLE` otherwise. |
 | `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded via `--max-turns` to `claude` and `vibe`; ignored by other CLI adapters. |
 | `max_tokens` | `0` | Applies to `kind = "direct"` only. |
@@ -197,14 +198,88 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 | `max_state_chars` | `16384` (when active) | Positive integer. |
 | `timeout_seconds` | `10` (when active) | Positive integer. |
 
-## `[stop_rule]` *(planned for M4)*
+## `[state]`
 
 | Key | Default | Rules |
 | --- | --- | --- |
-| `enabled` | `false` | Optional boolean. |
-| `max_rejections` | `0` | Must be `>= 1` when `enabled = true`. |
+| `dir` | `""` | Absolute path without `..`. Created with mode `0700` when it is missing. On Unix an existing directory must have mode `0700` and belong to the current UID, or the run refuses with `LOCK_UNSAFE`. |
 
-## `[triggers]` *(planned for M3)*
+Without `dir`, no receipt is written. With it, a run keeps one `0600` receipt
+file per exact review, so that an interrupted run is not paid for twice and is
+not posted twice. A receipt holds the review result, findings included.
+
+| Run | Receipt |
+| --- | --- |
+| `--post review` or `--post comment` that calls a reviewer | yes |
+| `--post none` | no |
+| Fork pull request | no |
+| Clean refresh | no (only an empty lock file) |
+
+- Use a directory that survives between runs. On a fresh CI runner there is no
+  earlier receipt, so the directory changes nothing.
+- A stored result is reused only when these are all unchanged: forge URL,
+  repository, pull request, base, head, reviewer identity, post mode,
+  `--reviewer`, `--focus`, `--since-head`, the earlier review, the title and body
+  of the pull request, the prompt texts, and the sections `[reviewers]`,
+  `[routing]`, `[policy]`, and `[stop_rule]`.
+- A failed or interrupted review gets one more attempt. After that the run
+  refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
+  permit a new review.
+- A failure that proves that no model was called does not count as an attempt:
+  the API key variable is not set, the reviewer could not be built or started, no
+  network connection to the provider or its proxy could be opened, or the first
+  request got HTTP `401`, `402`, `403`, or `429`. If any reviewer of the
+  chain did run, or there is no such proof, the attempt counts.
+- A receipt keeps at most 500 findings or 512 KiB of findings, blocking ones
+  first. For a larger review the result has `findings_omitted`. The first one
+  always stays: when it is too large alone, its texts are cut. The posted text
+  holds at most 60,000 bytes. The findings come first, so any other text is cut
+  before them. If they still do not fit, whole findings are left out, blocking
+  ones last, and the text says how many are missing in total. One finding always
+  stays, but the end of a very long one can be cut.
+- Each run with a receipt first removes every document in the directory that
+  nobody wrote for 30 days, together with its lock file. This includes
+  damaged documents and the rejection streaks of the stop rule. A lock file
+  without a document goes at the same age. The time is fixed.
+- One document stays: a receipt in state `publication_uncertain`, because it is
+  the only record of a post that may exist. You can delete it by hand when no run
+  is active.
+- A file that another run has locked is skipped. A file with an unsafe owner,
+  mode, type, or size stays, and `prune_receipts` reports a refusal. A failed
+  cleanup does not fail the review.
+- After the removal, a head that was blocked (`RECEIPT_BLOCKED`) can be reviewed
+  again. A head whose review is still on the forge is not: the run refuses with
+  `REVIEW_EXISTS`. A removed streak starts again at zero, so the stop rule
+  demotes later, never earlier.
+- On Windows and other non-Unix systems the lock covers one process only. Do not
+  share a state directory between processes there. Nothing is removed there,
+  because a run cannot see the lock of another process. A streak that is older
+  than 30 days counts as empty on every system, also while its file still exists.
+
+## `[stop_rule]`
+
+The stop rule limits how long `IMPORTANT` findings can block one pull request.
+When `max_rejections` other heads were rejected in a row, it demotes such
+findings to `OPTIONAL`. `demoted_findings` in the result names each demoted
+finding. The posted review also lists them, but in a very long review this list can
+be cut. When nothing else blocks, the review becomes `APPROVE`.
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `enabled` | `false` | Optional boolean. `true` without `state.dir` is `CONFIG_INVALID`. |
+| `max_rejections` | `0` | `1..999` when `enabled = true`. |
+
+These are never demoted: a `BLOCKER`, an earlier finding that is `still_present`,
+a finding without a path or on a path that is protected or not changed, and any
+finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
+counts and demotes. A rejection counts after the forge confirms the posted
+review. A posted approval resets the count; a clean refresh does not change it.
+Each reviewer identity has its own count.
+
+The stop rule does not run for pull requests from forks, because these write no
+receipt: their rejections are not counted, and no finding is demoted.
+
+## `[triggers]`
 
 Configure at most one webhook secret source (setting both returns
 `CONFIG_INVALID`):

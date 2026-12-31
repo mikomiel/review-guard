@@ -965,6 +965,44 @@ func TestAdaptersArgvAndNoShell(t *testing.T) {
 	}
 }
 
+// A process that ran can have called a model, whatever it reports.
+func TestNoModelCallNeedsProof(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	notExecutable := filepath.Join(t.TempDir(), "reviewer")
+	if err := os.WriteFile(notExecutable, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		binary, mode, tempDir string
+		want                  bool
+	}{
+		"no temp dir":     {exe, "empty", filepath.Join(t.TempDir(), "missing"), true},
+		"start failed":    {notExecutable, "empty", t.TempDir(), true},
+		"empty output":    {exe, "empty", t.TempDir(), false},
+		"zero usage only": {exe, "zero-usage", t.TempDir(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kind := "command"
+			if tc.mode == "zero-usage" {
+				kind = "pi"
+			}
+			a, err := New(config.ReviewerConfig{Kind: kind, Binary: tc.binary, Args: helperArgs(tc.mode)},
+				Options{TempBaseDir: tc.tempDir, LookPath: func(name string) (string, error) { return name, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			assertRefusal(t, err, contract.RefusalReviewerNotStarted)
+			if res.NoModelCall != tc.want {
+				t.Fatalf("NoModelCall = %v, want %v", res.NoModelCall, tc.want)
+			}
+		})
+	}
+}
+
 func TestBwrapAndMissingBinaryRefusals(t *testing.T) {
 	t.Parallel()
 

@@ -41,8 +41,12 @@ allow_fork_reviews = false
 [classifier]
 mode = "off"
 
+# A private directory (0700) turns on review receipts. The stop rule needs it.
+# [state]
+# dir = "/var/lib/review-guard/state"
+
 [stop_rule]
-enabled = true
+enabled = false
 max_rejections = 3
 `
 
@@ -117,8 +121,12 @@ docs_forbidden = ["secondary"]
 [classifier]
 mode = "off"
 
+# A private directory (0700) turns on review receipts. The stop rule needs it.
+# [state]
+# dir = "/var/lib/review-guard/state"
+
 [stop_rule]
-enabled = true
+enabled = false
 max_rejections = 3
 
 # [triggers]

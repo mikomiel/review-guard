@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/reviewer/cli"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/review-guard/internal/stoprule"
 )
 
 func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -181,6 +183,9 @@ func executeReviewWithClient(
 		AllowFork:            cfg.Policy.AllowForkReviews,
 		ForkAllowedReviewers: cfg.Policy.ForkAllowedReviewers,
 		Stderr:               stderr,
+		StateDir:             cfg.State.Dir,
+		ForgeURL:             cfg.Forge.GitHub.APIBaseURL,
+		StopRule:             stoprule.Config{Enabled: cfg.StopRule.Enabled, MaxRejections: cfg.StopRule.MaxRejections},
 		Profile:              profile,
 	})
 	if err != nil {
@@ -192,20 +197,7 @@ func executeReviewWithClient(
 
 // reviewerFactory builds the configured reviewer backends by name.
 func reviewerFactory(cfg *config.Config) routing.Factory {
-	return func(name string) (reviewer.Reviewer, error) {
-		revCfg, ok := cfg.Reviewers[name]
-		if !ok {
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
-		}
-		switch revCfg.Kind {
-		case "direct":
-			return direct.New(revCfg, direct.Options{})
-		case "pi", "vibe", "claude", "codex", "command":
-			return cli.New(revCfg, cli.Options{})
-		default:
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
-		}
-	}
+	return func(name string) (reviewer.Reviewer, error) { return newReviewer(cfg, name) }
 }
 
 func writeReviewUsage(w io.Writer) error {
@@ -226,4 +218,24 @@ func writeReviewUsage(w io.Writer) error {
 		binaryName,
 	)
 	return err
+}
+
+// newReviewer builds a configured reviewer. A named but missing API key is
+// refused here, before any request or process, so that it costs no attempt.
+func newReviewer(cfg *config.Config, name string) (reviewer.Reviewer, error) {
+	revCfg, ok := cfg.Reviewers[name]
+	if !ok {
+		return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
+	}
+	if revCfg.APIKeyEnv != "" && os.Getenv(revCfg.APIKeyEnv) == "" {
+		return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("environment variable %s from api_key_env is not set", revCfg.APIKeyEnv))
+	}
+	switch revCfg.Kind {
+	case "direct":
+		return direct.New(revCfg, direct.Options{})
+	case "pi", "vibe", "claude", "codex", "command":
+		return cli.New(revCfg, cli.Options{})
+	default:
+		return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
+	}
 }

@@ -6,9 +6,10 @@ and built-in `direct` reviewer.
 
 > **Status:** Nothing is released until a tagged release says so. Tiered
 > routing (M2.1), external CLI reviewer adapters with optional Linux `bwrap`
-> sandboxing (M2.2), and the stdio MCP server/PyPI wheels (M2.3) are implemented
-> on `main`. Features from M3–M4 (poller/webhook/action modes, Forgejo,
-> classifier, and stop rule) are planned and not yet implemented.
+> sandboxing (M2.2), the stdio MCP server/PyPI wheels (M2.3), the composite
+> GitHub Action, the `poll` and `serve` commands, review receipts, and the stop
+> rule are implemented on `main`. The Forgejo adapter exists as a
+> package, but no command uses it yet. The classifier is planned.
 
 ## Prerequisites
 
@@ -186,4 +187,4 @@ Other supported flags on `review`:
 | `1` | Unexpected error (for example I/O failure or context canceled before command start). |
 | `2` | Deterministic refusal (invalid flags, config error, `IDENTITY_IS_AUTHOR`, `REVIEW_EXISTS`, `HEAD_MOVED`, `VERDICT_INCOMPLETE`, `CANCELLED` during command execution, missing `git` in `doctor`, etc.). |
 
-See the [CLI reference](cli.md) for all flags and all 46 refusal codes.
+See the [CLI reference](cli.md) for all flags and refusal codes.

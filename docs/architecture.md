@@ -15,8 +15,11 @@
 | Engine orchestration & posting lock (`internal/engine`) | Implemented (M1/M2.1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery, router integration. |
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
 | Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
-| Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
-| Forgejo adapter, classifier, stop-rule engine | **Planned (M4)** | Not yet implemented. |
+| Composite GitHub Action (`action.yml`), poller and webhook server (`internal/daemon`) | Implemented (M3) | The action needs a released version. `review-guard poll` handles review labels and clean refreshes; `review-guard serve` receives the same events as webhooks. |
+| GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
+| Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
+| Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command uses it yet. |
+| Classifier | **Planned (M4)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -27,6 +30,7 @@ validateRunRequest
   1. verify_identity         -> GET /app cached identity (<slug>[bot])
   2. verify_pr               -> 40-hex base/head, expected SHAs, fork allowlist, IDENTITY_IS_AUTHOR
   3. check_existing_reviews  -> framed body via verdict.NamesHead (incl. DISMISSED + comments)
+     receipt (state.dir)     -> lock, resume a stored result, or reconcile a lost POST
   4. compare_diff            -> SHA-addressed compare/base...head (never mutable pulls/N diff)
   5. clean_refresh           -> zero-LLM proof & lock-protected APPROVE (PostReview only)
   6. since_head_interdiff    -> optional interdiff (ErrCompareNotAncestor -> not_ancestor)
@@ -35,6 +39,7 @@ validateRunRequest
   8. build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
   9. run_reviewer &
      validate_verdict        -> direct os.Root toolbox + verdict.ParseAndValidate
+     complete_receipt        -> stop-rule decision + durable result (state.dir)
  10. post_review             -> 0700 flock lock + HEAD_MOVED/author/dup checks + postAndRecover
 ```
 
@@ -53,9 +58,33 @@ Fetches the pull request and validates:
 
 ### 3. `check_existing_reviews`
 
-Fetches paginated review history (and issue comments when `--post comment` or when clean refresh is eligible). When `--post != none`, checks whether the authenticated identity already has a review—including `DISMISSED` reviews—or an issue comment (for `--post comment`) whose body records `pr.HeadSHA` via `verdict.NamesHead`. Matching uses the framed body markers or final `Reviewed-Head:` line, **never** the mutable GitHub `commit_id` field, so a duplicate review cannot be hidden or fabricated by commit-pointer changes. A match refuses with `REVIEW_EXISTS`.
+Fetches paginated review history (and issue comments when `--post comment` or when clean refresh is eligible). When `--post != none`, checks whether the authenticated identity already has a review—including `DISMISSED` reviews—or an issue comment (for `--post comment`) whose body records this change: `pr.BaseSHA` and `pr.HeadSHA`. A body without a base marker matches on the head only. Matching uses the framed body markers or final `Reviewed-Head:` line, **never** the mutable GitHub `commit_id` field, so a duplicate review cannot be hidden or fabricated by commit-pointer changes. A match refuses with `REVIEW_EXISTS`.
 
 By default, `legacyPrefixes` includes `<!-- github-review:` so existing reviews written with that legacy marker are recognized on read.
+
+#### Receipt (`state.dir` only)
+
+Runs with `--post review` or `--post comment` on a non-fork pull request keep one receipt (`internal/engine/receipt.go`). The run holds its lock until it ends. The stored state decides what happens:
+
+| State | Next step |
+|---|---|
+| none | Normal run. The receipt is started just before the reviewer call, so a clean refresh writes none. |
+| `live` (interrupted) or `failed` | One more attempt, then `RECEIPT_BLOCKED`. A failure that proves that no model was called is not counted. |
+| `completed` | Post the stored result. No model call. |
+| `publication_uncertain` | Read the forge history. Found with the body of the stored result: record it as posted. Found with another body: `REVIEW_EXISTS`, and the receipt stays. Read completely and not found: post the stored result. Not readable: `PUBLICATION_UNCERTAIN`. |
+| `published` | `REVIEW_EXISTS`, or `RECEIPT_BLOCKED` when the forge no longer shows the review. |
+
+A held lock is `RECEIPT_BUSY`. A damaged file or an unsafe directory fails before any model call. The receipt becomes `publication_uncertain` directly before the POST, after the in-lock checks of Step 10, and `published` after the forge confirmed the review.
+
+The identity of a receipt digests all inputs of the review, not only the commits. A changed input therefore starts a new review. A receipt with an uncertain publication is then no longer read, and the duplicate check on the forge remains the guard against a second review.
+
+A review with more findings than a receipt can keep is posted as it is stored, with a note. The posted text is therefore always the text of the receipt, and a lost POST can be settled.
+
+Before it reads its receipt, a run removes every document that nobody wrote for 30 days, together with its lock file, whatever its state (`receipt.Prune`). Streaks and damaged documents are included, and a lock file without a document goes at the same age. Only a `publication_uncertain` receipt stays, because it is the only record of a post that may exist. On non-Unix systems nothing is removed, because a run cannot see the lock of another process there.
+
+A file is removed only under its exclusive lock, the document first and the lock file last. Another process can still have the removed lock file open. Therefore each lock counts only after a check that the name still refers to the locked file; if not, the process opens the file again. The directory is read in batches. There is no limit for the time of one cleanup: it looks only at the age of a recent file, and the rule itself keeps the number of files small.
+
+**Stop rule:** the decision is made after the verdict is valid and before it is stored, so the receipt holds exactly what will be posted. The new streak is committed after the forge confirmed the review and before the receipt becomes `published`. A crash between these steps leaves an uncertain receipt, and the next run of the same change finishes both. If the pull request gets a new base or head first, that one rejection is not counted. A streak that was removed after 30 days starts again at zero. In both cases the rule demotes later, never earlier.
 
 ### 4. `compare_diff`
 
@@ -165,7 +194,7 @@ Skipped when `--post none`. Otherwise frames the body using `verdict.FrameReview
 Reviewed-Head: <head-sha>
 ```
 
-Before capping at `60,000` bytes (UTF-8 rune-safe boundary), line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
+When the text is larger than `60,000` bytes, whole findings are left out, blocking ones last, and the text gives their number. Only a text that is still too large is cut at a UTF-8 boundary. Before that, line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
 
 #### Posting Lock
 
@@ -176,11 +205,11 @@ Before capping at `60,000` bytes (UTF-8 rune-safe boundary), line endings are no
 
 Inside the lock:
 
-1. `verifyUnmoved`: re-fetches the PR and refuses with `HEAD_MOVED` if either `BaseSHA` or `HeadSHA` changed, or `IDENTITY_IS_AUTHOR` if authorship now matches.
-2. `fetchHistory` + `hasOwnDuplicateForHead`: refuses with `REVIEW_EXISTS` if a matching review (including `DISMISSED`) or issue comment (for `--post comment`) appeared.
-3. `postAndRecover`: sends the POST once. On `FORGE_ERROR`, `FORGE_TIMEOUT`, or `FORGE_INVALID_JSON`:
-   - Reads the same history listing (`ListReviews` for `review`, `ListIssueComments` for `comment`) matching `identity` and `verdict.NamesHead(entry.Body, pr.HeadSHA, legacyPrefixes...)`.
-   - If found: returns the recovered `PostedReview` without retrying.
+1. `fetchHistory` + `hasOwnDuplicateForChange`: refuses with `REVIEW_EXISTS` if a matching review (including `DISMISSED`) or issue comment (for `--post comment`) appeared.
+2. `verifyUnmoved`: re-fetches the PR and refuses with `HEAD_MOVED` if either `BaseSHA` or `HeadSHA` changed, or `IDENTITY_IS_AUTHOR` if authorship now matches. A run with a receipt does this once more before the receipt becomes `publication_uncertain`.
+3. `postAndRecover`: does the check of step 2, then sends the POST once. On `FORGE_ERROR`, `FORGE_TIMEOUT`, or `FORGE_INVALID_JSON`:
+   - Reads the same history listing (`ListReviews` for `review`, `ListIssueComments` for `comment`) matching `identity` and the base and head of this change.
+   - If found: returns the recovered `PostedReview` without retrying. A run with a receipt accepts only its own body and otherwise refuses with `REVIEW_EXISTS`.
    - If not found and the error was `FORGE_INVALID_JSON`: **never retries**; returns the original `FORGE_INVALID_JSON`.
    - If not found and the error was `FORGE_ERROR` or `FORGE_TIMEOUT`: calls `verifyUnmoved` (`HEAD_MOVED` check), then retries POST **at most once**.
    - If recovery history reads fail: returns the original POST error.

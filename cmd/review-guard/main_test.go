@@ -1244,6 +1244,41 @@ remove_label_on_post = true
 	}
 }
 
+// The router and the engine treat a reviewer that is not built as a free
+// failure, so a missing API key must stop here and not in the backend.
+func TestNewReviewerNeedsNamedAPIKey(t *testing.T) {
+	const envName = "REVIEW_GUARD_EMPTY_REVIEWER_KEY"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(kind, keyEnv string) error {
+		rc := config.ReviewerConfig{Kind: kind, Binary: exe, APIKeyEnv: keyEnv}
+		if kind == "direct" {
+			rc = config.ReviewerConfig{Kind: kind, APIFamily: "openai", BaseURL: "https://api.example.test", Model: "m", APIKeyEnv: keyEnv}
+		}
+		_, err := newReviewer(&config.Config{Reviewers: map[string]config.ReviewerConfig{"a": rc}}, "a")
+		return err
+	}
+	for _, kind := range []string{"direct", "pi", "vibe", "claude", "codex", "command"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv(envName, "")
+			err := build(kind, envName)
+			ref, ok := errors.AsType[*contract.RefusalError](err)
+			if !ok || ref.Code != contract.RefusalReviewerUnavailable || !strings.Contains(ref.Detail, envName) {
+				t.Fatalf("missing key: %v", err)
+			}
+			if err := build(kind, ""); err != nil {
+				t.Fatalf("no api_key_env: %v", err)
+			}
+			t.Setenv(envName, "synthetic-key")
+			if err := build(kind, envName); err != nil {
+				t.Fatalf("key set: %v", err)
+			}
+		})
+	}
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

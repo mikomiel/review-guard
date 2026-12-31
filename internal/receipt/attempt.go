@@ -2,6 +2,7 @@ package receipt
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -91,11 +92,30 @@ func (a *Attempt) Fail(code contract.RefusalCode, retryable bool) error {
 	return a.store(next)
 }
 
+// FailUncalled ends the live attempt and takes it off the count, so it can
+// always be repeated. By this call the caller states a proof that no model was
+// called; without a proof, call Fail.
+func (a *Attempt) FailUncalled(code contract.RefusalCode) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.started {
+		return a.illegal(StateFailed)
+	}
+	next := a.next(StateFailed)
+	next.Attempts--
+	next.FailureCode, next.Retryable = code, true
+	return a.store(next)
+}
+
 // Complete durably stores the result of the live attempt before publication.
-// The result must describe this exact review, have a verdict, and not be posted
-// yet. For a review without a verdict call Fail, which keeps the retry count.
-// Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy;
-// the verdict decision and the total count are kept.
+// The result must describe this exact review, have a decisive verdict (APPROVE
+// or REQUEST_CHANGES), and not be posted yet. For any other review call Fail,
+// which keeps the retry count.
+// Findings past MaxFindings or MaxFindingsBytes are dropped in the stored copy,
+// the blocking ones last; the verdict decision and the total count are kept. The
+// first finding always stays: when it is too large alone, its texts are cut.
+// Publish the stored copy from Status, never the argument, because only a stored
+// review can be recognized on the forge later.
 func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -104,6 +124,9 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	}
 	if result == nil {
 		return contract.NewRefusal(contract.RefusalArgumentInvalid, "review result must not be nil")
+	}
+	if result.Verdict != nil && result.Verdict.Verdict == contract.VerdictIncomplete {
+		return contract.NewRefusal(contract.RefusalVerdictIncomplete, "an incomplete review decides nothing and cannot complete a receipt")
 	}
 	// Validate all findings before some are dropped.
 	if err := ValidateVerdict(result.Verdict, FindingsComplete); err != nil {
@@ -118,12 +141,36 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	next := a.next(StateCompleted)
 	next.Result, next.FindingsStatus, next.FindingsTotal = &res, FindingsComplete, len(v.Findings)
 	if keep < len(v.Findings) {
-		next.FindingsStatus = FindingsOverflow
-		v.Findings = v.Findings[:keep]
+		sorted := contract.BlockingFirst(v.Findings)
+		if keep, err = boundedFindings(sorted); err == nil && keep == 0 {
+			sorted[0] = cutTexts(sorted[0])
+			keep, err = boundedFindings(sorted)
+		}
+		if err != nil {
+			return err
+		}
+		if keep < len(sorted) {
+			next.FindingsStatus = FindingsOverflow
+		}
+		v.Findings = sorted[:keep]
 	}
+	res.FindingsOmitted = next.FindingsTotal - keep
 	return a.store(next)
 }
 
+// cutTexts shortens the texts of f, so that it fits in MaxFindingsBytes even
+// when JSON needs six bytes for each character.
+func cutTexts(f contract.Finding) contract.Finding {
+	const limit = MaxFindingsBytes / 32
+	for _, text := range []*string{&f.Path, &f.Summary, &f.Detail, &f.Suggestion} {
+		if len(*text) > limit {
+			*text = strings.ToValidUTF8((*text)[:limit], "") + "\n[text cut]"
+		}
+	}
+	return f
+}
+
+// boundedFindings returns how many findings from the start fit in the bounds.
 func boundedFindings(findings []contract.Finding) (int, error) {
 	size := 0
 	for i, f := range findings {
@@ -140,9 +187,8 @@ func boundedFindings(findings []contract.Finding) (int, error) {
 
 // Publish durably records publication_uncertain, runs post, and records its
 // result. When post fails, returns nil, or the process dies, the receipt stays
-// publication_uncertain, and only a Reconcile call can leave that state. The
-// caller must check FindingsStatus first: a result with dropped findings cannot
-// render the full review body. post must not call methods of this Attempt.
+// publication_uncertain, and only a Reconcile call can leave that state. post
+// must not call methods of this Attempt.
 func (a *Attempt) Publish(post func() (*contract.PostedReview, error)) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -322,3 +322,69 @@ func TestAcquireWaitsForStatusReader(t *testing.T) {
 	}()
 	acquire(t, dir)
 }
+
+func TestPruneRemovesOldDocumentsWithTheirLock(t *testing.T) {
+	for state, step := range stateSteps {
+		for _, tc := range []struct {
+			name          string
+			age           time.Duration
+			held, damaged bool
+			removed       bool
+		}{
+			{name: "old", age: receipt.Retention + time.Hour, removed: state != receipt.StatePublicationUncertain},
+			{name: "recent", age: receipt.Retention - time.Hour},
+			{name: "old and locked", age: receipt.Retention + time.Hour, held: true},
+			{name: "old and damaged", age: receipt.Retention + time.Hour, damaged: true, removed: true},
+		} {
+			t.Run(string(state)+"/"+tc.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "state")
+				a := acquire(t, dir)
+				must(t, step(a))
+				if !tc.held {
+					a.Close()
+				}
+				path := receiptFile(t, dir)
+				if tc.damaged {
+					data, err := os.ReadFile(path)
+					must(t, err)
+					must(t, os.WriteFile(path, data[1:], 0o600))
+				}
+				last := time.Now().Add(-tc.age)
+				must(t, os.Chtimes(path, last, last))
+				must(t, receipt.Prune(dir))
+				for _, name := range []string{path, strings.TrimSuffix(path, ".json") + ".lock"} {
+					if _, err := os.Stat(name); errors.Is(err, os.ErrNotExist) != tc.removed {
+						t.Errorf("stat of %s after Prune = %v, want removed = %v", filepath.Ext(name), err, tc.removed)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A clean refresh leaves only a lock file, and a crash in the first write leaves
+// a temporary file too.
+func TestPruneRemovesOldLockWithoutDocument(t *testing.T) {
+	for name, tc := range map[string]struct {
+		age  time.Duration
+		left int
+	}{
+		"old":    {receipt.Retention + time.Hour, 0},
+		"recent": {receipt.Retention - time.Hour, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			acquire(t, dir).Close()
+			base := filepath.Join(dir, strings.TrimSuffix(testIdentity().FileName(), ".json"))
+			must(t, os.WriteFile(base+".tmp", nil, 0o600))
+			last := time.Now().Add(-tc.age)
+			must(t, os.Chtimes(base+".lock", last, last))
+			must(t, receipt.Prune(dir))
+			entries, err := os.ReadDir(dir)
+			must(t, err)
+			if len(entries) != tc.left {
+				t.Fatalf("entries after Prune = %v, want %d", entries, tc.left)
+			}
+		})
+	}
+}
