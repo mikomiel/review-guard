@@ -1417,20 +1417,28 @@ webhook_secret_env = %q
 			t.Fatalf("timed out waiting for listen_addr in stderr: %q", stderr.String())
 		}
 
-		client := &http.Client{Timeout: 2 * time.Second}
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Timeout: 2 * time.Second, Transport: tr}
 		healthResp, err := client.Get("http://" + listenAddr + "/healthz")
 		if err != nil {
 			cancel()
 			<-done
 			t.Fatalf("GET /healthz: %v", err)
 		}
-		defer func() { _ = healthResp.Body.Close() }()
-		if healthResp.StatusCode != http.StatusOK {
-			t.Fatalf("/healthz status = %d, want 200", healthResp.StatusCode)
-		}
 		var healthBody map[string]any
-		if err := json.UnmarshalRead(healthResp.Body, &healthBody); err != nil {
-			t.Fatalf("decode /healthz JSON: %v", err)
+		healthStatus := healthResp.StatusCode
+		var healthDecodeErr error
+		if healthStatus == http.StatusOK {
+			healthDecodeErr = json.UnmarshalRead(healthResp.Body, &healthBody)
+		}
+		_, _ = io.Copy(io.Discard, healthResp.Body)
+		_ = healthResp.Body.Close()
+		if healthStatus != http.StatusOK {
+			t.Fatalf("/healthz status = %d, want 200", healthStatus)
+		}
+		if healthDecodeErr != nil {
+			t.Fatalf("decode /healthz JSON: %v", healthDecodeErr)
 		}
 		if healthBody["status"] != "ok" {
 			t.Fatalf("/healthz body = %+v, want status=ok", healthBody)
@@ -1449,6 +1457,7 @@ webhook_secret_env = %q
 			<-done
 			t.Fatalf("POST /webhook: %v", err)
 		}
+		_, _ = io.Copy(io.Discard, hookResp.Body)
 		_ = hookResp.Body.Close()
 		if hookResp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unsigned POST /webhook status = %d, want 401", hookResp.StatusCode)
@@ -1473,11 +1482,13 @@ webhook_secret_env = %q
 			t.Fatalf("signed POST /webhook: %v", err)
 		}
 		conflictBody, _ := io.ReadAll(conflictResp.Body)
+		_, _ = io.Copy(io.Discard, conflictResp.Body)
 		_ = conflictResp.Body.Close()
 		if conflictResp.StatusCode != http.StatusOK || !strings.Contains(string(conflictBody), "merge conflicts") {
 			t.Fatalf("conflict POST /webhook = %d %s, want 200 merge conflicts", conflictResp.StatusCode, conflictBody)
 		}
 
+		tr.CloseIdleConnections()
 		cancel()
 		select {
 		case code := <-done:
@@ -1485,7 +1496,7 @@ webhook_secret_env = %q
 				t.Fatalf("serve exit = %d, want 0 (stderr=%q)", code, stderr.String())
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for serve shutdown")
+			t.Fatalf("timed out waiting for serve shutdown (stderr=%q)", stderr.String())
 		}
 
 		if strings.Contains(stderr.String(), webhookSecret) || strings.Contains(stdout.String(), webhookSecret) {

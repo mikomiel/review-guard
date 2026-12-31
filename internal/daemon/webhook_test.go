@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -494,10 +495,13 @@ func TestWebhookServeGracefulDrain(t *testing.T) {
 	req.Header.Set("X-GitHub-Event", "pull_request")
 	req.Header.Set("X-GitHub-Delivery", "serve-1")
 	req.Header.Set("X-Hub-Signature-256", signWebhook(secret, body))
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Timeout: 5 * time.Second, Transport: tr}).Do(req)
 	if err != nil {
 		t.Fatalf("post webhook: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202", resp.StatusCode)
