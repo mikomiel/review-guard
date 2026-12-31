@@ -65,6 +65,21 @@ not delete an entry when a decision changes: say what replaced it and why.
 - **Revisit when:** the signal comes from a party that the author cannot
   influence.
 
+### Vibe gets one read tool and a private configuration
+
+- **Status:** in force for `kind = "vibe"`.
+- **Why:** without a configuration file, Vibe starts with telemetry, connectors,
+  MCP servers, subagents and background processes on. A reviewer needs none of
+  them. A configuration in the reviewed repository could also change the review.
+  So each run gets its own `VIBE_HOME` that switches these parts off, trusts no
+  folder and permits `read_file` only below the snapshot.
+- **Evidence:** Vibe 3.2.10 has no other built-in read tool that works without a
+  terminal and without a shell. We gave the tool names as one list before; Vibe
+  read the list as one unknown name and refused each read.
+- **Consequence:** the model has no search tool. It lists directories and reads
+  files, so a review of a large repository needs more turns.
+- **Revisit when:** Vibe gets a search tool that works without a shell.
+
 ### The engine fails closed
 
 - **Status:** in force.

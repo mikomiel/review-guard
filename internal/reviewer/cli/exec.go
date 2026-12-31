@@ -46,6 +46,9 @@ type processSpec struct {
 	onProgress  func()
 	onTurnStart func()
 	streamFn    func(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (streamResult, error)
+	// finishFn, when set, runs after the process exited. It completes the result,
+	// also for a failed run. exitErr is the error of the process, if any.
+	finishFn func(res *streamResult, exitErr error, secrets []string) error
 }
 
 func buildAllowlistedEnv(apiKeyEnv string, extra map[string]string) ([]string, []string) {
@@ -206,6 +209,10 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 	}
 
 	waitErr := cmd.Wait()
+	var finishErr error
+	if spec.finishFn != nil {
+		finishErr = spec.finishFn(&streamRes, waitErr, spec.secrets)
+	}
 
 	if ctx.Err() != nil {
 		if errors.Is(context.Cause(ctx), errStepTimeout) {
@@ -220,6 +227,9 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 		if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {
 			return streamRes, ref
 		}
+	}
+	if finishErr != nil {
+		return streamRes, finishErr
 	}
 	if waitErr != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {

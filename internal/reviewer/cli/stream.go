@@ -28,7 +28,6 @@ type streamResult struct {
 	sawUsageField     bool
 	sawMsgUsage       bool
 	sawTermUsage      bool
-	sawPositiveUse    bool
 	sawProgressEvnt   bool
 	sawTerminal       bool
 	// answered is true while the last assistant text has no tool call after it.
@@ -67,53 +66,27 @@ func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgr
 // bounding both single-line length and total stdout bytes, extracting tool
 // files_read entries, accumulating usage, signaling OnProgress only on real
 // tool/message events, and capturing the latest final verdict text.
-func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUsage bool, onProgress, onTurnStart func()) (out streamResult, err error) {
-	br := bufio.NewReaderSize(r, 32<<10)
-	var totalBytes int64
+func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (out streamResult, err error) {
 	seenFiles := make(map[contract.FileRead]struct{})
 	seenCalls := make(map[string]struct{})
 	pendingReads := make(map[string]contract.FileRead)
 
 	defer out.settleUsage() // a refused run was paid for too
 
-	for {
-		if err := ctx.Err(); err != nil {
-			return out, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", err)
-		}
-		line, eof, lineOverflow, err := readBoundedLine(br, maxNDJSONLineBytes)
-		if err != nil {
-			return out, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stream", err)
-		}
-		if lineOverflow {
-			return out, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer NDJSON line exceeded %d bytes", maxNDJSONLineBytes))
-		}
-		totalBytes += int64(len(line))
-		if totalBytes > limit {
-			return out, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer stream exceeded %d bytes", limit))
-		}
-
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart); err != nil {
-				return out, err
-			}
-		}
-		if eof {
-			break
-		}
+	totalBytes, err := eachNDJSONLine(ctx, r, limit, func(line []byte) error {
+		return applyNDJSONLine(line, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart)
+	})
+	if err != nil {
+		return out, err
 	}
 
 	out.settleUsage()
 	totalTokens := out.usage.InputTokens + out.usage.OutputTokens + out.usage.CacheReadTokens + out.usage.CacheWriteTokens
-	out.sawPositiveUse = totalTokens > 0
 	if totalBytes == 0 {
 		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer produced no output")
 	}
 	if out.sawUsageField && totalTokens == 0 {
 		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer reported zero token usage")
-	}
-	if requireUsage && !out.sawPositiveUse {
-		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer did not report positive token usage")
 	}
 	if !out.sawTerminal {
 		if !out.sawProgressEvnt && strings.TrimSpace(out.lastAssistantText) == "" {
@@ -125,6 +98,36 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 		return out, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer exited without producing a verdict message")
 	}
 	return out, nil
+}
+
+// eachNDJSONLine calls fn for each line that is not blank and returns the number
+// of bytes read. It bounds the length of a line and of the whole stream.
+func eachNDJSONLine(ctx context.Context, r io.Reader, limit int64, fn func(line []byte) error) (total int64, err error) {
+	br := bufio.NewReaderSize(r, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", err)
+		}
+		line, eof, lineOverflow, err := readBoundedLine(br, maxNDJSONLineBytes)
+		if err != nil {
+			return total, contract.WrapRefusal(contract.RefusalReviewerError, "read CLI reviewer stream", err)
+		}
+		if lineOverflow {
+			return total, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer NDJSON line exceeded %d bytes", maxNDJSONLineBytes))
+		}
+		total += int64(len(line))
+		if total > limit {
+			return total, contract.NewRefusal(contract.RefusalReviewerOutputOverflow, fmt.Sprintf("CLI reviewer stream exceeded %d bytes", limit))
+		}
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			if err := fn(trimmed); err != nil {
+				return total, err
+			}
+		}
+		if eof {
+			return total, nil
+		}
+	}
 }
 
 func (out *streamResult) noteAssistantText(s string) {
@@ -225,7 +228,7 @@ func isProgressEvent(lowerType string, ev map[string]any) bool {
 	case "assistant", "message", "message_end", "message_update", "agent_end",
 		"tool_execution_start", "tool_execution_end", "tool_call", "tool_result", "tool_use",
 		"item.started", "item.completed", "turn.completed",
-		"content_block_start", "content_block_delta", "result", "final", "done":
+		"content_block_start", "content_block_delta", "result":
 		return true
 	case "user":
 		return ev["message"] != nil || ev["tool_use_result"] != nil
@@ -251,7 +254,7 @@ func extractModel(ev map[string]any, out *streamResult) {
 
 func isTerminalUsageEvent(lowerType string) bool {
 	switch lowerType {
-	case "result", "agent_end", "turn.completed", "done", "final":
+	case "result", "agent_end", "turn.completed":
 		return true
 	default:
 		return false
@@ -616,23 +619,6 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 
 	case "turn.completed":
 		if s, ok := ev["final_output"].(string); ok && strings.TrimSpace(s) != "" {
-			out.finalText = s
-		} else if msg, ok := ev["message"].(map[string]any); ok {
-			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
-				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-					out.finalText = s
-				}
-			}
-		}
-		if strings.TrimSpace(out.finalText) == "" && strings.TrimSpace(out.lastAssistantText) != "" {
-			out.finalText = out.lastAssistantText
-		}
-		out.sawTerminal = true
-
-	case "done", "final":
-		if s := firstString(ev, "final_output", "result", "output", "text"); strings.TrimSpace(s) != "" {
-			out.finalText = s
-		} else if s := extractContentText(ev["content"]); strings.TrimSpace(s) != "" {
 			out.finalText = s
 		} else if msg, ok := ev["message"].(map[string]any); ok {
 			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
