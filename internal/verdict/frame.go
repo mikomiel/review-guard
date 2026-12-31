@@ -55,6 +55,7 @@ type RefreshFrameOptions struct {
 // Line 2 base marker, neutralized and UTF-8-safely capped reviewer output,
 // and an authoritative final Reviewed-Head line. When not all findings fit, whole
 // findings are left out, the blocking ones last, and the body gives their number.
+// The text after the findings is cut first.
 func FrameReviewBody(opts FrameOptions) string {
 	markerPrefix := opts.MarkerPrefix
 	if markerPrefix == "" {
@@ -77,12 +78,15 @@ func FrameReviewBody(opts FrameOptions) string {
 		v, omitted := *opts.Verdict, opts.Omitted
 		sorted := contract.BlockingFirst(v.Findings)
 		opts.Verdict = &v
-		render := func(drop int) string {
+		fits := func(drop int) bool {
 			v.Findings, opts.Omitted = sorted[:len(sorted)-drop], omitted+drop
-			return neutralize(renderReview(opts))
+			var b strings.Builder
+			renderFindings(&b, opts)
+			return len(neutralize(b.String())) <= maxBytes
 		}
 		// At least one finding stays, even when it must be cut.
-		excerpt = render(sort.Search(len(sorted)-1, func(drop int) bool { return len(render(drop)) <= maxBytes }))
+		fits(sort.Search(len(sorted)-1, fits))
+		excerpt = neutralize(renderReview(opts))
 	}
 	excerpt = capExcerpt(excerpt, maxBytes)
 
@@ -221,22 +225,16 @@ func sanitizeMarkerValue(s string) string {
 }
 
 func renderVerdictMarkdown(b *strings.Builder, opts FrameOptions) {
-	v, demoted := opts.Verdict, opts.Demoted
-	fmt.Fprintf(b, "**Verdict:** `%s`", v.Verdict)
-	// The notices come first, so that the size cap cannot cut them off.
-	if opts.Omitted > 0 {
-		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this text, because the review was too large.", opts.Omitted)
-	}
-	if len(demoted) > 0 {
-		fmt.Fprintf(b, "\n\n### Demoted by the stop rule\n"+
-			"Earlier heads of this pull request were rejected repeatedly. %d finding(s) below were reported as `%s` and now count as `%s`:\n",
-			len(demoted), contract.SeverityImportant, contract.SeverityOptional)
-		for _, f := range demoted {
+	v := opts.Verdict
+	renderFindings(b, opts)
+	if len(opts.Demoted) > 0 {
+		b.WriteString("\n\n### Demoted by the stop rule\n")
+		for _, f := range opts.Demoted {
 			fmt.Fprintf(b, "- `%s`: %s\n", findingLocation(f), f.Summary)
 		}
 	}
 	if v.VerdictBasis != "" {
-		b.WriteString("\n\n")
+		b.WriteString("\n\n### Basis\n")
 		b.WriteString(v.VerdictBasis)
 	}
 	if len(v.EarlierFindings) > 0 {
@@ -249,26 +247,41 @@ func renderVerdictMarkdown(b *strings.Builder, opts FrameOptions) {
 			b.WriteByte('\n')
 		}
 	}
-	if len(v.Findings) > 0 {
-		b.WriteString("\n\n### Findings\n")
-		for _, f := range v.Findings {
-			fmt.Fprintf(b, "- **%s**", f.Severity)
-			if f.Path != "" {
-				fmt.Fprintf(b, " `%s`", findingLocation(f))
-			}
-			fmt.Fprintf(b, ": %s\n", f.Summary)
-			if f.Detail != "" {
-				fmt.Fprintf(b, "  %s\n", f.Detail)
-			}
-			if f.Suggestion != "" {
-				fmt.Fprintf(b, "  Suggestion: %s\n", f.Suggestion)
-			}
-		}
-	}
 	if len(v.FilesNotReviewed) > 0 {
 		b.WriteString("\n\n### Files not reviewed\n")
 		for _, p := range v.FilesNotReviewed {
 			fmt.Fprintf(b, "- `%s`\n", p)
+		}
+	}
+}
+
+// renderFindings writes what the size cap must not hide: the decision, the
+// notices and the findings. Everything else comes after it.
+func renderFindings(b *strings.Builder, opts FrameOptions) {
+	fmt.Fprintf(b, "**Verdict:** `%s`", opts.Verdict.Verdict)
+	if opts.Omitted > 0 {
+		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this text, because the review was too large.", opts.Omitted)
+	}
+	if len(opts.Demoted) > 0 {
+		fmt.Fprintf(b, "\n\n**Demoted by the stop rule:** Earlier heads of this pull request were rejected repeatedly. "+
+			"%d finding(s) were reported as `%s` and now count as `%s`.",
+			len(opts.Demoted), contract.SeverityImportant, contract.SeverityOptional)
+	}
+	if len(opts.Verdict.Findings) == 0 {
+		return
+	}
+	b.WriteString("\n\n### Findings\n")
+	for _, f := range opts.Verdict.Findings {
+		fmt.Fprintf(b, "- **%s**", f.Severity)
+		if f.Path != "" {
+			fmt.Fprintf(b, " `%s`", findingLocation(f))
+		}
+		fmt.Fprintf(b, ": %s\n", f.Summary)
+		if f.Detail != "" {
+			fmt.Fprintf(b, "  %s\n", f.Detail)
+		}
+		if f.Suggestion != "" {
+			fmt.Fprintf(b, "  Suggestion: %s\n", f.Suggestion)
 		}
 	}
 }

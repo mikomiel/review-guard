@@ -359,6 +359,36 @@ func TestFrameLeavesOutWholeFindingsAndCountsThem(t *testing.T) {
 	}
 }
 
+func TestFrameLongTextDoesNotHideFindings(t *testing.T) {
+	long := strings.Repeat("x", MaxExcerptBytes)
+	findings := []contract.Finding{
+		{Severity: contract.SeverityOptional, Path: "a.go", Summary: "OPTIONAL_SENTINEL"},
+		{Severity: contract.SeverityBlocker, Path: "b.go", Summary: "BLOCKER_SENTINEL"},
+	}
+	demoted := make([]contract.Finding, 500)
+	for i := range demoted {
+		demoted[i] = contract.Finding{Severity: contract.SeverityImportant, Path: "c.go", Summary: strings.Repeat("y", 200)}
+	}
+	for name, opts := range map[string]FrameOptions{
+		"basis":            {Verdict: &contract.Verdict{VerdictBasis: long}},
+		"earlier findings": {Verdict: &contract.Verdict{EarlierFindings: []contract.EarlierFinding{{Summary: long}}}},
+		"demoted findings": {Verdict: &contract.Verdict{}, Demoted: demoted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts.Verdict.Verdict, opts.Verdict.Findings = contract.VerdictRequestChanges, findings
+			body := FrameReviewBody(opts)
+			for _, want := range []string{"OPTIONAL_SENTINEL", "BLOCKER_SENTINEL", truncationNotice} {
+				if !strings.Contains(body, want) {
+					t.Errorf("the body does not contain %q", want)
+				}
+			}
+			if strings.Contains(body, "Findings cut off") {
+				t.Error("the body reports missing findings, but has all of them")
+			}
+		})
+	}
+}
+
 func TestFrameRefreshBody(t *testing.T) {
 	t.Parallel()
 
