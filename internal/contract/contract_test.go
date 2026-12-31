@@ -421,7 +421,7 @@ func TestOutcomeAndOutcomeFor(t *testing.T) {
 		err  error
 		want Outcome
 	}{
-		{name: "nil both", want: OutcomeOK},
+		{name: "nil both", want: OutcomeUncertain},
 		{name: "ok result", res: &ReviewResult{OK: true}, want: OutcomeOK},
 		{name: "non-ok without code", res: &ReviewResult{OK: false}, want: OutcomeRefused},
 		{name: "non-ok invalid request", res: &ReviewResult{OK: false, RefusalCode: RefusalArgumentInvalid}, want: OutcomeInvalidRequest},

@@ -243,7 +243,10 @@ func OutcomeFor(res *ReviewResult, err error) Outcome {
 		}
 		return OutcomeUncertain
 	}
-	if res == nil || res.OK {
+	if res == nil {
+		return OutcomeUncertain
+	}
+	if res.OK {
 		return OutcomeOK
 	}
 	if res.RefusalCode != "" {

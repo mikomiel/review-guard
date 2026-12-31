@@ -27,15 +27,16 @@ var reviewedHeadLineRe = regexp.MustCompile(`(?im)^[ \t]*reviewed-head`)
 
 // FrameOptions configures FrameReviewBody.
 type FrameOptions struct {
-	Base             string
-	Head             string
-	Verdict          *contract.Verdict
-	Demoted          []contract.Finding // findings that the stop rule demoted
-	Omitted          int                // findings that were cut off before
-	ReviewerText     string
-	MarkerPrefix     string
-	BaseMarkerPrefix string
-	MaxExcerptBytes  int
+	Base                 string
+	Head                 string
+	Verdict              *contract.Verdict
+	Demoted              []contract.Finding // findings that the stop rule demoted
+	Omitted              int                // findings that were cut off before
+	ReviewerText         string
+	MarkerPrefix         string
+	BaseMarkerPrefix     string
+	MaxExcerptBytes      int
+	PreserveFindingOrder bool
 }
 
 // RefreshFrameOptions configures FrameRefreshBody.
@@ -271,7 +272,11 @@ func renderFindings(b *strings.Builder, opts FrameOptions) {
 		return
 	}
 	b.WriteString("\n\n### Findings\n")
-	for _, f := range blockingFirstOnce(opts.Verdict.Findings) {
+	findings := opts.Verdict.Findings
+	if !opts.PreserveFindingOrder {
+		findings = blockingFirstOnce(findings)
+	}
+	for _, f := range findings {
 		fmt.Fprintf(b, "- **%s**", f.Severity)
 		if f.Path != "" {
 			fmt.Fprintf(b, " `%s`", findingLocation(f))
