@@ -203,6 +203,7 @@ func TestCompareRefusals(t *testing.T) {
 	}{
 		"schema":    {change: func(r *Report) { r.Schema = "other" }, want: "schema must be"},
 		"corpus":    {change: func(r *Report) { r.CorpusSHA256 = "other" }, want: "differ in corpus_sha256"},
+		"globs":     {change: func(r *Report) { r.PrivateGlobsSHA256 = "other" }, want: "differ in private_globs_sha256"},
 		"case list": {change: func(r *Report) { slices.Reverse(r.Cases) }, want: "differ in corpus_sha256"},
 		"runs": {change: func(r *Report) {
 			r.Runs, *results(r) = 2, testReport(1, 2, func(string, int) string { return "" }).Reviewers[0].Results
