@@ -213,18 +213,7 @@ func TestWebhookSignatureBodyDedupAndAuth(t *testing.T) {
 		}
 	}
 	// Wait for worker defer to clear active tracking before post-eviction re-delivery.
-	pr1Key := prKey{repo: "example-org/example-repo", number: 1}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		ws.mu.Lock()
-		busy := len(ws.active[pr1Key]) > 0
-		ws.mu.Unlock()
-		if !busy {
-			break
-		}
-		runtime.Gosched()
-		time.Sleep(time.Millisecond)
-	}
+	waitActiveCleared(t, ws, prKey{repo: "example-org/example-repo", number: 1})
 	// deliv-1 evicted: re-delivery is accepted again.
 	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", goodSig, labeledBody); rr.Code != http.StatusAccepted {
 		t.Fatalf("post-eviction deliv-1 code = %d, want 202", rr.Code)
@@ -1145,6 +1134,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		if cancelled.Load() {
 			t.Fatal("stale lifecycle deliveries cancelled active job")
 		}
+		waitActiveCleared(t, ws, prKey{repo: "example-org/example-repo", number: 18})
 
 		// Local prState stayed open & non-draft, so a subsequent authorized command still runs.
 		cmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":18,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`)
@@ -1210,6 +1200,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		if cancelled.Load() {
 			t.Fatal("FetchPRState error cancelled active job")
 		}
+		waitActiveCleared(t, ws, prKey{repo: "example-org/example-repo", number: 19})
 
 		failFetch.Store(false)
 		rrOK := postWebhook(t, ws.Handler(), "issue_comment", "f-retry", signWebhook(secret, retryBody), retryBody)
@@ -1218,6 +1209,22 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		}
 		<-done
 	})
+}
+
+func waitActiveCleared(t *testing.T, ws *WebhookServer, key prKey) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ws.mu.Lock()
+		busy := len(ws.active[key]) > 0
+		ws.mu.Unlock()
+		if !busy {
+			return
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for active[%v] to clear", key)
 }
 
 func waitForPRLockRefs(t *testing.T, ws *WebhookServer, key prKey, want int) {
@@ -1470,17 +1477,7 @@ func TestWebhookPerPRSerialization(t *testing.T) {
 		<-done
 
 		// Wait for lk-1's worker defer to clear active tracking so retry deterministically gets 202.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			ws.mu.Lock()
-			busy := len(ws.active[key]) > 0
-			ws.mu.Unlock()
-			if !busy {
-				break
-			}
-			runtime.Gosched()
-			time.Sleep(time.Millisecond)
-		}
+		waitActiveCleared(t, ws, key)
 
 		// Retrying lk-2 must succeed because cancellation did not record lk-2 in dedup.
 		rrRetry := postWithCtx(context.Background(), ws.Handler(), "pull_request", "lk-2", body)
