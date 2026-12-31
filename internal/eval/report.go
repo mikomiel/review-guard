@@ -103,6 +103,7 @@ type Result struct {
 	Verdict      contract.VerdictDecision `json:"verdict,omitzero"`
 	RefusalCode  contract.RefusalCode     `json:"refusal_code,omitzero"`
 	Findings     int                      `json:"findings"`
+	Addons       []string                 `json:"addons,omitzero"`
 	Tier         string                   `json:"tier,omitzero"`
 	Stage        string                   `json:"stage,omitzero"`
 	ReviewerUsed string                   `json:"reviewer_used,omitzero"`

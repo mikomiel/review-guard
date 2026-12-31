@@ -423,8 +423,10 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	}
 
 	t = time.Now()
+	addons := routing.SelectAddons(e.profile, req.Repository, snap.ChangedPaths)
 	userPrompt, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
 		Profile:          e.profile,
+		Addons:           addons,
 		Repository:       req.Repository,
 		PullRequest:      req.PullRequest,
 		Base:             pr.BaseSHA,
@@ -448,7 +450,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	if err != nil {
 		return fail(err)
 	}
-	result.Prompt = e.profile.Info()
+	result.Prompt = e.profile.Info(addons...)
 
 	failRun := fail
 	uncalled := false // proven that no model was called

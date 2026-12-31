@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/snapshot"
@@ -240,12 +242,14 @@ func (f *fakeForge) PostComment(_ context.Context, req forge.PostCommentRequest)
 
 type fakeReviewer struct {
 	calls  int
+	prompt string // of the last call
 	result reviewer.Result
 	err    error
 }
 
-func (r *fakeReviewer) Review(context.Context, reviewer.Request) (reviewer.Result, error) {
+func (r *fakeReviewer) Review(_ context.Context, req reviewer.Request) (reviewer.Result, error) {
 	r.calls++
+	r.prompt = req.UserPrompt
 	return r.result, r.err
 }
 
@@ -287,6 +291,36 @@ func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
 	}
 	if ref.Code != want {
 		t.Fatalf("refusal code = %s, want %s (detail: %s)", ref.Code, want, ref.Error())
+	}
+}
+
+func TestEngineUsesMatchingAddons(t *testing.T) {
+	t.Parallel()
+	profile, err := prompt.DefaultProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.Addons = []prompt.Addon{
+		{Name: "other", Repositories: []string{"nobody/*"}, Text: "OTHER TEXT"},
+		{Name: "go", Repositories: []string{testRepo}, Paths: []string{"*.go"}, Text: "GO TEXT"},
+	}
+	rev := &fakeReviewer{result: approveResult()}
+	eng, err := New(Options{
+		Forge: newFakeForge(t), Reviewer: rev, ReviewerName: "primary",
+		LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), Profile: profile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Review(t.Context(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Prompt.Addons, []string{"go"}) {
+		t.Errorf("addons in the result = %v", res.Prompt.Addons)
+	}
+	if !strings.Contains(rev.prompt, "GO TEXT") || strings.Contains(rev.prompt, "OTHER TEXT") {
+		t.Errorf("wrong addons in the prompt:\n%s", rev.prompt)
 	}
 }
 
