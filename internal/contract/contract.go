@@ -40,6 +40,7 @@ const (
 	RefusalBaseMismatch           RefusalCode = "BASE_MISMATCH"
 	RefusalHeadMismatch           RefusalCode = "HEAD_MISMATCH"
 	RefusalHeadMoved              RefusalCode = "HEAD_MOVED"
+	RefusalMergeConflict          RefusalCode = "MERGE_CONFLICT"
 	RefusalIdentityIsAuthor       RefusalCode = "IDENTITY_IS_AUTHOR"
 	RefusalForkHead               RefusalCode = "FORK_HEAD"
 	RefusalForkReviewerRefused    RefusalCode = "FORK_REVIEWER_REFUSED"
@@ -91,6 +92,7 @@ func IsValidRefusalCode(code RefusalCode) bool {
 		RefusalBaseMismatch,
 		RefusalHeadMismatch,
 		RefusalHeadMoved,
+		RefusalMergeConflict,
 		RefusalIdentityIsAuthor,
 		RefusalForkHead,
 		RefusalForkReviewerRefused,
