@@ -1,15 +1,15 @@
 package prompt
 
 import (
-	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
-	"github.com/pelletier/go-toml/v2"
-
+	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 )
 
@@ -40,11 +40,50 @@ var DefaultProfile = sync.OnceValues(func() (Profile, error) {
 	return parseProfile(defaultProfileTOML)
 })
 
+const maxProfileBytes = 64 << 10
+
+// The name goes into results and reports.
+var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// LoadProfile reads a complete profile from path. An empty path selects the
+// built-in profile. Nothing is merged with the built-in texts.
+func LoadProfile(path string) (Profile, error) {
+	if path == "" {
+		return DefaultProfile()
+	}
+	data, err := config.ReadOperatorFile(path, maxProfileBytes)
+	if err != nil {
+		return Profile{}, contract.WrapRefusal(contract.RefusalConfigInvalid, "read prompt profile", err)
+	}
+	return parseProfile(data)
+}
+
+// Resolve returns p, or the built-in profile when p is the zero value.
+func (p Profile) Resolve() (Profile, error) {
+	if p == (Profile{}) {
+		return DefaultProfile()
+	}
+	return p, nil
+}
+
+// Digest identifies the name and texts, independent of the file layout.
+func (p Profile) Digest() string {
+	h := sha256.New()
+	for _, text := range []string{p.Name, p.Role, p.Rubric, p.Phases.Review.Procedure} {
+		// The length prefix keeps the boundaries between texts unambiguous.
+		_, _ = fmt.Fprintf(h, "%d:%s", len(text), text)
+	}
+	return fmt.Sprintf("sha256:%x", h.Sum(nil))
+}
+
+// Info is the trace of p for results and reports.
+func (p Profile) Info() *contract.PromptInfo {
+	return &contract.PromptInfo{Profile: p.Name, Digest: p.Digest()}
+}
+
 func parseProfile(data []byte) (Profile, error) {
 	var p Profile
-	dec := toml.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
+	if err := config.DecodeStrict(data, &p, "prompt profile"); err != nil {
 		return Profile{}, contract.WrapRefusal(contract.RefusalConfigInvalid, "parse prompt profile", err)
 	}
 
@@ -63,7 +102,11 @@ func parseProfile(data []byte) (Profile, error) {
 				fmt.Sprintf("prompt profile %s %v", f.key, err),
 			)
 		}
-		*f.text = strings.TrimSuffix(*f.text, "\n")
+		// The same file with Windows line endings is the same prompt.
+		*f.text = strings.TrimSuffix(strings.ReplaceAll(*f.text, "\r\n", "\n"), "\n")
+	}
+	if !profileName.MatchString(p.Name) {
+		return Profile{}, contract.NewRefusal(contract.RefusalConfigInvalid, "prompt profile name must match "+profileName.String())
 	}
 	return p, nil
 }

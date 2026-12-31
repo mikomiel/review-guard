@@ -4,6 +4,9 @@ const starterMinimalTOML = `# review-guard starter configuration (synthetic exam
 # Replace app_id, installation_id, identity, and environment variable names
 # for your deployment. Never place private keys or API tokens inline.
 
+# Own review prompt texts, relative to this file. See docs/configuration.md.
+# prompts_file = "prompts.toml"
+
 [forge.github]
 enabled = true
 app_id = 123456

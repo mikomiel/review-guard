@@ -107,7 +107,7 @@ Usage: review-guard doctor --config PATH [--probe]
 |---|---|---|
 | `schema` | `string` | Always `"review-guard.v1"`. |
 | `ok` | `bool` | `true` only when config validation succeeds, `git` is available, and `--probe` (if enabled) passes. |
-| `config_valid` | `bool` | `true` after `config.LoadFile` succeeds. |
+| `config_valid` | `bool` | `true` when the configuration and its `prompts_file` are valid. |
 | `github_enabled` | `bool` | `true` when `forge.github` is enabled and `app_id > 0`. |
 | `key_source` | `string` | `"file"`, `"env"`, `"cmd"`, or `"none"`. |
 | `key_env_set` | `bool` | Present only when `key_source == "env"`. Boolean only; never prints the key value. |
@@ -186,6 +186,8 @@ Usage: review-guard eval --corpus FILE --config FILE [options]
 | `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
 | `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
 
+The JSON report has `prompt`: `{profile, digest}`, as in the result schema below.
+
 ## `review-guard.v1` Result Schema
 
 Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
@@ -222,6 +224,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
+| `prompt` | `object` | Prompt texts used: `{profile, digest}`; `digest` is `sha256:` over the profile name and texts. Omitted when no prompt was built. |
 
 ## Content-Free `review_step` Telemetry (`stderr`)
 

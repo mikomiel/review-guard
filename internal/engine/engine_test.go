@@ -328,6 +328,9 @@ func TestEnginePostModesFramingAndTelemetry(t *testing.T) {
 			if !res.OK || res.Schema != contract.SchemaVersion || res.InterdiffStatus != string(snapshot.InterdiffEmpty) {
 				t.Fatalf("unexpected result: %+v", res)
 			}
+			if res.Prompt == nil || res.Prompt.Profile != "default" || !strings.HasPrefix(res.Prompt.Digest, "sha256:") {
+				t.Fatalf("prompt = %+v", res.Prompt)
+			}
 			if ff.postReviewCalls != tc.wantPosts || ff.postCommentCalls != tc.wantComs {
 				t.Fatalf("post counts review=%d comment=%d, want %d/%d", ff.postReviewCalls, ff.postCommentCalls, tc.wantPosts, tc.wantComs)
 			}

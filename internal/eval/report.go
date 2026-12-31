@@ -50,17 +50,18 @@ func (c *Count) add(hit bool) {
 // Report is the evaluation output. Without finding text it holds only ids,
 // names, numbers, and digests.
 type Report struct {
-	Schema       string           `json:"schema"`
-	Version      string           `json:"version"`
-	CorpusSHA256 string           `json:"corpus_sha256"`
-	Complete     bool             `json:"complete"`
-	StopReason   string           `json:"stop_reason,omitzero"`
-	LocalErr     error            `json:"-"` // cause of local_error, for stderr only
-	Cases        []string         `json:"cases"`
-	Runs         int              `json:"runs"`
-	MaxCalls     int              `json:"max_calls"`
-	ModelCalls   int64            `json:"model_calls"`
-	Reviewers    []ReviewerReport `json:"reviewers"`
+	Schema       string               `json:"schema"`
+	Version      string               `json:"version"`
+	CorpusSHA256 string               `json:"corpus_sha256"`
+	Prompt       *contract.PromptInfo `json:"prompt,omitzero"`
+	Complete     bool                 `json:"complete"`
+	StopReason   string               `json:"stop_reason,omitzero"`
+	LocalErr     error                `json:"-"` // cause of local_error, for stderr only
+	Cases        []string             `json:"cases"`
+	Runs         int                  `json:"runs"`
+	MaxCalls     int                  `json:"max_calls"`
+	ModelCalls   int64                `json:"model_calls"`
+	Reviewers    []ReviewerReport     `json:"reviewers"`
 }
 
 // ReviewerReport holds the score and every result of one reviewer.

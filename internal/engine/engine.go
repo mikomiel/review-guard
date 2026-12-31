@@ -68,6 +68,7 @@ type Options struct {
 	MaxTurns             int
 	Timeout              time.Duration
 	Effort               string
+	Profile              prompt.Profile // zero value: built-in profile
 }
 
 // RunRequest identifies one pull-request review run.
@@ -106,6 +107,7 @@ type Engine struct {
 	maxTurns             int
 	timeout              time.Duration
 	effort               string
+	profile              prompt.Profile
 }
 
 // New validates opts and returns a configured Engine.
@@ -125,7 +127,12 @@ func New(opts Options) (*Engine, error) {
 	if len(legacy) == 0 {
 		legacy = []string{verdict.DefaultLegacyMarkerPrefix}
 	}
+	profile, err := opts.Profile.Resolve()
+	if err != nil {
+		return nil, err
+	}
 	return &Engine{
+		profile:              profile,
 		forge:                opts.Forge,
 		reviewer:             opts.Reviewer,
 		reviewerName:         opts.ReviewerName,
@@ -327,6 +334,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 	t = time.Now()
 	userPrompt, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
+		Profile:          e.profile,
 		Repository:       req.Repository,
 		PullRequest:      req.PullRequest,
 		Base:             pr.BaseSHA,
@@ -350,6 +358,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	if err != nil {
 		return fail(err)
 	}
+	result.Prompt = e.profile.Info()
 
 	var parsed *contract.Verdict
 	if e.router != nil {

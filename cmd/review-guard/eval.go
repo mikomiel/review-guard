@@ -13,6 +13,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/eval"
+	"github.com/mikomiel/review-guard/internal/prompt"
 )
 
 func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -53,6 +54,10 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	profile, err := prompt.LoadProfile(cfg.PromptsFile)
+	if err != nil {
+		return fail(err)
+	}
 	corpus, digest, err := eval.LoadCorpus(*corpusPath)
 	if err != nil {
 		return fail(err)
@@ -66,7 +71,7 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Corpus: corpus, CorpusSHA256: digest,
 		Reviewers: names, Runs: *runs, Only: *only,
 		MaxCalls: *maxCalls, IncludeFindings: *includeFindings,
-		Version: buildinfo.Version(),
+		Version: buildinfo.Version(), Profile: profile,
 	})
 	if err != nil {
 		return fail(err)

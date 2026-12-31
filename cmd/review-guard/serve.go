@@ -16,6 +16,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/daemon"
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/prompt"
 )
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -56,6 +57,11 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 
 	cfg, err := config.LoadFile(*cfgPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+	profile, err := prompt.LoadProfile(cfg.PromptsFile)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitCodeFor(err)
@@ -114,7 +120,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			}, nil
 		},
 		ReviewPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
-			return executeReviewWithClient(runCtx, cfg, client, "", engine.RunRequest{
+			return executeReviewWithClient(runCtx, cfg, client, profile, "", engine.RunRequest{
 				Repository:    req.Repository,
 				PullRequest:   req.PullRequest,
 				Post:          engine.PostReview,

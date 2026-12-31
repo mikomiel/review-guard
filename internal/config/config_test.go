@@ -1027,3 +1027,31 @@ command_prefix = "/review-guard"
 		})
 	}
 }
+
+func TestPromptsFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	load := func(value string) (*Config, error) {
+		path := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(path, []byte("prompts_file = "+value+"\n"+minimalValidTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadFile(path)
+	}
+	abs := filepath.Join(t.TempDir(), "prompts.toml")
+	for value, want := range map[string]string{
+		`""`:                  "",
+		`"prompts/team.toml"`: filepath.Join(dir, "prompts", "team.toml"),
+		"'" + abs + "'":       abs,
+	} {
+		cfg, err := load(value)
+		if err != nil || cfg.PromptsFile != want {
+			t.Errorf("prompts_file = %s: got %+v, %v; want %q", value, cfg, err, want)
+		}
+	}
+	for _, value := range []string{`"../team.toml"`, `"a/../team.toml"`, `"a\u0000b"`, `" team.toml"`, `"team.toml "`} {
+		_, err := load(value)
+		assertRefusal(t, err, contract.RefusalConfigInvalid)
+	}
+}

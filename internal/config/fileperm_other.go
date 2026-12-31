@@ -11,3 +11,7 @@ import "os"
 func validatePrivateFilePlatform(string, os.FileInfo) error {
 	return nil
 }
+
+func validateOperatorFilePlatform(string, os.FileInfo) error {
+	return nil
+}
