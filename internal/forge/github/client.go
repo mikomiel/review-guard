@@ -287,7 +287,7 @@ func (c *Client) InstallationToken(ctx context.Context, perms map[string]string)
 		return "", contract.NewRefusal(contract.RefusalAppTokenInvalid, "invalid JSON in installation token response")
 	}
 	if resp.Token != "" {
-		c.redactor.add(resp.Token)
+		c.redactor.addEphemeral(resp.Token)
 	}
 	if strings.TrimSpace(resp.Token) == "" {
 		return "", contract.NewRefusal(contract.RefusalAppTokenInvalid, "installation token response missing token")
@@ -336,7 +336,7 @@ func (c *Client) ensureApp(ctx context.Context) (string, map[string]string, erro
 	if err != nil {
 		return "", nil, err
 	}
-	c.redactor.add(jwt)
+	c.redactor.addEphemeral(jwt)
 
 	endpoint := c.apiBaseURL + "/app"
 	req, err := c.newRequest(ctx, http.MethodGet, endpoint, nil, jwt, "application/vnd.github+json")
@@ -396,7 +396,7 @@ func (c *Client) mintAppJWT(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.redactor.add(jwt)
+	c.redactor.addEphemeral(jwt)
 	return jwt, nil
 }
 

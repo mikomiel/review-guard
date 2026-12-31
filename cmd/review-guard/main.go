@@ -76,6 +76,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runDoctor(ctx, rest[1:], stdout, stderr)
 	case "init-app":
 		return runInitApp(ctx, rest[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(ctx, rest[1:], stdout, stderr)
 	case "review":
 		return runReview(ctx, rest[1:], stdout, stderr)
 	case "verify":
@@ -107,6 +109,7 @@ func writeUsage(w io.Writer) error {
 			"  config init    Write a starter TOML configuration\n"+
 			"  doctor         Validate configuration, local git, and optional forge probe\n"+
 			"  init-app       Generate a least-privilege GitHub App Manifest\n"+
+			"  mcp            Run the stdio MCP server\n"+
 			"  review         Run an exact-head pull request review\n"+
 			"  verify         Verify forge identity, pull request SHAs, and compare diff\n"+
 			"  version        Print version information as JSON\n\n"+

@@ -12,6 +12,7 @@ const (
 	maxErrorSnippetBytes = 512
 	minLiteralSecretLen  = 8
 	minPEMLineSecretLen  = 24
+	maxEphemeralSecrets  = 64
 )
 
 var (
@@ -25,15 +26,22 @@ var (
 )
 
 // redactor strips registered secrets, common credential patterns, ANSI escape
-// sequences, and control characters from error strings.
+// sequences, and control characters from error strings. Permanent secrets
+// (such as private keys) are retained for the client's lifetime; ephemeral
+// secrets (such as rotated JWTs and installation tokens) are bounded FIFO.
 type redactor struct {
-	mu      sync.RWMutex
-	secrets []string
-	seen    map[string]struct{}
+	mu             sync.RWMutex
+	permanent      map[string]struct{}
+	ephemeral      map[string]struct{}
+	ephemeralQueue []string
+	secrets        []string
 }
 
 func newRedactor() *redactor {
-	return &redactor{seen: make(map[string]struct{})}
+	return &redactor{
+		permanent: make(map[string]struct{}),
+		ephemeral: make(map[string]struct{}),
+	}
 }
 
 func (r *redactor) add(secret string) {
@@ -52,26 +60,91 @@ func (r *redactor) add(secret string) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	added := false
+	changed := false
 	for _, c := range candidates {
 		if len(c) < minLiteralSecretLen {
 			continue
 		}
-		if _, exists := r.seen[c]; exists {
+		if _, exists := r.permanent[c]; exists {
 			continue
 		}
-		r.seen[c] = struct{}{}
-		r.secrets = append(r.secrets, c)
-		added = true
+		r.permanent[c] = struct{}{}
+		if _, inEph := r.ephemeral[c]; inEph {
+			delete(r.ephemeral, c)
+			r.removeFromQueueLocked(c)
+		}
+		changed = true
 	}
-	if added {
-		slices.SortFunc(r.secrets, func(a, b string) int {
-			if len(a) != len(b) {
-				return len(b) - len(a)
-			}
-			return strings.Compare(a, b)
-		})
+	if changed {
+		r.rebuildSecretsLocked()
 	}
+}
+
+func (r *redactor) addEphemeral(secret string) {
+	if secret == "" {
+		return
+	}
+	candidates := []string{secret, strings.TrimSpace(secret)}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, c := range candidates {
+		if len(c) < minLiteralSecretLen {
+			continue
+		}
+		if _, isPerm := r.permanent[c]; isPerm {
+			continue
+		}
+		if _, isEph := r.ephemeral[c]; isEph {
+			continue
+		}
+		r.ephemeral[c] = struct{}{}
+		r.ephemeralQueue = append(r.ephemeralQueue, c)
+		for len(r.ephemeralQueue) > maxEphemeralSecrets {
+			oldest := r.ephemeralQueue[0]
+			copy(r.ephemeralQueue, r.ephemeralQueue[1:])
+			r.ephemeralQueue[len(r.ephemeralQueue)-1] = ""
+			r.ephemeralQueue = r.ephemeralQueue[:len(r.ephemeralQueue)-1]
+			delete(r.ephemeral, oldest)
+		}
+		changed = true
+	}
+	if changed {
+		r.rebuildSecretsLocked()
+	}
+}
+
+func (r *redactor) removeFromQueueLocked(target string) {
+	dst := 0
+	for _, item := range r.ephemeralQueue {
+		if item == target {
+			continue
+		}
+		r.ephemeralQueue[dst] = item
+		dst++
+	}
+	for i := dst; i < len(r.ephemeralQueue); i++ {
+		r.ephemeralQueue[i] = ""
+	}
+	r.ephemeralQueue = r.ephemeralQueue[:dst]
+}
+
+func (r *redactor) rebuildSecretsLocked() {
+	combined := make([]string, 0, len(r.permanent)+len(r.ephemeral))
+	for s := range r.permanent {
+		combined = append(combined, s)
+	}
+	for s := range r.ephemeral {
+		combined = append(combined, s)
+	}
+	slices.SortFunc(combined, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	r.secrets = combined
 }
 
 func (r *redactor) sanitize(s string) string {
@@ -83,7 +156,7 @@ func (r *redactor) sanitize(s string) string {
 	out = ansiOtherRegex.ReplaceAllString(out, "")
 
 	r.mu.RLock()
-	secrets := slices.Clone(r.secrets)
+	secrets := r.secrets
 	r.mu.RUnlock()
 
 	for _, sec := range secrets {

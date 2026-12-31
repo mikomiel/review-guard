@@ -1,0 +1,374 @@
+name: review-guard
+description: Download, verify, and run review-guard for exact-head pull request review evidence.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  version:
+    description: Released review-guard version (MAJOR.MINOR.PATCH, without leading v).
+    required: true
+  config:
+    description: Path to the strict review-guard TOML configuration file.
+    required: true
+  repository:
+    description: Target repository in OWNER/NAME form.
+    required: true
+  pull-request:
+    description: Positive integer pull request number.
+    required: true
+  post:
+    description: "Post mode: none, comment, or review."
+    required: false
+    default: "none"
+  reviewer:
+    description: Optional configured reviewer name override.
+    required: false
+    default: ""
+  expected-base:
+    description: Optional expected 40-character hex base commit SHA.
+    required: false
+    default: ""
+  expected-head:
+    description: Optional expected 40-character hex head commit SHA.
+    required: false
+    default: ""
+  since-head:
+    description: Optional prior reviewed 40-character hex head commit SHA for interdiff.
+    required: false
+    default: ""
+  focus:
+    description: Optional narrow focus note (at most 2,000 bytes).
+    required: false
+    default: ""
+  no-clean-refresh:
+    description: Set to "true" to disable the zero-LLM clean-refresh approval shortcut.
+    required: false
+    default: "false"
+  allow-existing-review:
+    description: Set to "true" to exit 0 (keeping exit-code=2 and refusal-code=REVIEW_EXISTS outputs) when the exact head already has a review.
+    required: false
+    default: "false"
+  github-app-private-key:
+    description: Optional GitHub App PEM private key passed via masked GITHUB_APP_PRIVATE_KEY env var.
+    required: false
+    default: ""
+  reviewer-api-key:
+    description: Optional reviewer LLM API key passed via masked environment variable.
+    required: false
+    default: ""
+  reviewer-api-key-env:
+    description: Optional environment variable name for reviewer-api-key (default REVIEWER_API_KEY).
+    required: false
+    default: ""
+
+outputs:
+  result:
+    description: Deterministic review-guard.v1 JSON output from review-guard review.
+    value: ${{ steps.run.outputs.result }}
+  exit-code:
+    description: Exit code returned by review-guard review (0, 1, or 2).
+    value: ${{ steps.run.outputs.exit-code }}
+  ok:
+    description: '"true" if the review succeeded, otherwise "false".'
+    value: ${{ steps.run.outputs.ok }}
+  refusal-code:
+    description: Structured RefusalCode when ok is "false".
+    value: ${{ steps.run.outputs.refusal-code }}
+  verdict:
+    description: Structured verdict decision when present.
+    value: ${{ steps.run.outputs.verdict }}
+
+runs:
+  using: composite
+  steps:
+    - id: validate
+      name: Validate inputs and resolve target platform
+      shell: bash
+      env:
+        RG_VERSION: ${{ inputs.version }}
+        RG_CONFIG: ${{ inputs.config }}
+        RG_REPOSITORY: ${{ inputs.repository }}
+        RG_PULL_REQUEST: ${{ inputs.pull-request }}
+        RG_POST: ${{ inputs.post }}
+        RG_REVIEWER: ${{ inputs.reviewer }}
+        RG_EXPECTED_BASE: ${{ inputs.expected-base }}
+        RG_EXPECTED_HEAD: ${{ inputs.expected-head }}
+        RG_SINCE_HEAD: ${{ inputs.since-head }}
+        RG_FOCUS: ${{ inputs.focus }}
+        RG_NO_CLEAN_REFRESH: ${{ inputs.no-clean-refresh }}
+        RG_ALLOW_EXISTING_REVIEW: ${{ inputs.allow-existing-review }}
+        RG_API_KEY_ENV: ${{ inputs.reviewer-api-key-env }}
+        RG_RUNNER_OS: ${{ runner.os }}
+        RG_RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        fail() {
+          printf 'review-guard action: %s\n' "$1" >&2
+          exit 2
+        }
+
+        if [[ ! "$RG_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+          fail "version must be MAJOR.MINOR.PATCH without leading v"
+        fi
+        if [[ -z "$RG_CONFIG" || "$RG_CONFIG" == -* || "$RG_CONFIG" == *$'\n'* || "$RG_CONFIG" == *$'\r'* ]]; then
+          fail "config must be a non-empty path without leading dash or newlines"
+        fi
+        if [[ ! "$RG_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]]; then
+          fail "repository must be in OWNER/NAME form"
+        fi
+        repo_owner="${RG_REPOSITORY%%/*}"
+        repo_name="${RG_REPOSITORY#*/}"
+        if [[ "$repo_owner" == "." || "$repo_owner" == ".." || "$repo_name" == "." || "$repo_name" == ".." ]]; then
+          fail "repository segments must not be . or .."
+        fi
+        if [[ ! "$RG_PULL_REQUEST" =~ ^[1-9][0-9]*$ ]]; then
+          fail "pull-request must be a positive integer"
+        fi
+        case "$RG_POST" in
+          none|comment|review) ;;
+          *) fail "post must be none, comment, or review" ;;
+        esac
+        if [[ -n "$RG_REVIEWER" && ! "$RG_REVIEWER" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; then
+          fail "reviewer must match ^[a-z0-9][a-z0-9_-]{0,63}$"
+        fi
+        for pair in "expected-base:$RG_EXPECTED_BASE" "expected-head:$RG_EXPECTED_HEAD" "since-head:$RG_SINCE_HEAD"; do
+          key="${pair%%:*}"
+          val="${pair#*:}"
+          if [[ -n "$val" && ! "$val" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            fail "$key must be a 40-character hex commit SHA"
+          fi
+        done
+        focus_bytes=$(LC_ALL=C printf '%s' "$RG_FOCUS" | wc -c | tr -d '[:space:]')
+        if (( focus_bytes > 2000 )); then
+          fail "focus exceeds 2000 bytes"
+        fi
+        case "$RG_NO_CLEAN_REFRESH" in
+          true|false) ;;
+          *) fail "no-clean-refresh must be true or false" ;;
+        esac
+        case "$RG_ALLOW_EXISTING_REVIEW" in
+          true|false) ;;
+          *) fail "allow-existing-review must be true or false" ;;
+        esac
+        if [[ -n "$RG_API_KEY_ENV" ]]; then
+          if [[ ! "$RG_API_KEY_ENV" =~ ^[A-Z][A-Z0-9_]{0,127}$ ]]; then
+            fail "reviewer-api-key-env must match ^[A-Z][A-Z0-9_]{0,127}$"
+          fi
+          case "$RG_API_KEY_ENV" in
+            PATH|HOME|TMPDIR|TEMP|TMP|IFS|ENV|SHELL|BASH_*|LD_*|DYLD_*|GIT_*|GITHUB_*|RUNNER_*|ACTIONS_*|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|PYTHON*)
+              fail "reviewer-api-key-env cannot override reserved variable name"
+              ;;
+          esac
+        fi
+
+        case "$RG_RUNNER_OS" in
+          Linux)   goos="linux"; ext="" ;;
+          macOS)   goos="darwin"; ext="" ;;
+          Windows) goos="windows"; ext=".exe" ;;
+          *) fail "unsupported runner OS: $RG_RUNNER_OS" ;;
+        esac
+        case "$RG_RUNNER_ARCH" in
+          X64)   goarch="amd64" ;;
+          ARM64) goarch="arm64" ;;
+          *) fail "unsupported runner architecture: $RG_RUNNER_ARCH" ;;
+        esac
+        if [[ "$goos" == "windows" && "$goarch" != "amd64" ]]; then
+          fail "windows archive is published only for amd64"
+        fi
+
+        dir_name="review-guard_${RG_VERSION}_${goos}_${goarch}"
+        archive="${dir_name}.tar.gz"
+        {
+          printf 'goos=%s\n' "$goos"
+          printf 'goarch=%s\n' "$goarch"
+          printf 'ext=%s\n' "$ext"
+          printf 'dir-name=%s\n' "$dir_name"
+          printf 'archive=%s\n' "$archive"
+        } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+
+    - id: install
+      name: Download, verify checksum & attestation, and extract review-guard
+      shell: bash
+      env:
+        RG_VERSION: ${{ inputs.version }}
+        RG_DIR_NAME: ${{ steps.validate.outputs.dir-name }}
+        RG_ARCHIVE: ${{ steps.validate.outputs.archive }}
+        RG_EXT: ${{ steps.validate.outputs.ext }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        stage=$(mktemp -d "${RUNNER_TEMP}/review-guard.XXXXXX")
+        cleanup_stage() {
+          local rc=$?
+          if (( rc != 0 )); then
+            rm -rf "$stage"
+          fi
+        }
+        trap cleanup_stage EXIT
+        base_url="https://github.com/mikomiel/review-guard/releases/download/v${RG_VERSION}"
+
+        curl --fail --silent --show-error --location \
+          --proto '=https' --tlsv1.2 --max-redirs 3 \
+          --output "${stage}/${RG_ARCHIVE}" \
+          "${base_url}/${RG_ARCHIVE}"
+        curl --fail --silent --show-error --location \
+          --proto '=https' --tlsv1.2 --max-redirs 3 \
+          --output "${stage}/SHA256SUMS" \
+          "${base_url}/SHA256SUMS"
+
+        # Verify exact single SHA256SUMS entry for the downloaded archive.
+        (
+          cd "$stage"
+          matches=$(awk -v target="$RG_ARCHIVE" '$2 == target || $2 == "*" target { print }' SHA256SUMS)
+          count=$(printf '%s\n' "$matches" | awk 'NF { c++ } END { print c+0 }')
+          if (( count != 1 )); then
+            printf 'review-guard action: expected exactly 1 SHA256SUMS entry for %s, got %d\n' "$RG_ARCHIVE" "$count" >&2
+            exit 2
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s\n' "$matches" | sha256sum --check --strict
+          else
+            printf '%s\n' "$matches" | shasum -a 256 --check --strict
+          fi
+        )
+
+        # Mandatory GitHub artifact provenance verification bound to the requested tag.
+        gh attestation verify "${stage}/${RG_ARCHIVE}" \
+          --repo mikomiel/review-guard \
+          --source-ref "refs/tags/v${RG_VERSION}"
+
+        tar -xzf "${stage}/${RG_ARCHIVE}" -C "$stage"
+        bin="${stage}/${RG_DIR_NAME}/review-guard${RG_EXT}"
+        if [[ -L "$bin" || ! -f "$bin" ]]; then
+          printf 'review-guard action: extracted binary missing or symlink: %s\n' "$bin" >&2
+          exit 2
+        fi
+        chmod 0755 "$bin" 2>/dev/null || true
+
+        ver_out=$("$bin" --version)
+        py="python3"
+        command -v python3 >/dev/null 2>&1 || py="python"
+        "$py" -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["name"] == "review-guard" and d["version"] == sys.argv[2], d' "$ver_out" "$RG_VERSION"
+        printf 'bin=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+
+    - id: run
+      name: Run review-guard review
+      shell: bash
+      env:
+        RG_BIN: ${{ steps.install.outputs.bin }}
+        RG_CONFIG: ${{ inputs.config }}
+        RG_REPOSITORY: ${{ inputs.repository }}
+        RG_PULL_REQUEST: ${{ inputs.pull-request }}
+        RG_POST: ${{ inputs.post }}
+        RG_REVIEWER: ${{ inputs.reviewer }}
+        RG_EXPECTED_BASE: ${{ inputs.expected-base }}
+        RG_EXPECTED_HEAD: ${{ inputs.expected-head }}
+        RG_SINCE_HEAD: ${{ inputs.since-head }}
+        RG_FOCUS: ${{ inputs.focus }}
+        RG_NO_CLEAN_REFRESH: ${{ inputs.no-clean-refresh }}
+        RG_ALLOW_EXISTING_REVIEW: ${{ inputs.allow-existing-review }}
+        RG_APP_KEY: ${{ inputs.github-app-private-key }}
+        RG_API_KEY: ${{ inputs.reviewer-api-key }}
+        RG_API_KEY_ENV: ${{ inputs.reviewer-api-key-env }}
+      run: |
+        set -euo pipefail
+        if [[ ! -f "$RG_CONFIG" || -L "$RG_CONFIG" ]]; then
+          printf 'review-guard action: config file missing or symlink: %s\n' "$RG_CONFIG" >&2
+          exit 2
+        fi
+
+        args=(
+          review
+          --config "$RG_CONFIG"
+          --repository "$RG_REPOSITORY"
+          --pull-request "$RG_PULL_REQUEST"
+          --post "$RG_POST"
+        )
+        [[ -n "$RG_REVIEWER" ]] && args+=(--reviewer "$RG_REVIEWER")
+        [[ -n "$RG_EXPECTED_BASE" ]] && args+=(--expected-base "$RG_EXPECTED_BASE")
+        [[ -n "$RG_EXPECTED_HEAD" ]] && args+=(--expected-head "$RG_EXPECTED_HEAD")
+        [[ -n "$RG_SINCE_HEAD" ]] && args+=(--since-head "$RG_SINCE_HEAD")
+        [[ -n "$RG_FOCUS" ]] && args+=(--focus "$RG_FOCUS")
+        [[ "$RG_NO_CLEAN_REFRESH" == "true" ]] && args+=(--no-clean-refresh)
+
+        if [[ -n "$RG_APP_KEY" ]]; then
+          export GITHUB_APP_PRIVATE_KEY="$RG_APP_KEY"
+        fi
+        target_api_env="${RG_API_KEY_ENV:-REVIEWER_API_KEY}"
+        if [[ -n "$RG_API_KEY" ]]; then
+          export "${target_api_env}=${RG_API_KEY}"
+        fi
+        unset RG_APP_KEY RG_API_KEY
+
+        out_file=$(mktemp "${RUNNER_TEMP}/review-guard-out.XXXXXX")
+        err_file=$(mktemp "${RUNNER_TEMP}/review-guard-err.XXXXXX")
+        trap 'rm -f "$out_file" "$err_file"' EXIT
+
+        set +e
+        "$RG_BIN" "${args[@]}" >"$out_file" 2>"$err_file"
+        rc=$?
+        set -e
+
+        py="python3"
+        command -v python3 >/dev/null 2>&1 || py="python"
+        "$py" -I - "$out_file" "$err_file" "$rc" "$GITHUB_OUTPUT" "$RG_ALLOW_EXISTING_REVIEW" <<'PY'
+        import json, re, secrets, sys
+
+        out_path, err_path, rc_str, gh_out, allow_existing = sys.argv[1:6]
+        rc = int(rc_str)
+        with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read().strip()
+        with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+            err_text = fh.read().strip()
+
+        ok = "false"
+        refusal = ""
+        verdict = ""
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = {}
+            if isinstance(data, dict):
+                ok = "true" if data.get("ok") is True else "false"
+                refusal = str(data.get("refusal_code") or "")
+                v = data.get("verdict")
+                if isinstance(v, dict):
+                    verdict = str(v.get("verdict") or "")
+
+        def write_kv(f, k, val):
+            val = val.replace("\r", " ").replace("\n", " ")
+            f.write(f"{k}={val}\n")
+
+        with open(gh_out, "a", encoding="utf-8") as f:
+            write_kv(f, "exit-code", str(rc))
+            write_kv(f, "ok", ok)
+            write_kv(f, "refusal-code", refusal)
+            write_kv(f, "verdict", verdict)
+            write_kv(f, "result", raw)
+
+        def safe_token(val):
+            return val if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", val) else ""
+
+        parts = [f"review-guard: ok={ok} exit_code={rc}"]
+        sv = safe_token(verdict)
+        if sv:
+            parts.append(f"verdict={sv}")
+        sr = safe_token(refusal)
+        if sr:
+            parts.append(f"refusal_code={sr}")
+        print(" ".join(parts))
+
+        if err_text:
+            tok = secrets.token_hex(16)
+            while tok in err_text:
+                tok = secrets.token_hex(16)
+            print(f"::stop-commands::{tok}")
+            print(err_text)
+            print(f"::{tok}::")
+
+        if allow_existing == "true" and rc == 2 and ok == "false" and refusal == "REVIEW_EXISTS":
+            raise SystemExit(0)
+        raise SystemExit(rc)
+        PY

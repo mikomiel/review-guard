@@ -14,6 +14,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/reviewer/cli"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 	"github.com/mikomiel/review-guard/internal/routing"
 )
@@ -122,6 +123,32 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		return result, contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
 	}
 
+	var maxDiffBytes int64
+	if cfg.Policy.MaxDiffBytes != nil {
+		maxDiffBytes = *cfg.Policy.MaxDiffBytes
+	}
+
+	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
+	if err != nil {
+		return result, err
+	}
+	return executeReviewWithClient(ctx, cfg, client, requestedReviewer, req, stderr)
+}
+
+func executeReviewWithClient(
+	ctx context.Context,
+	cfg *config.Config,
+	client *github.Client,
+	requestedReviewer string,
+	req engine.RunRequest,
+	stderr io.Writer,
+) (*contract.ReviewResult, error) {
+	result := &contract.ReviewResult{
+		Schema:      contract.SchemaVersion,
+		Repository:  req.Repository,
+		PullRequest: req.PullRequest,
+	}
+
 	overrideName := strings.TrimSpace(requestedReviewer)
 	if overrideName != "" {
 		if _, ok := cfg.Reviewers[overrideName]; !ok {
@@ -139,20 +166,20 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		if !ok {
 			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
 		}
-		if revCfg.Kind != "direct" {
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not yet supported", name, revCfg.Kind))
+		switch revCfg.Kind {
+		case "direct":
+			return direct.New(revCfg, direct.Options{})
+		case "pi", "vibe", "claude", "codex", "command":
+			return cli.New(revCfg, cli.Options{})
+		default:
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
 		}
-		return direct.New(revCfg, direct.Options{})
 	}
 	router, err := routing.NewRouter(cfg, factory)
 	if err != nil {
 		return result, err
 	}
 
-	client, err := github.NewClient(ghCfg, github.WithMaxDiffBytes(maxDiffBytes))
-	if err != nil {
-		return result, err
-	}
 	eng, err := engine.New(engine.Options{
 		Forge:                client,
 		Router:               router,

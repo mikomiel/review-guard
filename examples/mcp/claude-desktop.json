@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "review-guard": {
+      "command": "review-guard",
+      "args": [
+        "mcp",
+        "--config",
+        "/path/to/review-guard.toml"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "<set-via-environment>"
+      }
+    }
+  }
+}
