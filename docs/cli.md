@@ -186,6 +186,8 @@ Usage: review-guard eval --corpus FILE --config FILE [options]
 | `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
 | `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
 
+The JSON report has `prompt`: `{profile, digest}`, as in the result schema below.
+
 ## `review-guard.v1` Result Schema
 
 Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
@@ -222,6 +224,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
+| `prompt` | `object` | Prompt texts used: `{profile, digest}`; `digest` is `sha256:` over the profile name and texts. Omitted when no prompt was built. |
 
 ## Content-Free `review_step` Telemetry (`stderr`)
 

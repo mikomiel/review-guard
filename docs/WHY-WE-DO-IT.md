@@ -120,6 +120,15 @@ not delete an entry when a decision changes: say what replaced it and why.
   a private code base (see the entry about good changes).
 - **Revisit when:** a setting has one right value for everybody; then remove it.
 
+### An own prompt file is complete and traced by its texts
+
+- **Status:** in force.
+- **Why:** with a merge, nobody can see which text is in use. An own file
+  therefore holds every text. Results carry a digest of the texts, not of the
+  file bytes, so a new comment or key order does not look like a new prompt.
+- **Evidence:** design choice; no measurement.
+- **Revisit when:** profiles get so large that copies drift apart.
+
 ### External classifiers advise or raise a tier
 
 - **Status:** planned.

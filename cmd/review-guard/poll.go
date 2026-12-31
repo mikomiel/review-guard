@@ -13,6 +13,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/daemon"
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/prompt"
 )
 
 func runPoll(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -52,6 +53,11 @@ func runPoll(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitCodeFor(err)
 	}
+	profile, err := prompt.LoadProfile(cfg.PromptsFile)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
 	ghCfg := cfg.Forge.GitHub
 	if (ghCfg.Enabled != nil && !*ghCfg.Enabled) || ghCfg.AppID <= 0 {
 		err := contract.NewRefusal(contract.RefusalAppConfigMissing, "forge.github is not enabled in configuration")
@@ -70,13 +76,14 @@ func runPoll(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return contract.ExitCodeFor(err)
 	}
 
-	return executePollWithClient(ctx, cfg, client, *once, *dryRun, stdout, stderr)
+	return executePollWithClient(ctx, cfg, client, profile, *once, *dryRun, stdout, stderr)
 }
 
 func executePollWithClient(
 	ctx context.Context,
 	cfg *config.Config,
 	client *github.Client,
+	profile prompt.Profile,
 	once bool,
 	dryRun bool,
 	stdout, stderr io.Writer,
@@ -91,7 +98,7 @@ func executePollWithClient(
 		Source:   client,
 		DryRun:   dryRun,
 		ReviewPR: func(runCtx context.Context, pr github.PolledPullRequest) (*contract.ReviewResult, error) {
-			return executeReviewWithClient(runCtx, cfg, client, "", engine.RunRequest{
+			return executeReviewWithClient(runCtx, cfg, client, profile, "", engine.RunRequest{
 				Repository:   pr.Repository,
 				PullRequest:  pr.Number,
 				Post:         engine.PostReview,

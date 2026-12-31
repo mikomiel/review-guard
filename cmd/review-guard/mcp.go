@@ -21,6 +21,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/forge/github"
 	"github.com/mikomiel/review-guard/internal/gitproof"
 	"github.com/mikomiel/review-guard/internal/mcpserver"
+	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
@@ -55,6 +56,11 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg, err := config.LoadFile(*cfgPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return contract.ExitCodeFor(err)
+	}
+	profile, err := prompt.LoadProfile(cfg.PromptsFile)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 		return contract.ExitCodeFor(err)
@@ -111,7 +117,7 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Focus:          req.Focus,
 				NoCleanRefresh: req.NoCleanRefresh,
 			}
-			return executeReviewWithClient(callCtx, cfg, client, req.Reviewer, engReq, stderr)
+			return executeReviewWithClient(callCtx, cfg, client, profile, req.Reviewer, engReq, stderr)
 		},
 		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
 			return executeStatusWithClient(callCtx, client, req)

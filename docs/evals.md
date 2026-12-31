@@ -114,7 +114,8 @@ corpus. It holds no code and no finding text. `--include-findings` adds the
 finding text, which can quote private code.
 
 Compare two reports only when `corpus_sha256`, `cases`, and `runs` are equal and
-`complete` is `true` in both. `corpus_sha256` is the digest of the corpus
+`complete` is `true` in both. `prompt.digest` tells you whether both used the
+same prompt texts. `corpus_sha256` is the digest of the corpus
 content without whitespace and key order, so it differs from the digest of the
 file.
 

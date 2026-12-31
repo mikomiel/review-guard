@@ -12,6 +12,27 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 )
 
+func TestReadOperatorFileUnixPermissions(t *testing.T) {
+	t.Parallel()
+
+	for mode, ok := range map[os.FileMode]bool{0o600: true, 0o644: true, 0o664: false, 0o646: false} {
+		path := filepath.Join(t.TempDir(), "prompts.toml")
+		if err := os.WriteFile(path, []byte("synthetic"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadOperatorFile(path, 64)
+		if ok && err != nil {
+			t.Errorf("ReadOperatorFile(%04o) error = %v", mode, err)
+		}
+		if !ok {
+			assertRefusal(t, err, contract.RefusalConfigInvalid)
+		}
+	}
+}
+
 func TestValidatePrivateFileUnixPermissions(t *testing.T) {
 	t.Parallel()
 

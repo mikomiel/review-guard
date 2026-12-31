@@ -2,6 +2,8 @@ package prompt
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,6 +31,7 @@ procedure = "p"
 		{name: "unknown top-level key", old: `name = "n"`, new: "name = \"n\"\nextra = \"x\""},
 		{name: "unknown phase", old: `procedure = "p"`, new: "procedure = \"p\"\n[phases.other]\nprocedure = \"p\""},
 		{name: "missing name", old: `name = "n"`, new: ""},
+		{name: "name with a space", old: `name = "n"`, new: `name = "my team"`},
 		{name: "empty role", old: `role = "r"`, new: `role = ""`},
 		{name: "whitespace rubric", old: `rubric = "b"`, new: `rubric = " \n\t"`},
 		{name: "missing procedure", old: `procedure = "p"`, new: ""},
@@ -46,5 +49,114 @@ procedure = "p"
 				t.Fatalf("parseProfile error = %v, want CONFIG_INVALID", err)
 			}
 		})
+	}
+}
+
+const testProfile = `name = "team"
+role = "r"
+rubric = "b"
+[phases.review]
+procedure = "p"
+`
+
+func TestLoadProfile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := write("good.toml", testProfile)
+	link := filepath.Join(dir, "link.toml")
+	if err := os.Symlink(good, link); err != nil {
+		t.Logf("no symlink support: %v", err)
+		link = dir
+	}
+
+	if p, err := LoadProfile(good); err != nil || p.Name != "team" {
+		t.Fatalf("LoadProfile(good) = %+v, %v", p, err)
+	}
+	if p, err := LoadProfile(""); err != nil || p.Name != "default" {
+		t.Fatalf("LoadProfile(\"\") = %+v, %v", p, err)
+	}
+
+	for name, path := range map[string]string{
+		"missing file":  filepath.Join(dir, "missing.toml"),
+		"directory":     dir,
+		"symlink":       link,
+		"too large":     write("large.toml", testProfile+"#"+strings.Repeat("x", 64<<10)),
+		"unknown key":   write("unknown.toml", "extra = 1\n"+testProfile),
+		"colliding key": write("collide.toml", "Role = \"other\"\n"+testProfile),
+		"missing text":  write("partial.toml", strings.Replace(testProfile, `rubric = "b"`, "", 1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := LoadProfile(path)
+			ref, ok := errors.AsType[*contract.RefusalError](err)
+			if !ok || ref.Code != contract.RefusalConfigInvalid {
+				t.Fatalf("LoadProfile error = %v, want CONFIG_INVALID", err)
+			}
+		})
+	}
+}
+
+func TestProfileDigest(t *testing.T) {
+	t.Parallel()
+
+	digest := func(text string) string {
+		p, err := parseProfile([]byte(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Digest()
+	}
+	base := digest(testProfile)
+	if !strings.HasPrefix(base, "sha256:") || len(base) != len("sha256:")+64 {
+		t.Fatalf("digest = %q", base)
+	}
+	reordered := "# comment\nrubric = 'b'\nrole = 'r'\n\nname = 'team'\n[phases.review]\nprocedure = 'p'\n"
+	if got := digest(reordered); got != base {
+		t.Errorf("comments and key order changed the digest: %s != %s", got, base)
+	}
+	lines := "name = \"team\"\nrole = \"r\"\nrubric = \"\"\"\none\ntwo\n\"\"\"\n[phases.review]\nprocedure = \"p\"\n"
+	if digest(strings.ReplaceAll(lines, "\n", "\r\n")) != digest(lines) {
+		t.Error("Windows line endings changed the digest")
+	}
+	for _, change := range [][2]string{{`"team"`, `"teams"`}, {`"r"`, `"s"`}, {`"b"`, `"c"`}, {`"p"`, `"q"`}} {
+		if digest(strings.Replace(testProfile, change[0], change[1], 1)) == base {
+			t.Errorf("change %v kept the digest", change)
+		}
+	}
+	a := Profile{Role: "ab", Rubric: "c"}
+	b := Profile{Role: "a", Rubric: "bc"}
+	if a.Digest() == b.Digest() {
+		t.Error("moving a letter between texts kept the digest")
+	}
+}
+
+func TestBuildReviewPromptCustomProfile(t *testing.T) {
+	t.Parallel()
+
+	def, err := DefaultProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := Profile{Name: "team", Role: "CUSTOM ROLE", Rubric: "CUSTOM RUBRIC", Phases: Phases{Review: ReviewPhase{Procedure: "CUSTOM PROCEDURE"}}}
+	build := func(p Profile) string {
+		got, err := BuildReviewPrompt(ReviewPromptOptions{Profile: p, Title: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fenceNonce.ReplaceAllString(got, "${1}NONCE>>>")
+	}
+	// Only the three texts differ: notice, fences and output format stay.
+	want := strings.NewReplacer(def.Role, custom.Role, def.Rubric, custom.Rubric,
+		def.Phases.Review.Procedure, custom.Phases.Review.Procedure).Replace(build(Profile{}))
+	if got := build(custom); got != want {
+		t.Fatalf("custom prompt:\n%s", got)
 	}
 }
