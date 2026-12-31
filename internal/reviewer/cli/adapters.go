@@ -190,10 +190,11 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 
 	parsed, verr := verdict.ParseAndValidate([]byte(streamRes.finalText))
 	if verr != nil {
+		refused := reviewer.Result{Usage: streamRes.usage} // it was paid for too
 		if ref, ok := errors.AsType[*contract.RefusalError](verr); ok {
-			return reviewer.Result{}, contract.NewRefusal(ref.Code, redactText(ref.Detail, spec.secrets))
+			return refused, contract.NewRefusal(ref.Code, redactText(ref.Detail, spec.secrets))
 		}
-		return reviewer.Result{}, contract.NewRefusal(contract.RefusalVerdictInvalid, redactText(verr.Error(), spec.secrets))
+		return refused, contract.NewRefusal(contract.RefusalVerdictInvalid, redactText(verr.Error(), spec.secrets))
 	}
 
 	v := *parsed

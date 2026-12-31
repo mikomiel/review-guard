@@ -331,11 +331,6 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	out.Stage1Model = s1.model
 	out.Stage1Verdict = string(s1.verdict.Verdict)
 
-	if s1.verdict.Verdict == contract.VerdictIncomplete {
-		out.Verdict = nil
-		return out, contract.NewRefusal(contract.RefusalVerdictIncomplete, "stage 1 reviewer returned REVIEW_INCOMPLETE")
-	}
-
 	if len(stage2Raw) == 0 {
 		return out, nil
 	}
@@ -414,6 +409,8 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 	var lastErr error
 
 	for i, name := range chain {
+		// Only the usage of an earlier incomplete answer is kept.
+		cr.verdict, cr.rawOutput, cr.filesRead, cr.reviewerUsed, cr.model = nil, "", nil, "", ""
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < r.fallbackMargin {
 			return cr, contract.NewRefusal(contract.RefusalReviewerTimeout, fmt.Sprintf("insufficient budget remaining for fallback reviewer %q", name))
@@ -444,20 +441,23 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 				IdleTimeout:          r.idleTimeout,
 				StepTimeout:          effStep,
 			})
+			cr.usage = addUsage(cr.usage, res.Usage)
 		}
 
 		if err == nil {
-			parsed, verr := validateOutputVerdict(res)
+			var parsed *contract.Verdict
+			parsed, err = validateOutputVerdict(res)
+			if err == nil && parsed.Verdict == contract.VerdictIncomplete {
+				parsed, err = nil, contract.NewRefusal(contract.RefusalVerdictIncomplete, "reviewer returned REVIEW_INCOMPLETE")
+			}
 			cr.reviewerUsed = name
 			cr.model = res.Model
 			cr.rawOutput = res.RawOutput
-			cr.usage = res.Usage
 			cr.filesRead = slices.Clone(res.FilesRead)
 			cr.verdict = parsed
-			if verr != nil {
-				return cr, verr
+			if err == nil {
+				return cr, nil
 			}
-			return cr, nil
 		}
 
 		lastErr = err
@@ -475,7 +475,10 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			Detail:   capUTF8(err.Error(), maxFallbackDetailByte),
 		})
 
-		if !contract.IsRetryableReviewerRefusal(code) {
+		// An incomplete answer decides nothing and names no blocking finding, so the
+		// next reviewer can decide. Every other bad verdict stops the chain: it can
+		// be a rejection that nobody can read, and an approval must not hide it.
+		if !contract.IsRetryableReviewerRefusal(code) && code != contract.RefusalVerdictIncomplete {
 			return cr, err
 		}
 	}
@@ -531,20 +534,24 @@ func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {
 	out.FilesRead = s2.filesRead
 	out.ReviewerUsed = s2.reviewerUsed
 	out.ReviewerModel = s2.model
-	out.Usage = contract.Usage{
-		InputTokens:      s1Usage.InputTokens + s2.usage.InputTokens,
-		OutputTokens:     s1Usage.OutputTokens + s2.usage.OutputTokens,
-		CacheReadTokens:  s1Usage.CacheReadTokens + s2.usage.CacheReadTokens,
-		CacheWriteTokens: s1Usage.CacheWriteTokens + s2.usage.CacheWriteTokens,
-		ToolCalls:        s1Usage.ToolCalls + s2.usage.ToolCalls,
-		LatencyMS:        s1Usage.LatencyMS + s2.usage.LatencyMS,
-	}
+	out.Usage = addUsage(s1Usage, s2.usage)
 	if out.PrimaryReviewer == "" && s2.primaryReviewer != "" {
 		out.PrimaryReviewer = s2.primaryReviewer
 		out.PrimaryRefusal = s2.primaryRefusal
 	}
 	if len(s2.attempts) > 0 {
 		out.FallbackAttempts = append(out.FallbackAttempts, s2.attempts...)
+	}
+}
+
+func addUsage(a, b contract.Usage) contract.Usage {
+	return contract.Usage{
+		InputTokens:      a.InputTokens + b.InputTokens,
+		OutputTokens:     a.OutputTokens + b.OutputTokens,
+		CacheReadTokens:  a.CacheReadTokens + b.CacheReadTokens,
+		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
+		ToolCalls:        a.ToolCalls + b.ToolCalls,
+		LatencyMS:        a.LatencyMS + b.LatencyMS,
 	}
 }
 
