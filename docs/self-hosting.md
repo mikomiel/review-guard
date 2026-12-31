@@ -1,0 +1,108 @@
+# Self-Hosting Guide
+
+`review-guard` supports two self-hosted GitHub automation modes: an HTTP
+webhook server (`review-guard serve`) and a label poller (`review-guard poll`).
+Both reuse one shared GitHub client, emit content-free JSON logs on `stderr`,
+and leave merge decisions to your forge gate (such as `merge-guard`).
+
+## Choosing `serve` vs `poll`
+
+| Mode | Best fit | Notes |
+| --- | --- | --- |
+| `review-guard serve` | Low-latency event-driven reviews | Listens on `GET /healthz` and `POST /webhook` behind a TLS-terminating reverse proxy. Supports `pull_request` and optional `issue_comment` commands. |
+| `review-guard poll` | Hosts without inbound HTTPS | Runs batched variable-bound GraphQL polling (max `25` repos). Use `--once` with a systemd timer or run continuously without `--once`. |
+
+## `[triggers]` configuration
+
+Defaults and bounds enforced by `internal/config`:
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `repositories` | required | Allowlist of `OWNER/NAME` repos (max `25`). Empty fails closed in `serve` and `poll`. |
+| `label` | `""` | Label triggering reviews on `pull_request` `labeled` events and polling. |
+| `allowed_requesters` | `[]` | Required actor allowlist; empty fails closed (`403` on webhooks). |
+| `allow_drafts` | `false` | Skip draft PRs unless `true`. |
+| `auto_refresh_approved` | `false` | Attempt zero-LLM clean-refresh approval before running a reviewer. |
+| `remove_label_on_post` | `false` | Remove the trigger label after a posted review succeeds (`issues: write`). |
+| `max_reviews_per_pass` | `5` | Poller cap per pass (positive integer). |
+| `max_retries_per_head` | `2` | In-memory poller retry cap per head SHA (positive integer; resets on `--once` ticks). |
+| `poll_interval_seconds` | `60` | Continuous poller interval (positive integer). |
+| `listen_addr` | `"127.0.0.1:8080"` | Bind address (`host:port`, port `1..65535`; CLI `--listen` also allows `:0`). |
+| `max_concurrent` | `2` | Concurrent webhook review workers (`1..64`). |
+| `webhook_max_body_bytes` | `1048576` (`1 MiB`) | Pre-auth body cap (`1024..10485760` bytes). |
+| `dedup_max_entries` | `4096` | Bounded FIFO delivery-ID cache (`64..100000`). |
+| `command_prefix` | `""` | Optional first-line `issue_comment` prefix (max `64` chars). |
+| `webhook_secret_env` | — | Exactly one secret source required (`serve`). Env var name. |
+| `webhook_secret_file` | — | Absolute non-symlink `0600` file owned by the service UID on Unix. |
+
+## GitHub App webhook setup
+
+1. Terminate TLS at a reverse proxy (Caddy, nginx, or Traefik) forwarding to
+   loopback `127.0.0.1:8080`. Do not expose `review-guard serve` directly to
+   the internet without TLS.
+2. Configure the GitHub App webhook URL (for example
+   `https://example.test/webhook`), content type `application/json`, and a
+   strong random webhook secret stored in `webhook_secret_env` or
+   `webhook_secret_file`.
+3. Subscribe to `pull_request` (and `issue_comment` only if `command_prefix`
+   is set). Every delivery must carry a valid lowercase hex
+   `X-Hub-Signature-256` HMAC-SHA256 signature.
+
+## Health checks and graceful drain
+
+- **`GET /healthz`:** returns `200 OK` while accepting deliveries and flips to
+  `503 Service Unavailable` once shutdown begins.
+- **Graceful shutdown:** on `SIGINT` or `SIGTERM`, `serve` stops accepting new
+  deliveries, closes the worker queue safely, and waits up to `30s`
+  (`ShutdownTimeout`) for in-flight reviews to finish before returning exit `0`.
+  Keep container `stop_grace_period` and systemd `TimeoutStopSec` at `35s`.
+
+## Docker Compose
+
+Use [`examples/docker-compose.yml`](../examples/docker-compose.yml). The image
+runs as non-root `65532:65532` with a read-only root filesystem, `64m`
+`noexec,nosuid` `/tmp` tmpfs, all Linux capabilities dropped, and no shell.
+Ensure any mounted `private_key_file` or `webhook_secret_file` is owned by UID
+`65532` with mode `0600` on Unix.
+
+```sh
+docker compose -f examples/docker-compose.yml up -d
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Verify the published GHCR image before deploying:
+
+```sh
+gh attestation verify oci://ghcr.io/mikomiel/review-guard:X.Y.Z \
+  --repo mikomiel/review-guard
+```
+
+## systemd
+
+- **Webhook server:** install
+  [`examples/systemd/review-guard-webhook.service`](../examples/systemd/review-guard-webhook.service)
+  with a dedicated `review-guard` user, `/etc/review-guard/env`, and `0600`
+  credential files under `/etc/review-guard/`.
+- **Poller:** install
+  [`examples/systemd/review-guard-poll.service`](../examples/systemd/review-guard-poll.service)
+  and [`examples/systemd/review-guard-poll.timer`](../examples/systemd/review-guard-poll.timer).
+  Switch from `DynamicUser=yes` to a dedicated `User=review-guard` (and
+  `PrivateTmp=false` or a shared lock root) if you need shared host-local
+  `flock` locks or `0600` key-file reads.
+
+## Security invariants
+
+- **Pre-auth guards:** `POST /webhook` enforces `503 shutting_down`, then the
+  body-size cap (`413`), then constant-time `X-Hub-Signature-256` verification
+  (`401`) before reading delivery headers, parsing JSON, or touching the dedup
+  cache.
+- **Fail-closed allowlists:** empty `repositories` refuses at `serve` startup
+  (`CONFIG_INVALID`); unconfigured repositories return
+  `200 {"status":"ignored","reason":"repository not configured"}`; empty or
+  unauthorized `allowed_requesters` returns `403`. `issue_comment` triggers
+  never trust comment text for commit SHAs or refs.
+- **Per-PR serialization:** `synchronize` cancels stale queued/active jobs for
+  older heads; `closed` cancels in-flight work even when worker slots are full;
+  duplicate deliveries are rejected via the bounded FIFO cache.
+- **Content-free logs:** `stderr` emits structured JSON events without secrets,
+  signatures, diffs, PR titles/bodies, or comment text.

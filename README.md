@@ -80,6 +80,7 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - [Quick start](docs/quick-start.md) — fresh-user flow from build to first exact-head review.
 - [GitHub App setup](docs/github-app-setup.md) — least-privilege manifest, tokens, keys, and `--probe`.
 - [Configuration reference](docs/configuration.md) — strict TOML schema, defaults, and planned sections.
+- [Self-hosting](docs/self-hosting.md) — webhook server (`serve`), poller (`poll`), Compose, and systemd.
 - [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
 - [Evaluation](docs/evals.md) - test reviewers, models, and stages on your own cases.
 - [Architecture](docs/architecture.md) — 10-step exact-head lifecycle, confinement, framing, and locking.
