@@ -112,6 +112,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: mikomiel/review-guard
+          # job.workflow_sha is the native GitHub Actions job-context SHA of the
+          # called reusable workflow (distinct from the caller's commit SHA).
           ref: ${{ job.workflow_sha }}
           path: .review-guard-action
           persist-credentials: false
