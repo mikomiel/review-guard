@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/mikomiel/review-guard/internal/contract"
 )
@@ -33,11 +34,29 @@ type PullRequest struct {
 	IsFork           bool   `json:"is_fork"`
 	State            string `json:"state"`
 	Draft            bool   `json:"draft"`
+	Mergeable        *bool  `json:"mergeable,omitzero"`
+	MergeableState   string `json:"mergeable_state,omitzero"`
 	Title            string `json:"title,omitzero"`
 	Body             string `json:"body,omitzero"`
 	HTMLURL          string `json:"html_url,omitzero"`
 	CreatedAt        string `json:"created_at,omitzero"`
 	UpdatedAt        string `json:"updated_at,omitzero"`
+}
+
+// HasMergeConflict reports whether the pull request has a known merge conflict.
+func (p *PullRequest) HasMergeConflict() bool {
+	if p == nil {
+		return false
+	}
+	return (p.Mergeable != nil && !*p.Mergeable) || strings.EqualFold(strings.TrimSpace(p.MergeableState), "dirty")
+}
+
+// MergeabilityUnknown reports whether forge mergeability computation is still pending.
+func (p *PullRequest) MergeabilityUnknown() bool {
+	if p == nil {
+		return false
+	}
+	return p.Mergeable == nil && strings.EqualFold(strings.TrimSpace(p.MergeableState), "unknown")
 }
 
 // ReviewRecord captures a single pull-request review with raw timestamps so
