@@ -5,6 +5,7 @@ package prereview
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,10 +18,7 @@ import (
 )
 
 // DefaultMaxDiffBytes bounds unified diff output (2 MiB).
-const (
-	DefaultMaxDiffBytes int64 = 2 << 20
-	maxMetaBytes        int64 = 256 << 10
-)
+const DefaultMaxDiffBytes, maxMetaBytes int64 = 2 << 20, 256 << 10
 
 var allowedEnvKeys = map[string]bool{"PATH": true, "HOME": true, "TMPDIR": true, "TMP": true, "TEMP": true, "SYSTEMROOT": true, "WINDIR": true, "LANG": true, "LC_ALL": true}
 
@@ -77,10 +75,18 @@ func hasBadTokenChars(s string) bool {
 	return false
 }
 
+func isGitExit(err error, codes ...int) bool {
+	if _, isRefusal := errors.AsType[*contract.RefusalError](err); isRefusal {
+		return false
+	}
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	return ok && slices.Contains(codes, exitErr.ExitCode())
+}
+
 func runROGit(ctx context.Context, dir string, limit int64, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull, "-c", "diff.external=", "-c", "core.pager=cat", "-c", "core.sshCommand=false", "-c", "protocol.allow=never"}, args...)...)
 	cmd.Dir, cmd.Stdin, cmd.Stderr = dir, nil, io.Discard
 	cmd.Env = append(minimalEnv(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=")
 	configureProc(cmd)
@@ -94,18 +100,43 @@ func runROGit(ctx context.Context, dir string, limit int64, args ...string) ([]b
 		return out.buf.Bytes(), nil
 	case ctx.Err() != nil:
 		return nil, contract.WrapRefusal(contract.RefusalCancelled, "git inspection cancelled", ctx.Err())
+	case runCtx.Err() != nil:
+		return nil, contract.WrapRefusal(contract.RefusalCancelled, "git command timed out", runCtx.Err())
 	}
 	return nil, err
 }
 
-func splitSortedLines(raw []byte) (out []string) {
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		if s := strings.TrimSuffix(line, "\r"); s != "" {
-			out = append(out, s)
+func splitSortedNUL(raw []byte) (out []string) {
+	for part := range strings.SplitSeq(string(raw), "\x00") {
+		if part != "" {
+			out = append(out, part)
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+func neutralizeGitArgs(ctx context.Context, root string) ([]string, error) {
+	emptyRaw, err := runROGit(ctx, root, maxMetaBytes, "hash-object", "-t", "tree", os.DevNull)
+	if err != nil {
+		return nil, err
+	}
+	safe := []string{"--attr-source=" + strings.TrimSpace(string(emptyRaw))}
+	cfgRaw, err := runROGit(ctx, root, maxMetaBytes, "config", "--includes", "--null", "--name-only", "--get-regexp", `^(filter|diff)\..*\.(clean|smudge|process|required|command|textconv)$`)
+	if err != nil && !isGitExit(err, 1) {
+		return nil, err
+	}
+	for _, k := range splitSortedNUL(cfgRaw) {
+		if lower := strings.ToLower(k); strings.HasSuffix(lower, ".required") {
+			safe = append(safe, "-c", k+"=false")
+		} else {
+			safe = append(safe, "-c", k+"=")
+			if idx := strings.LastIndexByte(k, '.'); strings.HasPrefix(lower, "filter.") && idx > 0 {
+				safe = append(safe, "-c", k[:idx]+".required=false")
+			}
+		}
+	}
+	return safe, nil
 }
 
 // InspectWorktree gathers diff, stat, changed, and untracked paths without
@@ -129,12 +160,19 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 		maxDiff = DefaultMaxDiffBytes
 	}
 	topRaw, err := runROGit(ctx, opts.Dir, maxMetaBytes, "rev-parse", "--show-toplevel")
-	if err != nil {
+	if isGitExit(err, 128) {
 		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "directory is not inside a git worktree")
+	} else if err != nil {
+		return nil, err
 	}
 	rep := &WorktreeReport{RepoRoot: strings.TrimSpace(string(topRaw)), BaseRef: opts.BaseRef}
-	headRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", "HEAD")
-	rep.UnbornHead, rep.HeadSHA = err != nil, strings.TrimSpace(string(headRaw))
+	if headRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", "HEAD"); isGitExit(err, 1, 128) {
+		rep.UnbornHead = true
+	} else if err != nil {
+		return nil, err
+	} else {
+		rep.HeadSHA = strings.TrimSpace(string(headRaw))
+	}
 	targets := [][]string{{"HEAD"}}
 	switch {
 	case rep.UnbornHead && opts.BaseRef != "":
@@ -142,20 +180,28 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 	case rep.UnbornHead:
 		targets = [][]string{{"--cached"}, nil}
 	case opts.BaseRef != "":
-		if _, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", opts.BaseRef+"^{commit}"); err != nil {
+		if _, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "rev-parse", "--verify", "-q", opts.BaseRef+"^{commit}"); isGitExit(err, 1, 128) {
 			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "base_ref does not resolve to a commit")
+		} else if err != nil {
+			return nil, err
 		}
 		mbRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "merge-base", opts.BaseRef, "HEAD")
-		if err != nil {
+		if isGitExit(err, 1, 128) {
 			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "cannot compute merge-base for base_ref")
+		} else if err != nil {
+			return nil, err
 		}
 		targets = [][]string{{strings.TrimSpace(string(mbRaw))}}
+	}
+	safeArgs, err := neutralizeGitArgs(ctx, rep.RepoRoot)
+	if err != nil {
+		return nil, err
 	}
 	var outs [3][]byte
 	for _, extra := range targets {
 		lims := [3]int64{maxDiff - int64(len(outs[0])), maxMetaBytes, maxMetaBytes}
-		for i, flag := range [][]string{nil, {"--stat"}, {"--name-only"}} {
-			args := append(append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, flag...), extra...)
+		for i, flag := range [][]string{nil, {"--stat"}, {"--name-only", "-z"}} {
+			args := append(slices.Clone(safeArgs), append(append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, flag...), extra...)...)
 			b, err := runROGit(ctx, rep.RepoRoot, lims[i], args...)
 			if err != nil {
 				return nil, err
@@ -163,11 +209,11 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 			outs[i] = append(outs[i], b...)
 		}
 	}
-	untrackedRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, "ls-files", "--others", "--exclude-standard")
+	untrackedRaw, err := runROGit(ctx, rep.RepoRoot, maxMetaBytes, append(slices.Clone(safeArgs), "ls-files", "-z", "--others", "--exclude-standard")...)
 	if err != nil {
 		return nil, err
 	}
 	rep.DiffText, rep.DiffBytes, rep.DiffStat = string(outs[0]), int64(len(outs[0])), strings.TrimSpace(string(outs[1]))
-	rep.ChangedPaths, rep.UntrackedPaths = splitSortedLines(outs[2]), splitSortedLines(untrackedRaw)
+	rep.ChangedPaths, rep.UntrackedPaths = splitSortedNUL(outs[2]), splitSortedNUL(untrackedRaw)
 	return rep, nil
 }

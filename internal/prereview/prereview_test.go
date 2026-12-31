@@ -89,6 +89,40 @@ func TestInspectWorktree(t *testing.T) {
 	}
 	_, err = InspectWorktree(context.Background(), InspectOptions{Dir: unborn, BaseRef: "main"})
 	requireRefusal(t, err, contract.RefusalArgumentInvalid)
+
+	qdir, qName, uName := t.TempDir(), "caf\u00e9 \"q\".txt", "sub/untracked \"u\".txt"
+	gitRaw(t, qdir, "init", "--quiet", "--initial-branch=main")
+	writeF(t, qdir, qName, "v1\n")
+	gitRaw(t, qdir, "add", qName)
+	gitRaw(t, qdir, "commit", "--quiet", "-m", "q")
+	writeF(t, qdir, qName, "v2\n")
+	_ = os.MkdirAll(filepath.Join(qdir, "sub"), 0o755)
+	writeF(t, qdir, uName, "new\n")
+	if qrep, err := InspectWorktree(context.Background(), InspectOptions{Dir: qdir}); err != nil || !slices.Equal(qrep.ChangedPaths, []string{qName}) || !slices.Equal(qrep.UntrackedPaths, []string{uName}) {
+		t.Fatalf("quoted paths: rep=%+v err=%v", qrep, err)
+	}
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	_, err = InspectWorktree(cCtx, InspectOptions{Dir: dir})
+	requireRefusal(t, err, contract.RefusalCancelled)
+	if runtime.GOOS != "windows" {
+		fdir, marker := t.TempDir(), filepath.Join(t.TempDir(), "ran")
+		gitRaw(t, fdir, "init", "--quiet", "--initial-branch=main")
+		writeF(t, fdir, ".gitattributes", "*.txt filter=evil\n")
+		writeF(t, fdir, ".git/info/attributes", "*.txt filter=evil\n")
+		writeF(t, fdir, "f.txt", "one\n")
+		gitRaw(t, fdir, "add", ".gitattributes", "f.txt")
+		gitRaw(t, fdir, "commit", "--quiet", "-m", "init")
+		gitRaw(t, fdir, "config", "filter.evil.clean", "sh -c 'touch "+marker+"; cat'")
+		gitRaw(t, fdir, "config", "filter.evil.required", "true")
+		writeF(t, fdir, "f.txt", "two\n")
+		if frep, err := InspectWorktree(context.Background(), InspectOptions{Dir: fdir}); err != nil || !strings.Contains(frep.DiffText, "+two") {
+			t.Fatalf("filter test: rep=%+v err=%v", frep, err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("evil filter executed (stat err=%v)", err)
+		}
+	}
 }
 
 func TestRunSecretScan(t *testing.T) {
@@ -98,6 +132,10 @@ func TestRunSecretScan(t *testing.T) {
 	}
 	if _, err := RunSecretScan(context.Background(), SecretScanOptions{Dir: dir, Command: []string{"bad cmd"}}); err == nil {
 		t.Fatal("expected invalid executable refusal")
+	}
+	res, err := RunSecretScan(context.Background(), SecretScanOptions{Dir: dir, Command: []string{filepath.Join(dir, "missing-bin")}})
+	if requireRefusal(t, err, contract.RefusalArgumentInvalid); res == nil || res.Ran {
+		t.Fatalf("missing exe: res=%+v err=%v", res, err)
 	}
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture tests require Unix /bin/sh")
@@ -112,4 +150,8 @@ func TestRunSecretScan(t *testing.T) {
 	if res, err := RunSecretScan(context.Background(), SecretScanOptions{Dir: dir, Command: []string{"/bin/sh", "-c", "sleep 5"}, Timeout: 50 * time.Millisecond}); err != nil || !res.Ran || res.Passed || !res.TimedOut {
 		t.Fatalf("timeout scan: res=%+v err=%v", res, err)
 	}
+	pCtx, pCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer pCancel()
+	_, err = RunSecretScan(pCtx, SecretScanOptions{Dir: dir, Command: []string{"/bin/sh", "-c", "sleep 5"}, Timeout: 5 * time.Second})
+	requireRefusal(t, err, contract.RefusalCancelled)
 }

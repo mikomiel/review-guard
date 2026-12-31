@@ -55,13 +55,13 @@ func RunSecretScan(ctx context.Context, opts SecretScanOptions) (*SecretScanResu
 	switch {
 	case err == nil:
 		return &SecretScanResult{Ran: true, Passed: true, Summary: "secret scan passed"}, nil
-	case errors.Is(scanCtx.Err(), context.DeadlineExceeded):
-		return &SecretScanResult{Ran: true, TimedOut: true, ExitCode: -1, Summary: "secret scan timed out"}, nil
 	case ctx.Err() != nil:
 		return nil, contract.WrapRefusal(contract.RefusalCancelled, "secret scan cancelled", ctx.Err())
+	case errors.Is(scanCtx.Err(), context.DeadlineExceeded):
+		return &SecretScanResult{Ran: true, TimedOut: true, ExitCode: -1, Summary: "secret scan timed out"}, nil
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return &SecretScanResult{Ran: true, ExitCode: exitErr.ExitCode(), Summary: fmt.Sprintf("secret scan failed with exit code %d", exitErr.ExitCode())}, nil
 	}
-	return &SecretScanResult{Ran: true, ExitCode: -1, Summary: "secret scan failed to start"}, nil
+	return &SecretScanResult{Ran: false, Passed: false, ExitCode: -1, Summary: "secret scan failed to start"}, contract.NewRefusal(contract.RefusalArgumentInvalid, "secret scan executable failed to start")
 }
