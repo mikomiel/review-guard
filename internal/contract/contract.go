@@ -5,6 +5,7 @@ package contract
 import (
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -302,6 +303,15 @@ type Verdict struct {
 	Findings         []Finding        `json:"findings,omitzero"`
 	FilesNotReviewed []string         `json:"files_not_reviewed,omitzero"`
 	FilesRead        []FileRead       `json:"files_read,omitzero"`
+}
+
+// BlockingFirst returns a copy with the BLOCKER and IMPORTANT findings before
+// the others. The order is otherwise kept.
+func BlockingFirst(findings []Finding) []Finding {
+	blocking := func(f Finding) bool { return f.Severity == SeverityBlocker || f.Severity == SeverityImportant }
+	return append(
+		slices.DeleteFunc(slices.Clone(findings), func(f Finding) bool { return !blocking(f) }),
+		slices.DeleteFunc(slices.Clone(findings), blocking)...)
 }
 
 // Usage captures token, tool-call, and latency metrics for a review run.

@@ -2,7 +2,6 @@ package receipt
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 
 	"github.com/mikomiel/review-guard/internal/contract"
@@ -140,11 +139,7 @@ func (a *Attempt) Complete(result *contract.ReviewResult) error {
 	next := a.next(StateCompleted)
 	next.Result, next.FindingsStatus, next.FindingsTotal = &res, FindingsComplete, len(v.Findings)
 	if keep < len(v.Findings) {
-		blocking := func(f contract.Finding) bool {
-			return f.Severity == contract.SeverityBlocker || f.Severity == contract.SeverityImportant
-		}
-		sorted := slices.DeleteFunc(slices.Clone(v.Findings), func(f contract.Finding) bool { return !blocking(f) })
-		sorted = append(sorted, slices.DeleteFunc(slices.Clone(v.Findings), blocking)...)
+		sorted := contract.BlockingFirst(v.Findings)
 		if keep, err = boundedFindings(sorted); err != nil {
 			return err
 		}

@@ -190,7 +190,7 @@ Skipped when `--post none`. Otherwise frames the body using `verdict.FrameReview
 Reviewed-Head: <head-sha>
 ```
 
-Before capping at `60,000` bytes (UTF-8 rune-safe boundary), line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
+When the text is larger than `60,000` bytes, whole findings are left out, blocking ones last, and the text gives their number. Only a text that is still too large is cut at a UTF-8 boundary. Before that, line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
 
 #### Posting Lock
 

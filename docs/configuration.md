@@ -200,8 +200,9 @@ not posted twice. A receipt holds the review result, findings included.
   request got HTTP `401`, `402`, `403`, or `429`. If any reviewer of the
   chain did run, or there is no such proof, the attempt counts.
 - A receipt keeps at most 500 findings or 512 KiB of findings, blocking ones
-  first. A larger review is posted as it is stored: the text says how many
-  findings were cut off, and the result has `findings_omitted`.
+  first. For a larger review the result has `findings_omitted`. The posted text
+  holds at most 60,000 bytes. It leaves out whole findings, blocking ones last,
+  and says how many findings are missing in total.
 - Each run with a receipt removes, at its end, every document in the directory
   that nobody wrote for 30 days, together with its lock file. This includes
   damaged documents and the rejection streaks of the stop rule. A lock file

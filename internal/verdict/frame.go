@@ -3,6 +3,7 @@ package verdict
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -30,7 +31,7 @@ type FrameOptions struct {
 	Head             string
 	Verdict          *contract.Verdict
 	Demoted          []contract.Finding // findings that the stop rule demoted
-	Omitted          int                // findings that were cut off for storage
+	Omitted          int                // findings that were cut off before
 	ReviewerText     string
 	MarkerPrefix     string
 	BaseMarkerPrefix string
@@ -52,7 +53,8 @@ type RefreshFrameOptions struct {
 
 // FrameReviewBody renders a Markdown review body with Line 1 head marker,
 // Line 2 base marker, neutralized and UTF-8-safely capped reviewer output,
-// and an authoritative final Reviewed-Head line.
+// and an authoritative final Reviewed-Head line. When not all findings fit, whole
+// findings are left out, the blocking ones last, and the body gives their number.
 func FrameReviewBody(opts FrameOptions) string {
 	markerPrefix := opts.MarkerPrefix
 	if markerPrefix == "" {
@@ -70,18 +72,19 @@ func FrameReviewBody(opts FrameOptions) string {
 	head := sanitizeMarkerValue(opts.Head)
 	base := sanitizeMarkerValue(opts.Base)
 
-	var content strings.Builder
-	if opts.Verdict != nil {
-		renderVerdictMarkdown(&content, opts)
-	}
-	if opts.ReviewerText != "" {
-		if content.Len() > 0 {
-			content.WriteString("\n\n")
+	excerpt := neutralize(renderReview(opts))
+	if len(excerpt) > maxBytes && opts.Verdict != nil && len(opts.Verdict.Findings) > 0 {
+		v, omitted := *opts.Verdict, opts.Omitted
+		sorted := contract.BlockingFirst(v.Findings)
+		opts.Verdict = &v
+		render := func(drop int) string {
+			v.Findings, opts.Omitted = sorted[:len(sorted)-drop], omitted+drop
+			return neutralize(renderReview(opts))
 		}
-		content.WriteString(opts.ReviewerText)
+		// At least one finding stays, even when it must be cut.
+		excerpt = render(sort.Search(len(sorted)-1, func(drop int) bool { return len(render(drop)) <= maxBytes }))
 	}
-
-	excerpt := neutralizeAndCap(content.String(), maxBytes)
+	excerpt = capExcerpt(excerpt, maxBytes)
 
 	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
 }
@@ -122,9 +125,23 @@ func FrameRefreshBody(opts RefreshFrameOptions) string {
 		content.WriteString(opts.Note)
 	}
 
-	excerpt := neutralizeAndCap(content.String(), maxBytes)
+	excerpt := capExcerpt(neutralize(content.String()), maxBytes)
 
 	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
+}
+
+func renderReview(opts FrameOptions) string {
+	var content strings.Builder
+	if opts.Verdict != nil {
+		renderVerdictMarkdown(&content, opts)
+	}
+	if opts.ReviewerText != "" {
+		if content.Len() > 0 {
+			content.WriteString("\n\n")
+		}
+		content.WriteString(opts.ReviewerText)
+	}
+	return content.String()
 }
 
 func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) string {
@@ -145,17 +162,19 @@ func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) str
 	return b.String()
 }
 
-func neutralizeAndCap(raw string, maxBytes int) string {
-	normalized := normalizeLineEndings(raw)
-	// Prefix every line matching (?im)^[ \t]*reviewed-head BEFORE truncation.
-	neutralized := reviewedHeadLineRe.ReplaceAllStringFunc(normalized, func(m string) string {
+// neutralize prefixes every line matching (?im)^[ \t]*reviewed-head. It must run
+// before capExcerpt.
+func neutralize(raw string) string {
+	return reviewedHeadLineRe.ReplaceAllStringFunc(normalizeLineEndings(raw), func(m string) string {
 		return reviewerOutputPrefix + m
 	})
-	if len(neutralized) <= maxBytes {
-		return neutralized
+}
+
+func capExcerpt(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	capped := truncateUTF8(neutralized, maxBytes)
-	return capped + truncationNotice
+	return truncateUTF8(s, maxBytes) + truncationNotice
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -206,7 +225,7 @@ func renderVerdictMarkdown(b *strings.Builder, opts FrameOptions) {
 	fmt.Fprintf(b, "**Verdict:** `%s`", v.Verdict)
 	// The notices come first, so that the size cap cannot cut them off.
 	if opts.Omitted > 0 {
-		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this review, because it was too large to store.", opts.Omitted)
+		fmt.Fprintf(b, "\n\n**Findings cut off:** %d more finding(s) are not in this text, because the review was too large.", opts.Omitted)
 	}
 	if len(demoted) > 0 {
 		fmt.Fprintf(b, "\n\n### Demoted by the stop rule\n"+
