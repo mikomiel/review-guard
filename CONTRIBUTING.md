@@ -8,7 +8,7 @@ a volunteer project; review may take time and there is no guaranteed deadline.
 
 ## Local checks
 
-Use Go 1.27.5, Python 3.11+, and
+Use Go 1.27.5, Python 3.13+, and
 [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
 Use a C compiler when running Go's race detector locally (CI always runs
 `-race`).
@@ -86,6 +86,10 @@ Gandalf App (`ecomwizards-gandalf[bot]`, ID `351676210`). A human approval does
 not substitute for the App approval, and a historical green status cannot
 authorize a merge. If `main` moves, update your branch and obtain a fresh
 approval.
+
+After each merge, `merge-guard-advance.yml` updates one approved pull request of
+this repository that is behind `main`, so that its checks run again. It never
+merges.
 
 Only paths explicitly listed in `.github/merge-guard.toml` (`ordinary`) are
 eligible for automatic merge:

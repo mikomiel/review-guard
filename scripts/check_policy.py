@@ -112,6 +112,15 @@ assert 'workflows: ["merge-guard review"]' in merger and "types: [completed]" in
 assert "  schedule:" in merger and "ref: ${{ github.event.repository.default_branch }}" in merger
 assert merger.count("persist-credentials: false") == 1 and "mode: merge" in merger
 
+advance = (workflows / "merge-guard-advance.yml").read_text()
+assert rules.advance_enabled and rules.advance_include_sensitive
+assert 'workflows: ["merge-guard merge"]' in advance and "types: [completed]" in advance
+assert "pull_request" not in advance and "ref: ${{ github.event.repository.default_branch }}" in advance
+assert advance.count("persist-credentials: false") == 1 and "mode: advance" in advance
+# The key is in an environment that only `main` can use; the token of the job only reads.
+assert "      name: merge-guard-advance\n" in advance
+assert "permissions:\n  contents: read\n\n" in advance and advance.count("permissions:") == 1
+
 revision = re.compile(r"mikomiel/merge-guard(?:/(?:actions|\.github/workflows)/[\w.-]+)?@(\S+)")
 engine_head = Path(".policy-engine/.git/HEAD").read_text().strip()
 assert re.fullmatch(r"[0-9a-f]{40}", engine_head), engine_head
@@ -121,6 +130,7 @@ expected_merge_guard_workflows = {
     "release.yml",
     rules.review_workflow,
     rules.merge_workflow,
+    "merge-guard-advance.yml",
     "fork-scan.yml",
 }
 actual_merge_guard_workflows = set()

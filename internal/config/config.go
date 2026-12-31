@@ -107,15 +107,22 @@ func (g GitHubConfig) isEnabled() bool {
 
 // ForgejoConfig configures Forgejo authentication and endpoint settings.
 type ForgejoConfig struct {
-	Enabled   *bool  `toml:"enabled"`
-	BaseURL   string `toml:"base_url"`
-	Identity  string `toml:"identity"`
-	TokenEnv  string `toml:"token_env"`
-	TokenFile string `toml:"token_file"`
+	Enabled           *bool    `toml:"enabled"`
+	BaseURL           string   `toml:"base_url"`
+	Identity          string   `toml:"identity"`
+	TokenEnv          string   `toml:"token_env"`
+	TokenFile         string   `toml:"token_file"`
+	LocalBareRepoRoot string   `toml:"local_bare_repo_root"`
+	PrivatePathGlobs  []string `toml:"private_path_globs"`
 }
 
 func (f ForgejoConfig) anyFieldSet() bool {
-	return f.BaseURL != "" || f.Identity != "" || f.TokenEnv != "" || f.TokenFile != ""
+	return f.BaseURL != "" ||
+		f.Identity != "" ||
+		f.TokenEnv != "" ||
+		f.TokenFile != "" ||
+		f.LocalBareRepoRoot != "" ||
+		len(f.PrivatePathGlobs) > 0
 }
 
 func (f ForgejoConfig) isEnabled() bool {
@@ -478,9 +485,31 @@ func (f *ForgejoConfig) validate() error {
 		if isInlinePEM(f.TokenEnv) {
 			return contract.NewRefusal(contract.RefusalAppKeyInvalid, "forge.forgejo.token_env must not contain inline key material")
 		}
-		return validateEnvVarName(f.TokenEnv, "forge.forgejo.token_env")
+		if err := validateEnvVarName(f.TokenEnv, "forge.forgejo.token_env"); err != nil {
+			return err
+		}
+	} else {
+		if err := validatePrivateFilePath(f.TokenFile, "forge.forgejo.token_file"); err != nil {
+			return err
+		}
 	}
-	return validatePrivateFilePath(f.TokenFile, "forge.forgejo.token_file")
+	if f.LocalBareRepoRoot != "" {
+		if err := validatePrivateFilePath(f.LocalBareRepoRoot, "forge.forgejo.local_bare_repo_root"); err != nil {
+			return err
+		}
+		if filepath.Clean(f.LocalBareRepoRoot) != f.LocalBareRepoRoot {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("forge.forgejo.local_bare_repo_root %q must be a clean absolute path", f.LocalBareRepoRoot))
+		}
+	}
+	for i, glob := range f.PrivatePathGlobs {
+		if strings.TrimSpace(glob) == "" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("forge.forgejo.private_path_globs[%d] must not be empty", i))
+		}
+		if strings.ContainsRune(glob, 0) {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("forge.forgejo.private_path_globs[%d] contains NUL byte", i))
+		}
+	}
+	return nil
 }
 
 func (c *Config) validateReviewers() error {

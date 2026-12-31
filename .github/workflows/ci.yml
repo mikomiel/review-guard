@@ -32,6 +32,10 @@ jobs:
           ref: ${{ steps.engine.outputs.sha }}
           path: .policy-engine
           persist-credentials: false
+      # merge-guard supports Python 3.13 and newer; the runner has an older one.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
       - name: Check approval and protected paths
         run: python3 -I scripts/check_policy.py && rm -rf .policy-engine
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -47,7 +51,7 @@ jobs:
             ~/.cache/go-build
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-
-      - uses: mikomiel/merge-guard/actions/go-check@868a63e9eb6cc07bd1389a68809f04a528216805 # v0.23.0
+      - uses: mikomiel/merge-guard/actions/go-check@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
         with:
           targets: |
             linux/amd64
@@ -70,7 +74,7 @@ jobs:
       # The tag exists only on this runner. Go reads the program version from it.
       - run: git tag v0.0.1
       - name: Build the release archives
-        uses: mikomiel/merge-guard/actions/release-go@868a63e9eb6cc07bd1389a68809f04a528216805 # v0.23.0
+        uses: mikomiel/merge-guard/actions/release-go@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
         with:
           version: 0.0.1
           packages: ./cmd/review-guard
@@ -104,7 +108,7 @@ jobs:
   shared-scan:
     permissions:
       contents: read
-    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@868a63e9eb6cc07bd1389a68809f04a528216805 # v0.23.0
+    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
     with:
       check-identifiers: true
       allow-go-sum-blob-grammar: true
