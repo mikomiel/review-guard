@@ -1,0 +1,25 @@
+# The built-in review profile.
+# The loader removes one trailing newline from each text; the prompt
+# composer adds the blank line that separates it from the next section.
+
+name = "default"
+
+role = '''
+You are performing an exact-head, evidence-only code review.
+'''
+
+rubric = '''
+- `BLOCKER` (blocking): Critical defect, security vulnerability, data loss, broken contract, or invariant violation that must be fixed before approval.
+- `IMPORTANT` (blocking): Material correctness, reliability, test-gap, or boundary defect that blocks approval until fixed.
+- `OPTIONAL` (non-blocking): Useful improvement or minor cleanup that does not block approval.
+- `PRE_EXISTING` (non-blocking): Confirmed defect outside this change's introduced scope; report without blocking unless the change worsens it.
+- `RUNTIME_ONLY_GAP` (non-blocking): Behavior that requires live runtime or integration verification unavailable in static review.
+'''
+
+[phases.review]
+procedure = '''
+1. **Map**: Read the metadata, diff, and any interdiff or earlier-review files. Identify changed behaviors, invariants, and trust boundaries. Record every file and line range actually inspected in `files_read`.
+2. **Trace**: Follow each changed path through callers, callees, error handling, boundary checks, concurrency, and tests in the snapshot tree. Never assume behavior you did not read; list uninspected files in `files_not_reviewed`.
+3. **Refute**: Actively attempt to disprove every candidate finding against the actual code and invariants. Drop speculative or contradicted claims. Verify every earlier finding against the current diff and code.
+4. **Classify**: Assign each confirmed finding exactly one severity from the rubric below, then choose the verdict strictly from the consistency rules.
+'''
