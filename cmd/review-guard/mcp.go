@@ -278,6 +278,8 @@ func collectConfiguredSecrets(cfg *config.Config) []string {
 	addEnv(cfg.Forge.GitHub.PrivateKeyEnv)
 	addEnv(cfg.Forge.Forgejo.TokenEnv)
 	addEnv(cfg.Triggers.WebhookSecretEnv)
+	addEnv(cfg.Classifier.Primary.APIKeyEnv)
+	addEnv(cfg.Classifier.Failover.APIKeyEnv)
 	for _, rev := range cfg.Reviewers {
 		addEnv(rev.APIKeyEnv)
 	}

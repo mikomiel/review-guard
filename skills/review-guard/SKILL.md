@@ -12,7 +12,7 @@ Use `review-guard` MCP tools to verify pull requests, inspect existing review st
 | Tool | Purpose | Posting behavior |
 | --- | --- | --- |
 | `verify_pr` | Verify App identity, author separation (`IDENTITY_IS_AUTHOR`), optional `expected_base`/`expected_head` SHAs, and the SHA-addressed compare diff. | Read-only |
-| `review_status` | Summarize base/head SHAs, PR author, reviewer identity, own reviews/markers matching head, open change requests, and external vetoes. | Read-only |
+| `review_status` | Summarize base/head SHAs, PR author, reviewer identity, own reviews/markers matching base and head SHAs, open change requests, and external vetoes. | Read-only |
 | `review_pr` | Run an exact-head review using a configured reviewer name. Accepts `post`: `none` (default), `comment`, or `review`. | Read-only for `none`; posts framed review/comment otherwise |
 | `pre_review` | Reserved schema stub for local worktree pre-review (**planned in M4.3**). Always returns an explicit unimplemented refusal; never treat it as a pass. | Read-only stub |
 
@@ -29,6 +29,7 @@ Use `review-guard` MCP tools to verify pull requests, inspect existing review st
 - **`IDENTITY_IS_AUTHOR`:** never bypass or swap identities to self-approve. Stop and report that the reviewer App cannot review its own PR.
 - **`FORK_HEAD` / `FORK_REVIEWER_REFUSED`:** fork PR reviews are disabled by default and fail closed when `fork_allowed_reviewers` is empty or excludes the active reviewer. Do not attempt to weaken fork policy.
 - **`REVIEW_EXISTS`:** the identity already recorded a review (including `DISMISSED`) or comment for that exact head SHA. Do not force duplicates; inspect `review_status`.
+- **`PUBLICATION_UNCERTAIN`:** the review or comment may have been posted. Call `review_status` for the repository and pull request before retrying `review_pr`.
 - **`HEAD_MOVED` / `BASE_MISMATCH` / `HEAD_MISMATCH`:** the PR moved; re-read `review_status` and start fresh for the new exact head.
 - **`VERDICT_INCOMPLETE` / `VERDICT_INCONSISTENT` / `VERDICT_INVALID`:** treat as unreviewed and stop; never fabricate an approval.
 - **`REVIEWER_STALLED` / `REVIEWER_TRUNCATED` / `REVIEWER_UNAVAILABLE`:** retryable only through configured fallback chains inside `review-guard`.
