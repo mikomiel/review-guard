@@ -1601,3 +1601,206 @@ func TestPullRequestValidationHistoryIDsHeaderErrorsAndBodyReadErrors(t *testing
 		}
 	})
 }
+
+func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
+	dynTok := "tok" + "-" + strings.Repeat("z", 16)
+	t.Setenv("TEST_REFLECT_TOK", dynTok)
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// 1. Reflected credential redaction in X-Total-Count and PostReview read-back state.
+	t.Run("reflected_token_redacted", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":77,"user":{"login":"my-reviewer"},"state":"APPROVED","commit_id":"` + headSHA + `"}`))
+				return
+			}
+			if r.URL.Query().Get("mode") == "state" || strings.HasSuffix(r.URL.Path, "/pulls/9/reviews") {
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":77,"user":{"login":"my-reviewer"},"state":"` + dynTok + `","commit_id":"` + headSHA + `"}]`))
+				return
+			}
+			w.Header().Set("X-Total-Count", dynTok)
+			_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","body":"ok"}]`))
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_REFLECT_TOK"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = c.ListReviews(context.Background(), "example-org/example-repo", 1)
+		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		if strings.Contains(err.Error(), dynTok) {
+			t.Fatalf("ListReviews error leaked reflected token: %q", err.Error())
+		}
+		_, err = c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		if strings.Contains(err.Error(), dynTok) {
+			t.Fatalf("listComments error leaked reflected token: %q", err.Error())
+		}
+		_, err = c.PostReview(context.Background(), forge.PostReviewRequest{
+			Repository:  "example-org/example-repo",
+			PullRequest: 9,
+			CommitID:    headSHA,
+			Event:       "APPROVE",
+			Body:        "LGTM",
+		})
+		assertRefusal(t, err, contract.RefusalVerdictInconsistent)
+		if strings.Contains(err.Error(), dynTok) {
+			t.Fatalf("PostReview state mismatch error leaked reflected token: %q", err.Error())
+		}
+	})
+
+	// 2. PostReview read-back failures (HTTP 500, invalid JSON, timeout) always return HISTORY_UNREADABLE.
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{name: "http_500", mode: "500"},
+		{name: "invalid_json", mode: "badjson"},
+		{name: "timeout", mode: "timeout"},
+	} {
+		t.Run("post_review_readback_"+tc.name, func(t *testing.T) {
+			hc := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"id":77,"user":{"login":"my-reviewer"},"state":"APPROVED","commit_id":"` + headSHA + `"}`)),
+						}, nil
+					}
+					switch tc.mode {
+					case "500":
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("server err")),
+						}, nil
+					case "badjson":
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("{bad")),
+						}, nil
+					default:
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       errReadCloser{err: timeoutNetError{msg: "i/o timeout"}},
+						}, nil
+					}
+				}),
+			}
+			c, err := New(config.ForgejoConfig{BaseURL: "https://forge.example.test", Identity: "my-reviewer", TokenEnv: "TEST_REFLECT_TOK"}, WithHTTPClient(hc))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.PostReview(context.Background(), forge.PostReviewRequest{
+				Repository:  "example-org/example-repo",
+				PullRequest: 7,
+				CommitID:    headSHA,
+				Event:       "APPROVE",
+				Body:        "LGTM",
+			})
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		})
+	}
+
+	// 3. JSON null fails closed while JSON [] succeeds with 0 items.
+	t.Run("json_null_vs_empty_array", func(t *testing.T) {
+		for _, tc := range []struct {
+			body string
+			want contract.RefusalCode
+		}{
+			{body: "null", want: contract.RefusalHistoryUnreadable},
+			{body: "[]", want: ""},
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_REFLECT_TOK"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			revs, err := c.ListReviews(context.Background(), "example-org/example-repo", 1)
+			if tc.want != "" {
+				assertRefusal(t, err, tc.want)
+			} else if err != nil || len(revs) != 0 {
+				t.Fatalf("ListReviews([]) = (%d, %v), want (0, nil)", len(revs), err)
+			}
+			cms, err := c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+			if tc.want != "" {
+				assertRefusal(t, err, tc.want)
+			} else if err != nil || len(cms) != 0 {
+				t.Fatalf("listComments([]) = (%d, %v), want (0, nil)", len(cms), err)
+			}
+		}
+	})
+
+	// 4. RFC 8288 Link rel="next" handling on short and empty pages.
+	t.Run("link_rel_next_pagination", func(t *testing.T) {
+		// Short page with rel="next" continues to page 2 and returns both items.
+		twoPageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") == "1" {
+				w.Header().Set("Link", `<`+r.URL.Path+`?page=2&limit=5>; rel="next"`)
+				if strings.HasSuffix(r.URL.Path, "/reviews") {
+					_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"a"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`))
+					return
+				}
+				_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"a"},"body":"one"}]`))
+				return
+			}
+			w.Header().Set("Link", `<`+r.URL.Path+`?page=1&rel=next>; rel="prev"`)
+			if strings.HasSuffix(r.URL.Path, "/reviews") {
+				_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"b"},"state":"COMMENT","submitted_at":"2026-12-30T11:00:00Z"}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"b"},"body":"two"}]`))
+		}))
+		t.Cleanup(twoPageSrv.Close)
+		c, err := New(config.ForgejoConfig{BaseURL: twoPageSrv.URL, Identity: "my-reviewer", TokenEnv: "TEST_REFLECT_TOK"}, WithPageSize(5), WithMaxPages(3))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		revs, err := c.ListReviews(context.Background(), "example-org/example-repo", 1)
+		if err != nil || len(revs) != 2 {
+			t.Fatalf("ListReviews(rel=next) = (%d, %v), want (2, nil)", len(revs), err)
+		}
+		cms, err := c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+		if err != nil || len(cms) != 2 {
+			t.Fatalf("listComments(rel=next) = (%d, %v), want (2, nil)", len(cms), err)
+		}
+
+		// Contradictory X-Total-Count: 1 with rel="next", and empty page with rel="next".
+		for _, tc := range []struct {
+			name  string
+			total string
+			body  string
+		}{
+			{name: "total_matches_with_rel_next", total: "1", body: `[{"id":1,"user":{"login":"a"},"state":"APPROVED","body":"one"}]`},
+			{name: "empty_page_with_rel_next", total: "", body: `[]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Link", `<https://forge.example.test/next>; rel=next`)
+					if tc.total != "" {
+						w.Header().Set("X-Total-Count", tc.total)
+					}
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				t.Cleanup(badSrv.Close)
+				bc, err := New(config.ForgejoConfig{BaseURL: badSrv.URL, Identity: "my-reviewer", TokenEnv: "TEST_REFLECT_TOK"}, WithPageSize(5), WithMaxPages(3))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				_, err = bc.ListReviews(context.Background(), "example-org/example-repo", 1)
+				assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+				_, err = bc.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
+				assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			})
+		}
+	})
+}

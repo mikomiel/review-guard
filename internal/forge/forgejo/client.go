@@ -582,6 +582,10 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if err != nil {
 			return nil, err
 		}
+		if batch == nil {
+			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history returned JSON null")
+		}
+		hasNext := hasNextPageLink(hdr)
 		total, hasTotal, terr := parseTotalCountHeader(hdr)
 		if terr != nil {
 			return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, "invalid Forgejo review X-Total-Count header", terr)
@@ -594,6 +598,9 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 			hasExpectedTotal = true
 		}
 		if len(batch) == 0 {
+			if hasNext {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history returned empty page with rel=next Link")
+			}
 			if hasExpectedTotal && len(out) != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review history ended at %d entries, want X-Total-Count %d", len(out), expectedTotal))
 			}
@@ -630,12 +637,21 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review count exceeded X-Total-Count")
 		}
 		if len(batch) < c.pageSize {
-			if hasExpectedTotal && len(out) != expectedTotal {
-				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history ended before X-Total-Count")
+			if !hasNext {
+				if hasExpectedTotal && len(out) != expectedTotal {
+					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history ended before X-Total-Count")
+				}
+				return out, nil
 			}
-			return out, nil
+			if hasExpectedTotal && len(out) == expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review X-Total-Count matched while rel=next Link remained")
+			}
+			continue
 		}
 		if hasExpectedTotal && len(out) == expectedTotal {
+			if hasNext {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review X-Total-Count matched while rel=next Link remained")
+			}
 			return out, nil
 		}
 	}
@@ -666,6 +682,10 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		if err != nil {
 			return nil, err
 		}
+		if batch == nil {
+			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s returned JSON null", label))
+		}
+		hasNext := hasNextPageLink(hdr)
 		total, hasTotal, terr := parseTotalCountHeader(hdr)
 		if terr != nil {
 			return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("invalid Forgejo %s X-Total-Count header", label), terr)
@@ -678,6 +698,9 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 			hasExpectedTotal = true
 		}
 		if len(batch) == 0 {
+			if hasNext {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s returned empty page with rel=next Link", label))
+			}
 			if hasExpectedTotal && len(out) != expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s ended at %d entries, want X-Total-Count %d", label, len(out), expectedTotal))
 			}
@@ -713,12 +736,21 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s count exceeded X-Total-Count", label))
 		}
 		if len(batch) < c.pageSize {
-			if hasExpectedTotal && len(out) != expectedTotal {
-				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s ended before X-Total-Count", label))
+			if !hasNext {
+				if hasExpectedTotal && len(out) != expectedTotal {
+					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s ended before X-Total-Count", label))
+				}
+				return out, nil
 			}
-			return out, nil
+			if hasExpectedTotal && len(out) == expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s X-Total-Count matched while rel=next Link remained", label))
+			}
+			continue
 		}
 		if hasExpectedTotal && len(out) == expectedTotal {
+			if hasNext {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s X-Total-Count matched while rel=next Link remained", label))
+			}
 			return out, nil
 		}
 	}
@@ -778,9 +810,56 @@ func parseTotalCountHeader(h http.Header) (int, bool, error) {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
-		return 0, false, fmt.Errorf("invalid X-Total-Count header %q", raw)
+		return 0, false, errors.New("invalid X-Total-Count header")
 	}
 	return n, true, nil
+}
+
+func hasNextPageLink(h http.Header) bool {
+	for _, headerVal := range h.Values("Link") {
+		inURI := false
+		start := 0
+		for i := 0; i <= len(headerVal); i++ {
+			if i < len(headerVal) {
+				switch headerVal[i] {
+				case '<':
+					inURI = true
+					continue
+				case '>':
+					inURI = false
+					continue
+				case ',':
+					if inURI {
+						continue
+					}
+				default:
+					continue
+				}
+			}
+			entry := headerVal[start:i]
+			start = i + 1
+			_, params, ok := strings.Cut(entry, ">")
+			if !ok {
+				continue
+			}
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, hasEq := strings.Cut(strings.TrimSpace(param), "=")
+				if !hasEq || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+					continue
+				}
+				v = strings.TrimSpace(v)
+				if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+					v = v[1 : len(v)-1]
+				}
+				for tok := range strings.FieldsSeq(v) {
+					if strings.EqualFold(tok, "next") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // CompareDiff computes a SHA-addressed diff between baseSHA and headSHA.
@@ -863,7 +942,17 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, maxBytes
 
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return n, contract.WrapRefusal(contract.RefusalForgeError, "stream Forgejo tarball", err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return n, contract.WrapRefusal(contract.RefusalForgeTimeout, "Forgejo tarball download timed out", ctxErr)
+			}
+			return n, contract.WrapRefusal(contract.RefusalCancelled, "Forgejo tarball download cancelled", ctxErr)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return n, contract.NewRefusal(contract.RefusalForgeTimeout, "stream Forgejo tarball timed out: "+c.redactor.sanitize(err.Error()))
+		}
+		return n, contract.WrapRefusal(contract.RefusalForgeError, "stream Forgejo tarball", errors.New(c.redactor.sanitize(err.Error())))
 	}
 	if n > limit {
 		return n, contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("Forgejo tarball exceeded %d bytes", limit))
@@ -935,10 +1024,10 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 	reviews, err := c.ListReviews(ctx, req.Repository, req.PullRequest)
 	if err != nil {
 		var ref *contract.RefusalError
-		if errors.As(err, &ref) {
+		if errors.As(err, &ref) && ref.Code == contract.RefusalCancelled {
 			return nil, err
 		}
-		return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, "Forgejo review read-back failed", err)
+		return nil, contract.WrapRefusal(contract.RefusalHistoryUnreadable, "Forgejo review read-back failed", errors.New(c.redactor.sanitize(err.Error())))
 	}
 	var matched *forge.ReviewRecord
 	for i := range reviews {
@@ -957,7 +1046,7 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("Forgejo review read-back commit_id mismatch for id=%d", created.ID))
 	}
 	if matched.State != wantState {
-		return nil, contract.NewRefusal(contract.RefusalVerdictInconsistent, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", matched.State, wantState, created.ID))
+		return nil, contract.NewRefusal(contract.RefusalVerdictInconsistent, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", c.redactor.sanitize(matched.State), wantState, created.ID))
 	}
 
 	return &contract.PostedReview{
