@@ -1,0 +1,731 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/config"
+	"github.com/mikomiel/review-guard/internal/contract"
+)
+
+func signWebhook(secret, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+
+func baseWebhookTriggers() config.TriggersConfig {
+	return config.TriggersConfig{
+		Repositories:        []string{"example-org/example-repo"},
+		Label:               "review-guard",
+		AllowedRequesters:   []string{"maintainer"},
+		AutoRefreshApproved: true,
+		RemoveLabelOnPost:   true,
+		MaxConcurrent:       intPtr(2),
+		WebhookMaxBodyBytes: int64Ptr(4096),
+		DedupMaxEntries:     intPtr(4),
+		CommandPrefix:       "/review-guard",
+	}
+}
+
+func postWebhook(t *testing.T, handler http.Handler, event, delivery, sig string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
+	if event != "" {
+		req.Header.Set("X-GitHub-Event", event)
+	}
+	if delivery != "" {
+		req.Header.Set("X-GitHub-Delivery", delivery)
+	}
+	if sig != "" {
+		req.Header.Set("X-Hub-Signature-256", sig)
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestLoadWebhookSecret(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("TEST_RG_WH_SECRET", "example-hook-secret\n")
+		got, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_RG_WH_SECRET"})
+		if err != nil || string(got) != "example-hook-secret" {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("env-empty", func(t *testing.T) {
+		t.Setenv("TEST_RG_WH_EMPTY", "\r\n")
+		_, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_RG_WH_EMPTY"})
+		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalAppKeyInvalid {
+			t.Fatalf("err = %v, want APP_KEY_INVALID", err)
+		}
+	})
+
+	t.Run("missing-and-both", func(t *testing.T) {
+		_, err := LoadWebhookSecret(config.TriggersConfig{})
+		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalAppConfigMissing {
+			t.Fatalf("err = %v, want APP_CONFIG_MISSING", err)
+		}
+		_, err = LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "A", WebhookSecretFile: "/tmp/b"})
+		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalConfigInvalid {
+			t.Fatalf("err = %v, want CONFIG_INVALID", err)
+		}
+	})
+
+	dir := t.TempDir()
+	goodFile := filepath.Join(dir, "secret")
+	if err := os.WriteFile(goodFile, []byte("file-hook-secret\n"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	got, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretFile: goodFile})
+	if err != nil || string(got) != "file-hook-secret" {
+		t.Fatalf("file secret got=%q err=%v", got, err)
+	}
+
+	emptyFile := filepath.Join(dir, "empty")
+	if err := os.WriteFile(emptyFile, []byte("\n"), 0o600); err != nil {
+		t.Fatalf("write empty: %v", err)
+	}
+	if _, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretFile: emptyFile}); err == nil {
+		t.Fatal("expected error for empty secret file")
+	}
+
+	bigFile := filepath.Join(dir, "big")
+	if err := os.WriteFile(bigFile, bytes.Repeat([]byte("a"), int(maxWebhookSecretBytes)+1), 0o600); err != nil {
+		t.Fatalf("write big: %v", err)
+	}
+	if _, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretFile: bigFile}); err == nil {
+		t.Fatal("expected error for oversized secret file")
+	}
+
+	t.Run("symlink-refused", func(t *testing.T) {
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(goodFile, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable without privilege on Windows: %v", err)
+			}
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretFile: link}); err == nil {
+			t.Fatal("expected symlink refusal")
+		}
+	})
+}
+
+func TestWebhookSignatureBodyDedupAndAuth(t *testing.T) {
+	secret := []byte("example-hmac-secret-123")
+	var logs bytes.Buffer
+	var mu sync.Mutex
+	var seen []WebhookRequest
+	var removed atomic.Int32
+	done := make(chan struct{}, 8)
+
+	ws, err := NewWebhookServer(WebhookOptions{
+		Triggers: baseWebhookTriggers(),
+		Secret:   append([]byte(nil), secret...),
+		Logger:   slog.New(slog.NewJSONHandler(&logs, nil)),
+		ReviewPR: func(_ context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+			mu.Lock()
+			seen = append(seen, req)
+			mu.Unlock()
+			done <- struct{}{}
+			return &contract.ReviewResult{OK: true, Posted: &contract.PostedReview{Kind: "review", Event: "APPROVED"}}, nil
+		},
+		RefreshPR: func(_ context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+			mu.Lock()
+			seen = append(seen, req)
+			mu.Unlock()
+			done <- struct{}{}
+			return &contract.ReviewResult{OK: true}, nil
+		},
+		RemoveLabel: func(context.Context, string, int, string) error {
+			removed.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookServer: %v", err)
+	}
+	defer func() { _ = ws.Shutdown(context.Background()) }()
+
+	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":1,"state":"open","draft":false,"title":"SUPER_SECRET_TITLE","body":"SUPER_SECRET_BODY","base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"},"labels":[{"name":"review-guard"}]}}`)
+	goodSig := signWebhook(secret, labeledBody)
+	badSigs := []string{
+		"",
+		"sha1=abcd",
+		"sha256=" + strings.ToUpper(strings.TrimPrefix(goodSig, "sha256=")),
+		"sha256=deadbeef",
+		signWebhook([]byte("wrong-secret"), labeledBody),
+	}
+	for i, sig := range badSigs {
+		rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", sig, labeledBody)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("badSig[%d] code = %d, want 401", i, rr.Code)
+		}
+	}
+
+	// Oversized body returns 413 without polluting dedup cache.
+	bigBody := bytes.Repeat([]byte("x"), 5000)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", signWebhook(secret, bigBody), bigBody); rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized code = %d, want 413", rr.Code)
+	}
+
+	// Previous rejected requests must NOT have recorded deliv-1 in dedup cache.
+	rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", goodSig, labeledBody)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("accepted code = %d, want 202 (body=%s)", rr.Code, rr.Body.String())
+	}
+	<-done
+
+	// Duplicate delivery ID returns 200 duplicate without re-running worker.
+	rr = postWebhook(t, ws.Handler(), "pull_request", "deliv-1", goodSig, labeledBody)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"duplicate"`) {
+		t.Fatalf("duplicate response = %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Fill dedup cache (cap=4) to evict deliv-1 via FIFO.
+	pingBody := []byte(`{}`)
+	for _, id := range []string{"deliv-2", "deliv-3", "deliv-4", "deliv-5"} {
+		prr := postWebhook(t, ws.Handler(), "ping", id, signWebhook(secret, pingBody), pingBody)
+		if prr.Code != http.StatusOK || !strings.Contains(prr.Body.String(), `"pong"`) {
+			t.Fatalf("ping %s = %d %s", id, prr.Code, prr.Body.String())
+		}
+	}
+	// deliv-1 evicted: re-delivery is accepted again.
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", goodSig, labeledBody); rr.Code != http.StatusAccepted {
+		t.Fatalf("post-eviction deliv-1 code = %d, want 202", rr.Code)
+	}
+	<-done
+
+	// Unauthorized labeled PR and issue_comment return 403.
+	unauthLabel := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"label":{"name":"review-guard"},"pull_request":{"number":2,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("c", 40) + `"}}}`)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-u1", signWebhook(secret, unauthLabel), unauthLabel); rr.Code != http.StatusForbidden {
+		t.Fatalf("unauth labeled code = %d, want 403", rr.Code)
+	}
+
+	// issue_comment: non-PR issue ignored, non-matching body ignored, unauthorized 403, valid accepted.
+	nonPR := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open"},"comment":{"body":"/review-guard"}}`)
+	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c1", signWebhook(secret, nonPR), nonPR); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+		t.Fatalf("non-PR issue_comment = %d %s", rr.Code, rr.Body.String())
+	}
+	proseFirst := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"COMMENT_SECRET_BODY\n/review-guard"}}`)
+	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c2", signWebhook(secret, proseFirst), proseFirst); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+		t.Fatalf("non-matching issue_comment = %d %s", rr.Code, rr.Body.String())
+	}
+	unauthCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/review-guard focus"}}`)
+	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c3", signWebhook(secret, unauthCmd), unauthCmd); rr.Code != http.StatusForbidden {
+		t.Fatalf("unauth issue_comment = %d, want 403", rr.Code)
+	}
+	validCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"\n  /review-guard focus"}}`)
+	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c4", signWebhook(secret, validCmd), validCmd); rr.Code != http.StatusAccepted {
+		t.Fatalf("valid issue_comment = %d %s, want 202", rr.Code, rr.Body.String())
+	}
+	<-done
+	tabCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/review-guard\tfocus"}}`)
+	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c5", signWebhook(secret, tabCmd), tabCmd); rr.Code != http.StatusAccepted {
+		t.Fatalf("tab issue_comment = %d %s, want 202", rr.Code, rr.Body.String())
+	}
+	<-done
+
+	// Unconfigured repo and draft PR ignored.
+	otherRepo := []byte(`{"action":"labeled","repository":{"full_name":"other-org/repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":4,"state":"open","draft":false}}`)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-r1", signWebhook(secret, otherRepo), otherRepo); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+		t.Fatalf("otherRepo = %d %s", rr.Code, rr.Body.String())
+	}
+	draftPR := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":5,"state":"open","draft":true,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("d", 40) + `"}}}`)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-d1", signWebhook(secret, draftPR), draftPR); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
+		t.Fatalf("draftPR = %d %s", rr.Code, rr.Body.String())
+	}
+
+	if err := ws.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if removed.Load() < 1 {
+		t.Fatalf("expected label removal after review post")
+	}
+
+	logText := logs.String()
+	for _, want := range []string{"deliv-1", "example-org/example-repo", `"status":"accepted"`, `"status":"completed"`} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("logs missing %s:\n%s", want, logText)
+		}
+	}
+	for _, forbidden := range []string{string(secret), goodSig, "SUPER_SECRET_TITLE", "SUPER_SECRET_BODY", "COMMENT_SECRET_BODY"} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("logs leaked %q:\n%s", forbidden, logText)
+		}
+	}
+}
+
+func TestWebhookConcurrencySyncCancelCloseAndShutdown(t *testing.T) {
+	secret := []byte("example-hmac-secret-456")
+	var active atomic.Int32
+	var peak atomic.Int32
+	started := make(chan WebhookRequest, 8)
+	release := make(chan struct{})
+	allowExit := make(chan struct{})
+	pr4Started := make(chan struct{}, 1)
+	var pr3Ran atomic.Bool
+	cancelledCause := make(chan error, 8)
+
+	cfg := baseWebhookTriggers()
+	cfg.MaxConcurrent = intPtr(2)
+
+	ws, err := NewWebhookServer(WebhookOptions{
+		Triggers:        cfg,
+		Secret:          secret,
+		QueueSize:       2,
+		ShutdownTimeout: 5 * time.Second,
+		ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+			cur := active.Add(1)
+			for {
+				p := peak.Load()
+				if cur <= p || peak.CompareAndSwap(p, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			if req.PullRequest == 3 {
+				pr3Ran.Store(true)
+			}
+			if req.PullRequest == 4 {
+				pr4Started <- struct{}{}
+			}
+			started <- req
+			select {
+			case <-ctx.Done():
+				cancelledCause <- context.Cause(ctx)
+				<-allowExit
+				return nil, ctx.Err()
+			case <-release:
+				return &contract.ReviewResult{OK: true}, nil
+			}
+		},
+		RefreshPR: func(_ context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+			started <- req
+			return &contract.ReviewResult{OK: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookServer: %v", err)
+	}
+
+	makeSync := func(pr int, head string, sender string, labeled bool) []byte {
+		labels := "[]"
+		if labeled {
+			labels = `[{"name":"review-guard"}]`
+		}
+		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":%q},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":"%s"},"head":{"sha":"%s"},"labels":%s}}`,
+			sender, pr, strings.Repeat("a", 40), head, labels))
+	}
+
+	// Fill 2 active worker slots (PR#1, PR#2) and wait until both workers start
+	// before filling the 2 queued slots (PR#3, PR#4) deterministically.
+	for i := 1; i <= 2; i++ {
+		b := makeSync(i, strings.Repeat(fmt.Sprintf("%d", i), 40), "maintainer", true)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", fmt.Sprintf("sync-%d", i), signWebhook(secret, b), b); rr.Code != http.StatusAccepted {
+			t.Fatalf("PR#%d code = %d, want 202 (%s)", i, rr.Code, rr.Body.String())
+		}
+	}
+	<-started
+	<-started
+	for i := 3; i <= 4; i++ {
+		b := makeSync(i, strings.Repeat(fmt.Sprintf("%d", i), 40), "maintainer", true)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", fmt.Sprintf("sync-%d", i), signWebhook(secret, b), b); rr.Code != http.StatusAccepted {
+			t.Fatalf("PR#%d code = %d, want 202 (%s)", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5th delivery hits full queue -> 503 busy without recording delivery ID.
+	b5 := makeSync(5, strings.Repeat("5", 40), "maintainer", true)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "sync-5", signWebhook(secret, b5), b5); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("queue-full code = %d, want 503", rr.Code)
+	}
+
+	// PR#1 synchronize with new head (unauthorized sender -> refresh) cancels old PR#1 job with errPRHeadMoved.
+	// PR#1 stays inside ReviewPR until allowExit is closed so worker slots stay deterministically occupied.
+	b1New := makeSync(1, strings.Repeat("9", 40), "contributor", true)
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "sync-1-new", signWebhook(secret, b1New), b1New); rr.Code != http.StatusServiceUnavailable {
+		// Queue is still full, so sync-1-new returns 503 busy, yet old PR#1 MUST already be cancelled.
+		t.Fatalf("sync-1-new expected 503 while queue full, got %d", rr.Code)
+	}
+	select {
+	case cause := <-cancelledCause:
+		if !errors.Is(cause, errPRHeadMoved) {
+			t.Fatalf("PR#1 cancel cause = %v, want errPRHeadMoved", cause)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PR#1 errPRHeadMoved cancellation")
+	}
+
+	// Closing PR#2 cancels active PR#2 and PR#3 cancels queued PR#3 even with busy pool.
+	closeBody := func(pr int) []byte {
+		return []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"closed","head":{"sha":"%s"}}}`, pr, strings.Repeat(fmt.Sprintf("%d", pr), 40)))
+	}
+	rrClose2 := postWebhook(t, ws.Handler(), "pull_request", "close-2", signWebhook(secret, closeBody(2)), closeBody(2))
+	if rrClose2.Code != http.StatusOK || !strings.Contains(rrClose2.Body.String(), `"cancelled"`) {
+		t.Fatalf("close PR#2 = %d %s", rrClose2.Code, rrClose2.Body.String())
+	}
+	select {
+	case cause := <-cancelledCause:
+		if !errors.Is(cause, errPRClosedOrMerged) {
+			t.Fatalf("PR#2 cancel cause = %v, want errPRClosedOrMerged", cause)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PR#2 errPRClosedOrMerged cancellation")
+	}
+	rrClose3 := postWebhook(t, ws.Handler(), "pull_request", "close-3", signWebhook(secret, closeBody(3)), closeBody(3))
+	if rrClose3.Code != http.StatusOK || !strings.Contains(rrClose3.Body.String(), `"cancelled"`) {
+		t.Fatalf("close PR#3 = %d %s", rrClose3.Code, rrClose3.Body.String())
+	}
+
+	// Release cancelled active workers and wait until PR#4 is dequeued so the queue has free space.
+	close(allowExit)
+	close(release)
+	select {
+	case <-pr4Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PR#4 to start after freeing workers")
+	}
+	if pr3Ran.Load() {
+		t.Fatal("cancelled queued PR#3 must not execute")
+	}
+
+	// Previously rejected sync-5 can now be re-delivered cleanly (proving dedup did not store it).
+	if rr := postWebhook(t, ws.Handler(), "pull_request", "sync-5", signWebhook(secret, b5), b5); rr.Code != http.StatusAccepted {
+		t.Fatalf("retry sync-5 after busy = %d, want 202 (%s)", rr.Code, rr.Body.String())
+	}
+
+	// /healthz returns 200 before shutdown, 503 during/after shutdown.
+	hReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	hRR := httptest.NewRecorder()
+	ws.Handler().ServeHTTP(hRR, hReq)
+	if hRR.Code != http.StatusOK || !strings.Contains(hRR.Body.String(), `"status":"ok"`) {
+		t.Fatalf("healthz before shutdown = %d %s", hRR.Code, hRR.Body.String())
+	}
+
+	if err := ws.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := ws.Shutdown(context.Background()); err != nil {
+		t.Fatalf("second Shutdown: %v", err)
+	}
+	if peak.Load() > 2 {
+		t.Fatalf("peak concurrency = %d, want <= 2", peak.Load())
+	}
+
+	hRR2 := httptest.NewRecorder()
+	ws.Handler().ServeHTTP(hRR2, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hRR2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("healthz after shutdown = %d, want 503", hRR2.Code)
+	}
+	if rr := postWebhook(t, ws.Handler(), "ping", "after-shutdown", signWebhook(secret, []byte(`{}`)), []byte(`{}`)); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("webhook after shutdown = %d, want 503", rr.Code)
+	}
+}
+
+func TestWebhookServeGracefulDrain(t *testing.T) {
+	secret := []byte("example-hmac-serve")
+	inWorker := make(chan struct{})
+	release := make(chan struct{})
+
+	ws, err := NewWebhookServer(WebhookOptions{
+		Triggers:        baseWebhookTriggers(),
+		Secret:          secret,
+		ShutdownTimeout: 5 * time.Second,
+		ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+			close(inWorker)
+			<-release
+			return &contract.ReviewResult{OK: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookServer: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- ws.Serve(ctx, ln)
+	}()
+
+	body := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":9,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"}}}`)
+	req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/webhook", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-GitHub-Event", "pull_request")
+	req.Header.Set("X-GitHub-Delivery", "serve-1")
+	req.Header.Set("X-Hub-Signature-256", signWebhook(secret, body))
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("post webhook: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.StatusCode)
+	}
+
+	<-inWorker
+	cancel()
+
+	// Serve must wait for in-flight worker to finish before returning.
+	select {
+	case err := <-serveErr:
+		t.Fatalf("Serve returned before in-flight worker drained: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("Serve error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not return after worker finished")
+	}
+}
+
+func TestWebhookAuditRegressions(t *testing.T) {
+	secret := []byte("example-hmac-regress")
+
+	t.Run("empty-repositories-fails-closed", func(t *testing.T) {
+		cfg := baseWebhookTriggers()
+		cfg.Repositories = nil
+		_, err := NewWebhookServer(WebhookOptions{
+			Triggers: cfg,
+			Secret:   secret,
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalConfigInvalid {
+			t.Fatalf("err = %v, want CONFIG_INVALID", err)
+		}
+		empty := &WebhookServer{}
+		if empty.isAllowedRepo("example-org/example-repo") {
+			t.Fatal("isAllowedRepo must fail closed when repositories is empty")
+		}
+	})
+
+	t.Run("invalid-sha-returns-400-without-cancelling-active-job", func(t *testing.T) {
+		inWorker := make(chan struct{})
+		release := make(chan struct{})
+		var cancelled atomic.Bool
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+				close(inWorker)
+				select {
+				case <-ctx.Done():
+					cancelled.Store(true)
+					return nil, ctx.Err()
+				case <-release:
+					return &contract.ReviewResult{OK: true}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base := strings.Repeat("a", 40)
+		head := strings.Repeat("b", 40)
+		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "sha-good", signWebhook(secret, good), good); rr.Code != http.StatusAccepted {
+			t.Fatalf("good code = %d, want 202", rr.Code)
+		}
+		<-inWorker
+
+		cases := []struct {
+			name, id, action, baseSHA, headSHA string
+		}{
+			{"sync-empty-head", "sha-bad-1", "synchronize", base, ""},
+			{"sync-short-head", "sha-bad-2", "synchronize", base, "deadbeef"},
+			{"sync-bad-base", "sha-bad-3", "synchronize", "not-a-sha", head},
+			{"labeled-bad-head", "sha-bad-4", "labeled", base, strings.Repeat("z", 40)},
+		}
+		for _, tc := range cases {
+			b := []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, tc.action, tc.baseSHA, tc.headSHA))
+			rr := postWebhook(t, ws.Handler(), "pull_request", tc.id, signWebhook(secret, b), b)
+			if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid pull request commit sha") {
+				t.Fatalf("%s: got %d %s, want 400 invalid sha", tc.name, rr.Code, rr.Body.String())
+			}
+		}
+		close(release)
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if cancelled.Load() {
+			t.Fatal("invalid SHA delivery cancelled active job")
+		}
+	})
+
+	t.Run("remove-label-error-logged-and-skipped-when-not-ok", func(t *testing.T) {
+		var logs bytes.Buffer
+		var rmCalls atomic.Int32
+		var returnOK atomic.Bool
+		returnOK.Store(true)
+		done := make(chan struct{}, 2)
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			Logger:   slog.New(slog.NewJSONHandler(&logs, nil)),
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				defer func() { done <- struct{}{} }()
+				return &contract.ReviewResult{
+					OK:     returnOK.Load(),
+					Posted: &contract.PostedReview{Kind: "review", Event: "APPROVED"},
+				}, nil
+			},
+			RemoveLabel: func(context.Context, string, int, string) error {
+				rmCalls.Add(1)
+				return errors.New("label api failed\nwith-newline")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+
+		makeLabeled := func(head string) []byte {
+			return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":8,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q}}}`, strings.Repeat("a", 40), head))
+		}
+		b1 := makeLabeled(strings.Repeat("b", 40))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "rm-1", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
+			t.Fatalf("rm-1 code = %d, want 202", rr.Code)
+		}
+		<-done
+
+		returnOK.Store(false)
+		b2 := makeLabeled(strings.Repeat("c", 40))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "rm-2", signWebhook(secret, b2), b2); rr.Code != http.StatusAccepted {
+			t.Fatalf("rm-2 code = %d, want 202", rr.Code)
+		}
+		<-done
+
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if got := rmCalls.Load(); got != 1 {
+			t.Fatalf("RemoveLabel calls = %d, want 1 (skipped when res.OK == false)", got)
+		}
+		logText := logs.String()
+		if !strings.Contains(logText, `"label_removed":false`) || !strings.Contains(logText, `"label_remove_error":"label api failed with-newline"`) {
+			t.Fatalf("missing sanitized label remove error in logs:\n%s", logText)
+		}
+	})
+
+	t.Run("cancelled-unwinding-job-allows-re-enqueue-same-sha", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		firstCancelled := make(chan struct{})
+		allowFirstExit := make(chan struct{})
+		secondRan := make(chan struct{}, 1)
+		var callCount atomic.Int32
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+				if callCount.Add(1) == 1 {
+					close(firstStarted)
+					<-ctx.Done()
+					close(firstCancelled)
+					<-allowFirstExit
+					return nil, ctx.Err()
+				}
+				secondRan <- struct{}{}
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		base := strings.Repeat("a", 40)
+		head := strings.Repeat("b", 40)
+		makeSync := func(h string) []byte {
+			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, h))
+		}
+
+		b1 := makeSync(head)
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-1", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
+			t.Fatalf("fp-1 code = %d, want 202", rr.Code)
+		}
+		<-firstStarted
+
+		// Cancel first job via close while keeping it unwinding inside ReviewPR.
+		closeBody := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"closed","head":{"sha":%q}}}`, head))
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-close", signWebhook(secret, closeBody), closeBody); rr.Code != http.StatusOK {
+			t.Fatalf("fp-close code = %d, want 200", rr.Code)
+		}
+		<-firstCancelled
+
+		// Re-enqueue the exact same SHA before first job exits: must be accepted (202), not already_in_flight (200).
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "fp-2", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
+			t.Fatalf("fp-2 code = %d, want 202 (%s)", rr.Code, rr.Body.String())
+		}
+		close(allowFirstExit)
+		select {
+		case <-secondRan:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for re-enqueued same-SHA job to run")
+		}
+	})
+}
+
+func FuzzWebhookVerify(f *testing.F) {
+	f.Add([]byte("secret"), []byte(`{}`), signWebhook([]byte("secret"), []byte(`{}`)))
+	f.Add([]byte("secret"), []byte(`{}`), "sha256=BAD")
+	f.Add([]byte(""), []byte(`{}`), "sha256="+strings.Repeat("0", 64))
+
+	f.Fuzz(func(t *testing.T, secret, body []byte, sig string) {
+		got := VerifyWebhookSignature(secret, body, sig)
+		want := false
+		if len(secret) > 0 && strings.HasPrefix(sig, sigPrefix) && len(sig) == sigHeaderLen {
+			hexSig := sig[len(sigPrefix):]
+			allLowerHex := true
+			for i := range len(hexSig) {
+				c := hexSig[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					allLowerHex = false
+					break
+				}
+			}
+			if allLowerHex {
+				want = sig == signWebhook(secret, body)
+			}
+		}
+		if got != want {
+			t.Fatalf("VerifyWebhookSignature got %v, want %v (sig=%q)", got, want, sig)
+		}
+	})
+}
