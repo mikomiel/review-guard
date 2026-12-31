@@ -35,4 +35,7 @@ type Result struct {
 	Model     string
 	Usage     contract.Usage
 	FilesRead []contract.FileRead
+	// Answered reports, also next to an error, that the model wrote answer text.
+	// That text can be a rejection, so no other reviewer may replace it.
+	Answered bool
 }
