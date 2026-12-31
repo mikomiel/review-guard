@@ -45,6 +45,11 @@ const (
 	defaultClassifierThresh       = 0.5
 	defaultClassifierChars        = 16384
 	defaultClassifierTimeout      = 10
+	defaultClassifierHealthPath   = "/health"
+	defaultClassifierClassifyPath = "/v1/systemone"
+	defaultClassifierMaxQueued    = 3
+	defaultClassifierHealthSec    = 2
+	defaultClassifierCooldownSec  = 60
 	defaultMaxReviewsPerPass      = 5
 	defaultMaxRetriesPerHead      = 2
 	defaultPollIntervalSec        = 60
@@ -230,13 +235,88 @@ func resolveChain(chain []string, single, fallback string) []string {
 	return nil
 }
 
-// ClassifierConfig configures optional escalation classification.
+// ClassifierBackendConfig configures a single external classifier HTTP endpoint.
+type ClassifierBackendConfig struct {
+	Name             string `toml:"name"`
+	URL              string `toml:"url"`
+	Model            string `toml:"model"`
+	APIKeyEnv        string `toml:"api_key_env"`
+	APIKeyFile       string `toml:"api_key_file"`
+	HealthCheck      *bool  `toml:"health_check"`
+	HealthPath       string `toml:"health_path"`
+	ClassifyPath     string `toml:"classify_path"`
+	MaxQueued        *int   `toml:"max_queued"`
+	HealthTimeoutSec *int   `toml:"health_timeout_seconds"`
+	CooldownSeconds  *int   `toml:"cooldown_seconds"`
+	TimeoutSeconds   *int   `toml:"timeout_seconds"`
+}
+
+func (b ClassifierBackendConfig) isConfigured() bool {
+	return b.Name != "" || b.URL != "" || b.Model != "" || b.APIKeyEnv != "" || b.APIKeyFile != "" ||
+		b.HealthCheck != nil || b.HealthPath != "" || b.ClassifyPath != "" ||
+		b.MaxQueued != nil || b.HealthTimeoutSec != nil || b.CooldownSeconds != nil || b.TimeoutSeconds != nil
+}
+
+// ClassifierTaskConfig configures a single classifier task (tier or severity).
+type ClassifierTaskConfig struct {
+	Enabled       *bool    `toml:"enabled"`
+	Mode          string   `toml:"mode"`
+	Threshold     *float64 `toml:"threshold"`
+	MaxStateChars *int     `toml:"max_state_chars"`
+}
+
+// ClassifierConfig configures optional escalation and severity classification.
 type ClassifierConfig struct {
-	Mode           string   `toml:"mode"`
-	PrimaryURL     string   `toml:"primary_url"`
-	Threshold      *float64 `toml:"threshold"`
-	MaxStateChars  *int     `toml:"max_state_chars"`
-	TimeoutSeconds *int     `toml:"timeout_seconds"`
+	Mode           string                  `toml:"mode"`
+	PrimaryURL     string                  `toml:"primary_url"`
+	Threshold      *float64                `toml:"threshold"`
+	MaxStateChars  *int                    `toml:"max_state_chars"`
+	TimeoutSeconds *int                    `toml:"timeout_seconds"`
+	Primary        ClassifierBackendConfig `toml:"primary"`
+	Failover       ClassifierBackendConfig `toml:"failover"`
+	Tier           ClassifierTaskConfig    `toml:"tier"`
+	Severity       ClassifierTaskConfig    `toml:"severity"`
+}
+
+// EffectiveTierMode returns the active tier classification mode, or "off".
+func (cl ClassifierConfig) EffectiveTierMode() string {
+	if cl.Tier.Enabled != nil && !*cl.Tier.Enabled {
+		return "off"
+	}
+	if cl.Tier.Mode != "" {
+		return cl.Tier.Mode
+	}
+	if cl.Mode != "" {
+		return cl.Mode
+	}
+	return "off"
+}
+
+// EffectiveSeverityMode returns the active severity classification mode, or "off".
+func (cl ClassifierConfig) EffectiveSeverityMode() string {
+	if cl.Severity.Enabled == nil || !*cl.Severity.Enabled || cl.Severity.Mode == "" {
+		return "off"
+	}
+	return cl.Severity.Mode
+}
+
+// EffectivePrimary returns the resolved primary backend configuration, falling
+// back to legacy top-level primary_url and timeout_seconds when unset.
+func (cl ClassifierConfig) EffectivePrimary() ClassifierBackendConfig {
+	p := cl.Primary
+	if p.URL == "" && cl.PrimaryURL != "" {
+		p.URL = cl.PrimaryURL
+	}
+	if p.TimeoutSeconds == nil && cl.TimeoutSeconds != nil {
+		v := *cl.TimeoutSeconds
+		p.TimeoutSeconds = &v
+	}
+	return p
+}
+
+// HasFailover reports whether a failover classifier backend URL is configured.
+func (cl ClassifierConfig) HasFailover() bool {
+	return cl.Failover.URL != ""
 }
 
 // StopRuleConfig configures repeated-rejection stop limits.
@@ -400,6 +480,16 @@ func (c *Config) ValidateRuntimeFiles() error {
 	}
 	if c.Triggers.WebhookSecretFile != "" {
 		if err := ValidatePrivateFile(c.Triggers.WebhookSecretFile); err != nil {
+			return err
+		}
+	}
+	if c.Classifier.Primary.APIKeyFile != "" {
+		if err := ValidatePrivateFile(c.Classifier.Primary.APIKeyFile); err != nil {
+			return err
+		}
+	}
+	if c.Classifier.Failover.APIKeyFile != "" {
+		if err := ValidatePrivateFile(c.Classifier.Failover.APIKeyFile); err != nil {
 			return err
 		}
 	}
@@ -866,45 +956,146 @@ func validateRepoSlug(repo, field string) error {
 
 func (cl *ClassifierConfig) validate() error {
 	switch cl.Mode {
-	case "", "off":
-		if cl.PrimaryURL != "" {
-			if err := validateBaseURL(cl.PrimaryURL, "classifier.primary_url"); err != nil {
-				return err
-			}
+	case "", "off", "shadow", "advise", "escalate_only":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("classifier.mode %q is invalid", cl.Mode))
+	}
+	switch cl.Tier.Mode {
+	case "", "off", "shadow", "advise", "escalate_only":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("classifier.tier.mode %q is invalid", cl.Tier.Mode))
+	}
+	switch cl.Severity.Mode {
+	case "", "off", "shadow", "advise":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("classifier.severity.mode %q is invalid", cl.Severity.Mode))
+	}
+	if cl.Severity.Enabled != nil && *cl.Severity.Enabled {
+		if cl.Severity.Mode != "shadow" && cl.Severity.Mode != "advise" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier.severity.mode must be 'shadow' or 'advise' when severity.enabled is true")
 		}
-		if err := validateThresholdIfSet(cl.Threshold); err != nil {
-			return err
-		}
-		if err := requirePositiveIntIfSet(cl.MaxStateChars, "classifier.max_state_chars"); err != nil {
-			return err
-		}
-		return requirePositiveIntIfSet(cl.TimeoutSeconds, "classifier.timeout_seconds")
-	case "shadow", "escalate_only":
+	} else if cl.Severity.Mode == "shadow" || cl.Severity.Mode == "advise" {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier.severity.enabled must be true when severity.mode is active")
+	}
+
+	if cl.PrimaryURL != "" && cl.Primary.URL != "" {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier allows only one of primary_url or primary.url")
+	}
+	if cl.PrimaryURL != "" {
 		if err := validateBaseURL(cl.PrimaryURL, "classifier.primary_url"); err != nil {
 			return err
+		}
+	}
+	if cl.Primary.isConfigured() {
+		if err := validateClassifierBackend(cl.EffectivePrimary(), "classifier.primary"); err != nil {
+			return err
+		}
+	}
+	hasPrimary := cl.PrimaryURL != "" || cl.Primary.URL != ""
+	if cl.Failover.isConfigured() {
+		if !hasPrimary {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier.failover requires a primary backend")
+		}
+		if err := validateClassifierBackend(cl.Failover, "classifier.failover"); err != nil {
+			return err
+		}
+	}
+
+	if cl.Mode == "shadow" || cl.Mode == "advise" || cl.Mode == "escalate_only" {
+		if !hasPrimary {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier primary URL is required when classifier.mode is active")
 		}
 		if cl.Threshold == nil {
 			v := defaultClassifierThresh
 			cl.Threshold = &v
 		}
-		if err := validateThresholdIfSet(cl.Threshold); err != nil {
-			return err
-		}
 		if cl.MaxStateChars == nil {
 			v := defaultClassifierChars
 			cl.MaxStateChars = &v
-		}
-		if err := requirePositiveIntIfSet(cl.MaxStateChars, "classifier.max_state_chars"); err != nil {
-			return err
 		}
 		if cl.TimeoutSeconds == nil {
 			v := defaultClassifierTimeout
 			cl.TimeoutSeconds = &v
 		}
-		return requirePositiveIntIfSet(cl.TimeoutSeconds, "classifier.timeout_seconds")
-	default:
-		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("classifier.mode %q is invalid", cl.Mode))
 	}
+	if (cl.EffectiveTierMode() != "off" || cl.EffectiveSeverityMode() != "off") && !hasPrimary {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, "classifier primary URL is required when tier or severity classification is active")
+	}
+
+	for _, err := range []error{
+		validateThresholdIfSet(cl.Threshold),
+		requirePositiveIntIfSet(cl.MaxStateChars, "classifier.max_state_chars"),
+		requirePositiveIntIfSet(cl.TimeoutSeconds, "classifier.timeout_seconds"),
+		validateThresholdIfSet(cl.Tier.Threshold),
+		requirePositiveIntIfSet(cl.Tier.MaxStateChars, "classifier.tier.max_state_chars"),
+		validateThresholdIfSet(cl.Severity.Threshold),
+		requirePositiveIntIfSet(cl.Severity.MaxStateChars, "classifier.severity.max_state_chars"),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateClassifierBackend(b ClassifierBackendConfig, field string) error {
+	if b.Name != "" && !reviewerNameRe.MatchString(b.Name) {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.name %q must match %s", field, b.Name, reviewerNameRe.String()))
+	}
+	if err := validateBaseURL(b.URL, field+".url"); err != nil {
+		return err
+	}
+	if b.APIKeyEnv != "" && b.APIKeyFile != "" {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s allows only one of api_key_env or api_key_file", field))
+	}
+	if b.APIKeyEnv != "" {
+		if err := validateEnvVarName(b.APIKeyEnv, field+".api_key_env"); err != nil {
+			return err
+		}
+	}
+	if b.APIKeyFile != "" {
+		if err := validatePrivateFilePath(b.APIKeyFile, field+".api_key_file"); err != nil {
+			return err
+		}
+	}
+	if b.HealthPath != "" {
+		if err := validateClassifierPath(b.HealthPath, field+".health_path"); err != nil {
+			return err
+		}
+	}
+	if b.ClassifyPath != "" {
+		if err := validateClassifierPath(b.ClassifyPath, field+".classify_path"); err != nil {
+			return err
+		}
+	}
+	if err := requirePositiveIntIfSet(b.MaxQueued, field+".max_queued"); err != nil {
+		return err
+	}
+	if err := requirePositiveIntIfSet(b.HealthTimeoutSec, field+".health_timeout_seconds"); err != nil {
+		return err
+	}
+	if err := requirePositiveIntIfSet(b.TimeoutSeconds, field+".timeout_seconds"); err != nil {
+		return err
+	}
+	if b.CooldownSeconds != nil && *b.CooldownSeconds < 0 {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.cooldown_seconds must be non-negative", field))
+	}
+	return nil
+}
+
+func validateClassifierPath(p, field string) error {
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "?#") {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must start with '/' and omit query/fragment", field))
+	}
+	for i := range len(p) {
+		if p[i] <= 0x20 || p[i] == 0x7f {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not contain whitespace or control characters", field))
+		}
+	}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not contain '..' segments", field))
+	}
+	return nil
 }
 
 func (s StopRuleConfig) validate() error {
