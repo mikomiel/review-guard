@@ -236,17 +236,16 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	var attempt *receipt.Attempt
 	var receiptID receipt.Identity
 	if e.writesReceipt(req, pr) {
+		// First, so that no decision of this run uses a state that is too old.
+		t = time.Now()
+		status, code = stepStatus(receipt.Prune(e.stateDir))
+		tel.step("prune_receipts", status, time.Since(t), code)
+
 		t = time.Now()
 		resume := false
 		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
 			if attempt, err = e.openReceipt(req, receiptID); err == nil {
 				defer attempt.Close()
-				// Runs before the Close, so it cannot remove the receipt of this run.
-				defer func() {
-					t := time.Now()
-					status, code := stepStatus(receipt.Prune(e.stateDir))
-					tel.step("prune_receipts", status, time.Since(t), code)
-				}()
 				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
 			}
 		}

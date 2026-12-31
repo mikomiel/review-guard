@@ -79,7 +79,7 @@ The identity of a receipt digests all inputs of the review, not only the commits
 
 A review with more findings than a receipt can keep is posted as it is stored, with a note. The posted text is therefore always the text of the receipt, and a lost POST can be settled.
 
-At its end, a run removes every document that nobody wrote for 30 days, together with its lock file, whatever its state (`receipt.Prune`). Streaks and damaged documents are included, and a lock file without a document goes at the same age. Only a `publication_uncertain` receipt stays, because it is the only record of a post that may exist. On non-Unix systems nothing is removed, because a run cannot see the lock of another process there.
+Before it reads its receipt, a run removes every document that nobody wrote for 30 days, together with its lock file, whatever its state (`receipt.Prune`). Streaks and damaged documents are included, and a lock file without a document goes at the same age. Only a `publication_uncertain` receipt stays, because it is the only record of a post that may exist. On non-Unix systems nothing is removed, because a run cannot see the lock of another process there.
 
 A file is removed only under its exclusive lock, the document first and the lock file last. Another process can still have the removed lock file open. Therefore each lock counts only after a check that the name still refers to the locked file; if not, the process opens the file again. The directory is read in batches. There is no limit for the time of one cleanup: it looks only at the age of a recent file, and the rule itself keeps the number of files small.
 

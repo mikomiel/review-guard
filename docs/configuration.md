@@ -209,8 +209,8 @@ not posted twice. A receipt holds the review result, findings included.
   first. For a larger review the result has `findings_omitted`. The posted text
   holds at most 60,000 bytes. It leaves out whole findings, blocking ones last,
   and says how many findings are missing in total.
-- Each run with a receipt removes, at its end, every document in the directory
-  that nobody wrote for 30 days, together with its lock file. This includes
+- Each run with a receipt first removes every document in the directory that
+  nobody wrote for 30 days, together with its lock file. This includes
   damaged documents and the rejection streaks of the stop rule. A lock file
   without a document goes at the same age. The time is fixed.
 - One document stays: a receipt in state `publication_uncertain`, because it is

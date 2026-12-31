@@ -132,6 +132,17 @@ func TestOldReceiptsAndStreaksAreRemoved(t *testing.T) {
 	h.want(6, 6)
 }
 
+// No other run has to come first: an old streak never reaches the stop rule.
+func TestOldStreakDoesNotDemote(t *testing.T) {
+	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
+	h.reject(1, 2)
+	h.age()
+	h.reject(3)
+	if got := h.streak(); got != 1 {
+		t.Fatalf("streak = %d, want 1", got)
+	}
+}
+
 // The streak is gone, but an uncertain rejection still counts once it is proven.
 func TestUncertainReceiptOutlivesItsStreak(t *testing.T) {
 	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
