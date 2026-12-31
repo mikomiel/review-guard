@@ -13,6 +13,7 @@ Usage: review-guard [options] [command]
 Commands:
   config init    Write a starter TOML configuration
   doctor         Validate configuration, local git, and optional forge probe
+  eval           Score reviewers on your own cases
   init-app       Generate a least-privilege GitHub App Manifest
   review         Run an exact-head pull request review
   verify         Verify forge identity, pull request SHAs, and compare diff
@@ -165,6 +166,26 @@ CLI flag/argument validation errors (missing `--config`, invalid `--post`, unkno
 
 > Note: Subprocess CLI reviewer adapters (M2.2) and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`. During fallback chains, non-`direct` reviewers return `REVIEWER_UNAVAILABLE` so fallback advances to the next configured reviewer.
 
+### `eval`
+
+Runs configured reviewers on a local corpus and scores the results. It never contacts a forge. See [Test reviewers on your own cases](evals.md).
+
+```text
+Usage: review-guard eval --corpus FILE --config FILE [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--corpus FILE` | required | JSON corpus file. |
+| `--config FILE` | required | Path to the TOML configuration file. |
+| `--reviewer NAMES` | `@routing` | Comma list of reviewer names. `@routing` runs the configured tiers, fallbacks, and stages. |
+| `--runs N` | `1` | Reviews of each case by each reviewer (1-100). |
+| `--only ID` | `""` | Run only the case with this id. |
+| `--output FILE` | `""` | Also write the JSON report to this new file. |
+| `--accept-cost` | `false` | Agree to paid model calls. Without it the command prints the plan and exits `2`. |
+| `--max-calls N` | `0` | Hard limit on model calls. With `--accept-cost` it must be at least the number of planned reviews. |
+| `--include-findings` | `false` | Copy finding text into the report. It can quote private code. |
+
 ## `review-guard.v1` Result Schema
 
 Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
@@ -276,13 +297,15 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 
 ### Reviewer Execution (8)
 
+"Retryable" means that a fallback chain goes on to its next reviewer. It does not go on when the model already wrote answer text, because that text can be a rejection. See [architecture](architecture.md) for what counts as answer text.
+
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
 | `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
 | `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
-| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
+| `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`, or a CLI message with one of these stop reasons). *(Retryable for fallback only when the cut turn has no answer text.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |

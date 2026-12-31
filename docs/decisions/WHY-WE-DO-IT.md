@@ -89,8 +89,8 @@ An entry is never rewritten: a new entry supersedes it.
 ## WHY-007: Good changes belong in every benchmark
 
 - **Status:** active, 2026-12-31
-- **Decision:** Each `eval` set must contain changes that need no fix. Planned, not
-  built yet.
+- **Decision:** Each `eval` set must contain changes that need no fix. `eval` has the
+  case kind `clean` and reports it apart, but it does not refuse a set without one.
 - **Why:** A prompt that reports everything finds more defects and also stops good work.
   Without good changes in the set, that prompt looks best.
 - **Rejected:** not recorded
@@ -140,3 +140,19 @@ An entry is never rewritten: a new entry supersedes it.
   See [measurements](../research-reports/2026-12-31-review-measurements.md).
 - **Revisit when:** A labelled test on the user's own code shows fewer wrong blocks than
   the classes of the reviewer. `eval` must make that test easy.
+
+## WHY-011: An answer that nobody can read stops the chain
+
+- **Status:** active, 2026-12-31
+- **Decision:** When a reviewer fails, the next one runs only if the failed run has no
+  answer text. The engine looks at the structure of the output, never at words in it.
+- **Why:** A reviewer can write a rejection and then fail: the answer is cut, the program
+  hangs, or it exits with an error. If the next reviewer then approves, the rejection is
+  lost and nobody knows.
+- **Rejected:** Going on after every retryable failure, which hid the rejection. Counting
+  a remark before a tool call as an answer, because then almost no failed CLI run could
+  fall back.
+- **Evidence:** A replay of such a stream ended in the approval of the second reviewer.
+  We do not know how often this happens in real reviews. See
+  [architecture](../architecture.md) and pull request #49.
+- **Revisit when:** A cut answer can be read well enough to use its verdict.

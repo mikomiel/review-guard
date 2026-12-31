@@ -81,6 +81,7 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - [GitHub App setup](docs/github-app-setup.md) — least-privilege manifest, tokens, keys, and `--probe`.
 - [Configuration reference](docs/configuration.md) — strict TOML schema, defaults, and planned sections.
 - [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
+- [Evaluation](docs/evals.md) - test reviewers, models, and stages on your own cases.
 - [Architecture](docs/architecture.md) — 10-step exact-head lifecycle, confinement, framing, and locking.
 - [Why we do it](docs/decisions/WHY-WE-DO-IT.md) and [why we won't do it](docs/decisions/WHY-WE-WONT-DO-IT.md) — design decisions, rejected ideas, and the evidence for both.
 - [Releases](docs/releases.md) — release channels, checksums, provenance attestations, and roadmap.
