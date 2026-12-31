@@ -21,8 +21,12 @@ type streamResult struct {
 	lastStopReason    string
 	model             string
 	usage             contract.Usage
+	msgUsage          contract.Usage
+	termUsage         contract.Usage
 	filesRead         []contract.FileRead
 	sawUsageField     bool
+	sawMsgUsage       bool
+	sawTermUsage      bool
 	sawPositiveUse    bool
 	sawProgressEvnt   bool
 	sawTerminal       bool
@@ -88,7 +92,18 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 		}
 	}
 
+	toolCalls := out.usage.ToolCalls
+	if out.sawTermUsage {
+		out.usage = out.termUsage
+		out.sawUsageField = true
+	} else {
+		out.usage = out.msgUsage
+		out.sawUsageField = out.sawMsgUsage
+	}
+	out.usage.ToolCalls = toolCalls
+
 	totalTokens := out.usage.InputTokens + out.usage.OutputTokens + out.usage.CacheReadTokens + out.usage.CacheWriteTokens
+	out.sawPositiveUse = totalTokens > 0
 	if totalBytes == 0 {
 		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "CLI reviewer produced no output")
 	}
@@ -153,7 +168,7 @@ func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.File
 	}
 
 	extractModel(ev, out)
-	extractUsage(ev, out)
+	extractUsage(lowerType, ev, out)
 	handleToolEvents(lowerType, ev, out, seenFiles, seenCalls, pendingReads)
 
 	if isProgressEvent(lowerType, ev) {
@@ -195,36 +210,48 @@ func extractModel(ev map[string]any, out *streamResult) {
 	}
 }
 
-func extractUsage(ev map[string]any, out *streamResult) {
-	if u, ok := ev["usage"].(map[string]any); ok {
-		addUsageMap(u, out)
-	}
-	if msg, ok := ev["message"].(map[string]any); ok {
-		if u, ok := msg["usage"].(map[string]any); ok {
-			addUsageMap(u, out)
-		}
-	}
-	if stats, ok := ev["stats"].(map[string]any); ok {
-		addUsageMap(stats, out)
+func isTerminalUsageEvent(lowerType string) bool {
+	switch lowerType {
+	case "result", "agent_end", "turn.completed", "done", "final":
+		return true
+	default:
+		return false
 	}
 }
 
-func addUsageMap(u map[string]any, out *streamResult) {
+func extractUsage(lowerType string, ev map[string]any, out *streamResult) {
+	dst := &out.msgUsage
+	saw := &out.sawMsgUsage
+	if isTerminalUsageEvent(lowerType) {
+		dst = &out.termUsage
+		saw = &out.sawTermUsage
+	}
+	if u, ok := ev["usage"].(map[string]any); ok {
+		addUsageMap(u, dst, saw)
+	}
+	if msg, ok := ev["message"].(map[string]any); ok {
+		if u, ok := msg["usage"].(map[string]any); ok {
+			addUsageMap(u, dst, saw)
+		}
+	}
+	if stats, ok := ev["stats"].(map[string]any); ok {
+		addUsageMap(stats, dst, saw)
+	}
+}
+
+func addUsageMap(u map[string]any, dst *contract.Usage, saw *bool) {
 	in := readInt64(u, "input_tokens", "prompt_tokens")
 	outTok := readInt64(u, "output_tokens", "completion_tokens")
 	cacheRead := readInt64(u, "cache_read_input_tokens", "cache_read_tokens", "cached_input_tokens")
 	cacheWrite := readInt64(u, "cache_creation_input_tokens", "cache_write_tokens")
 
 	if in.present || outTok.present || cacheRead.present || cacheWrite.present {
-		out.sawUsageField = true
+		*saw = true
 	}
-	out.usage.InputTokens += in.val
-	out.usage.OutputTokens += outTok.val
-	out.usage.CacheReadTokens += cacheRead.val
-	out.usage.CacheWriteTokens += cacheWrite.val
-	if in.val+outTok.val+cacheRead.val+cacheWrite.val > 0 {
-		out.sawPositiveUse = true
-	}
+	dst.InputTokens += in.val
+	dst.OutputTokens += outTok.val
+	dst.CacheReadTokens += cacheRead.val
+	dst.CacheWriteTokens += cacheWrite.val
 }
 
 type intField struct {

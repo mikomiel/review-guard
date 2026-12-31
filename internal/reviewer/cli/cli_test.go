@@ -795,6 +795,111 @@ func TestNDJSONTerminalEventsAndToolAccounting(t *testing.T) {
 			t.Fatalf("verified ToolCalls=%d filesRead=%+v, want 8 and %+v", r3.usage.ToolCalls, r3.filesRead, want)
 		}
 	})
+
+	t.Run("terminal_usage_replaces_per_message_usage", func(t *testing.T) {
+		// (a) Claude assistant message.usage + terminal result.usage must not double-count.
+		claudeStream := strings.Join([]string{
+			marshalEv(map[string]any{
+				"type": "assistant",
+				"message": map[string]any{
+					"role":    "assistant",
+					"usage":   map[string]any{"input_tokens": 50, "output_tokens": 10},
+					"content": []any{map[string]any{"type": "tool_use", "id": "c1", "name": "read", "input": map[string]any{"path": "a.go"}}},
+				},
+			}),
+			marshalEv(map[string]any{
+				"type": "user",
+				"message": map[string]any{
+					"role":    "user",
+					"content": []any{map[string]any{"type": "tool_result", "tool_use_id": "c1", "is_error": false}},
+				},
+			}),
+			marshalEv(map[string]any{
+				"type": "assistant",
+				"message": map[string]any{
+					"role":    "assistant",
+					"usage":   map[string]any{"input_tokens": 80, "output_tokens": 20},
+					"content": []any{map[string]any{"type": "text", "text": approveJSON}},
+				},
+			}),
+			marshalEv(map[string]any{
+				"type":   "result",
+				"usage":  map[string]any{"input_tokens": 130, "output_tokens": 30},
+				"result": approveJSON,
+			}),
+		}, "\n") + "\n"
+		cr, err := reduceNDJSONStream(context.Background(), strings.NewReader(claudeStream), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("claudeStream: %v", err)
+		}
+		if cr.usage.InputTokens != 130 || cr.usage.OutputTokens != 30 || cr.usage.ToolCalls != 1 {
+			t.Fatalf("claudeStream usage = %+v, want input=130 output=30 tool_calls=1", cr.usage)
+		}
+
+		// (b) pi message_end usage + agent_end aggregate usage replaces per-message usage while preserving ToolCalls.
+		piStream := strings.Join([]string{
+			`{"type":"tool_execution_start","toolCallId":"p1","toolName":"read","args":{"path":"p.go"}}`,
+			`{"type":"tool_execution_end","toolCallId":"p1","is_error":false}`,
+			marshalEv(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role":       "assistant",
+					"stopReason": "stop",
+					"usage":      map[string]any{"input_tokens": 40, "output_tokens": 5},
+					"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+				},
+			}),
+			marshalEv(map[string]any{
+				"type":      "agent_end",
+				"willRetry": false,
+				"usage":     map[string]any{"input_tokens": 95, "output_tokens": 12, "cache_read_input_tokens": 20},
+			}),
+		}, "\n") + "\n"
+		pr, err := reduceNDJSONStream(context.Background(), strings.NewReader(piStream), maxStdoutBytes, false, nil, nil)
+		if err != nil {
+			t.Fatalf("piStream: %v", err)
+		}
+		if pr.usage.InputTokens != 95 || pr.usage.OutputTokens != 12 || pr.usage.CacheReadTokens != 20 || pr.usage.ToolCalls != 1 {
+			t.Fatalf("piStream usage = %+v, want input=95 output=12 cache_read=20 tool_calls=1", pr.usage)
+		}
+
+		// (c) Zero terminal usage overrides positive per-message usage and fails closed.
+		zeroTerm := strings.Join([]string{
+			marshalEv(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role":       "assistant",
+					"stopReason": "stop",
+					"usage":      map[string]any{"input_tokens": 40, "output_tokens": 5},
+					"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+				},
+			}),
+			`{"type":"agent_end","willRetry":false,"usage":{"input_tokens":0,"output_tokens":0}}`,
+		}, "\n") + "\n"
+		_, err = reduceNDJSONStream(context.Background(), strings.NewReader(zeroTerm), maxStdoutBytes, false, nil, nil)
+		assertRefusal(t, err, contract.RefusalReviewerNotStarted)
+
+		// (d) Absent terminal usage falls back to accumulated per-message usage.
+		noTermUsage := strings.Join([]string{
+			marshalEv(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role":       "assistant",
+					"stopReason": "stop",
+					"usage":      map[string]any{"input_tokens": 40, "output_tokens": 5},
+					"content":    []any{map[string]any{"type": "text", "text": approveJSON}},
+				},
+			}),
+			`{"type":"agent_end","willRetry":false}`,
+		}, "\n") + "\n"
+		nr, err := reduceNDJSONStream(context.Background(), strings.NewReader(noTermUsage), maxStdoutBytes, true, nil, nil)
+		if err != nil {
+			t.Fatalf("noTermUsage: %v", err)
+		}
+		if nr.usage.InputTokens != 40 || nr.usage.OutputTokens != 5 {
+			t.Fatalf("noTermUsage usage = %+v, want input=40 output=5", nr.usage)
+		}
+	})
 }
 
 func TestAdaptersArgvVibeHomeAndNoShell(t *testing.T) {

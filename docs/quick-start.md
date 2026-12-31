@@ -4,10 +4,11 @@ This guide walks a fresh user from building `review-guard` to running a dry-run
 and posted exact-head GitHub pull request review using the implemented M1 CLI
 and built-in `direct` reviewer.
 
-> **Status:** Nothing is released until a tagged release says so. Features from
-> M2–M4 (CLI reviewer adapters, poller/webhook/action/MCP modes, Forgejo,
-> multi-tier routing, classifier, and stop rule) are planned and not yet
-> implemented.
+> **Status:** Nothing is released until a tagged release says so. Tiered
+> routing (M2.1), external CLI reviewer adapters with optional Linux `bwrap`
+> sandboxing (M2.2), and the stdio MCP server/PyPI wheels (M2.3) are implemented
+> on `main`. Features from M3–M4 (poller/webhook/action modes, Forgejo,
+> classifier, and stop rule) are planned and not yet implemented.
 
 ## Prerequisites
 
