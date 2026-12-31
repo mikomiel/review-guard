@@ -953,3 +953,77 @@ default_reviewer = "r"
 		})
 	}
 }
+
+func TestTriggersWebhookConfigDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Parse([]byte(minimalValidTOML))
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if cfg.Triggers.ListenAddr != defaultWebhookListenAddr {
+		t.Fatalf("ListenAddr = %q, want %q", cfg.Triggers.ListenAddr, defaultWebhookListenAddr)
+	}
+	if cfg.Triggers.MaxConcurrent == nil || *cfg.Triggers.MaxConcurrent != defaultWebhookMaxConcurrent {
+		t.Fatalf("MaxConcurrent = %v, want %d", cfg.Triggers.MaxConcurrent, defaultWebhookMaxConcurrent)
+	}
+	if cfg.Triggers.WebhookMaxBodyBytes == nil || *cfg.Triggers.WebhookMaxBodyBytes != defaultWebhookMaxBodyBytes {
+		t.Fatalf("WebhookMaxBodyBytes = %v, want %d", cfg.Triggers.WebhookMaxBodyBytes, defaultWebhookMaxBodyBytes)
+	}
+	if cfg.Triggers.DedupMaxEntries == nil || *cfg.Triggers.DedupMaxEntries != defaultWebhookDedupMaxEntries {
+		t.Fatalf("DedupMaxEntries = %v, want %d", cfg.Triggers.DedupMaxEntries, defaultWebhookDedupMaxEntries)
+	}
+	if cfg.Triggers.CommandPrefix != "" {
+		t.Fatalf("CommandPrefix = %q, want empty", cfg.Triggers.CommandPrefix)
+	}
+
+	validTOML := minimalValidTOML + `
+[triggers]
+listen_addr = "[::1]:9090"
+max_concurrent = 64
+webhook_max_body_bytes = 10485760
+dedup_max_entries = 100000
+command_prefix = "/review-guard"
+`
+	cfg, err = Parse([]byte(validTOML))
+	if err != nil {
+		t.Fatalf("Parse valid webhook triggers: %v", err)
+	}
+	if cfg.Triggers.ListenAddr != "[::1]:9090" || *cfg.Triggers.MaxConcurrent != 64 || *cfg.Triggers.WebhookMaxBodyBytes != 10<<20 || *cfg.Triggers.DedupMaxEntries != 100000 || cfg.Triggers.CommandPrefix != "/review-guard" {
+		t.Fatalf("unexpected webhook triggers: %+v", cfg.Triggers)
+	}
+
+	var repos26 []string
+	for i := range 26 {
+		repos26 = append(repos26, `"example-org/repo-`+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))+`"`)
+	}
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{"too-many-repositories", "repositories = [" + strings.Join(repos26, ", ") + "]"},
+		{"listen-missing-port", `listen_addr = "127.0.0.1"`},
+		{"listen-port-zero", `listen_addr = "127.0.0.1:0"`},
+		{"listen-port-plus", `listen_addr = "127.0.0.1:+8080"`},
+		{"listen-port-65536", `listen_addr = "127.0.0.1:65536"`},
+		{"listen-whitespace", `listen_addr = " 127.0.0.1:8080 "`},
+		{"listen-control", "listen_addr = \"127.0.0.1:8080\\u0007\""},
+		{"max-concurrent-zero", "max_concurrent = 0"},
+		{"max-concurrent-65", "max_concurrent = 65"},
+		{"body-too-small", "webhook_max_body_bytes = 1023"},
+		{"body-too-large", "webhook_max_body_bytes = 10485761"},
+		{"dedup-too-small", "dedup_max_entries = 63"},
+		{"dedup-too-large", "dedup_max_entries = 100001"},
+		{"prefix-no-slash", `command_prefix = "review-guard"`},
+		{"prefix-len-1", `command_prefix = "/"`},
+		{"prefix-space", `command_prefix = "/review guard"`},
+		{"prefix-control", "command_prefix = \"/review\\u000a\""},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(minimalValidTOML + "\n[triggers]\n" + tc.body + "\n"))
+			assertRefusal(t, err, contract.RefusalConfigInvalid)
+		})
+	}
+}
