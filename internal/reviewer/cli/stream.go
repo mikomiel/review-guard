@@ -55,6 +55,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 	var out streamResult
 	var totalBytes int64
 	seenFiles := make(map[contract.FileRead]struct{})
+	seenCalls := make(map[string]struct{})
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -74,7 +75,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			if err := applyNDJSONLine(trimmed, &out, seenFiles, onProgress, onTurnStart); err != nil {
+			if err := applyNDJSONLine(trimmed, &out, seenFiles, seenCalls, onProgress, onTurnStart); err != nil {
 				return streamResult{}, err
 			}
 		}
@@ -120,7 +121,7 @@ func readBoundedLine(br *bufio.Reader, maxLen int64) (line []byte, eof bool, ove
 	}
 }
 
-func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, onProgress, onTurnStart func()) error {
+func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, onProgress, onTurnStart func()) error {
 	var ev map[string]any
 	if err := json.Unmarshal(line, &ev); err != nil {
 		return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer emitted invalid NDJSON event")
@@ -151,7 +152,7 @@ func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.File
 
 	extractModel(ev, out)
 	extractUsage(ev, out)
-	extractFilesRead(ev, out, seenFiles)
+	extractFilesRead(lowerType, ev, out, seenFiles, seenCalls)
 
 	if isProgressEvent(lowerType, ev) {
 		out.sawProgressEvnt = true
@@ -245,10 +246,12 @@ func readInt64(m map[string]any, keys ...string) intField {
 	return intField{}
 }
 
-func extractFilesRead(ev map[string]any, out *streamResult, seen map[contract.FileRead]struct{}) {
+func extractFilesRead(lowerType string, ev map[string]any, out *streamResult, seen map[contract.FileRead]struct{}, seenCalls map[string]struct{}) {
 	// Top-level tool event (pi, vibe, generic).
 	if name := firstString(ev, "toolName", "tool_name", "tool"); isInspectionTool(name) {
-		out.usage.ToolCalls++
+		id := firstString(ev, "toolCallId", "tool_call_id", "call_id", "id")
+		isInit := lowerType == "tool_execution_start" || lowerType == "tool_call" || lowerType == "tool_use"
+		recordToolCall(id, isInit, out, seenCalls)
 		if args := firstMap(ev, "args", "input", "arguments"); args != nil {
 			recordFileRead(args, out, seen)
 		}
@@ -256,8 +259,9 @@ func extractFilesRead(ev map[string]any, out *streamResult, seen map[contract.Fi
 	// Nested item (codex).
 	if item, ok := ev["item"].(map[string]any); ok {
 		if name := firstString(item, "tool", "tool_name", "name"); isInspectionTool(name) {
+			id := firstString(item, "id", "call_id", "tool_call_id", "toolCallId")
+			recordToolCall(id, lowerType == "item.started", out, seenCalls)
 			if args := firstMap(item, "arguments", "args", "input"); args != nil {
-				out.usage.ToolCalls++
 				recordFileRead(args, out, seen)
 			}
 		}
@@ -278,12 +282,27 @@ func extractFilesRead(ev map[string]any, out *streamResult, seen map[contract.Fi
 				if !isInspectionTool(name) {
 					continue
 				}
-				out.usage.ToolCalls++
+				id := firstString(block, "id", "toolCallId", "tool_call_id", "call_id")
+				recordToolCall(id, true, out, seenCalls)
 				if args := firstMap(block, "input", "args", "arguments"); args != nil {
 					recordFileRead(args, out, seen)
 				}
 			}
 		}
+	}
+}
+
+func recordToolCall(id string, isInit bool, out *streamResult, seenCalls map[string]struct{}) {
+	if id != "" {
+		if _, dup := seenCalls[id]; dup {
+			return
+		}
+		seenCalls[id] = struct{}{}
+		out.usage.ToolCalls++
+		return
+	}
+	if isInit {
+		out.usage.ToolCalls++
 	}
 }
 
@@ -322,37 +341,58 @@ func recordFileRead(args map[string]any, out *streamResult, seen map[contract.Fi
 	out.filesRead = append(out.filesRead, entry)
 }
 
+// extractFinalText accepts verdict text strictly from explicit terminal
+// assistant/result events, never from tool calls, tool outputs, or non-terminal
+// events that happen to carry a "result" or "final_output" field.
 func extractFinalText(lowerType string, ev map[string]any) string {
-	if s, ok := ev["result"].(string); ok && strings.TrimSpace(s) != "" {
-		return s
-	}
-	if s, ok := ev["final_output"].(string); ok && strings.TrimSpace(s) != "" {
-		return s
-	}
-	if item, ok := ev["item"].(map[string]any); ok {
-		if itype, _ := item["type"].(string); strings.EqualFold(itype, "agent_message") {
-			if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
-				return s
+	switch lowerType {
+	case "result":
+		if isErr, _ := ev["is_error"].(bool); isErr {
+			return ""
+		}
+		if s, ok := ev["result"].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	case "message_end":
+		if msg, ok := ev["message"].(map[string]any); ok {
+			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
+				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
+					return s
+				}
 			}
 		}
-	}
-	if msg, ok := ev["message"].(map[string]any); ok {
-		role, _ := msg["role"].(string)
-		if role == "" || strings.EqualFold(role, "assistant") {
-			if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
-				return s
+	case "turn.completed":
+		if s, ok := ev["final_output"].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+		if msg, ok := ev["message"].(map[string]any); ok {
+			if role, _ := msg["role"].(string); strings.EqualFold(role, "assistant") {
+				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
+					return s
+				}
 			}
 		}
-	}
-	if lowerType == "assistant" || lowerType == "message" || lowerType == "message_end" || lowerType == "final" || lowerType == "done" {
-		if s := extractContentText(ev["content"]); strings.TrimSpace(s) != "" {
-			return s
-		}
-		if s, ok := ev["text"].(string); ok && strings.TrimSpace(s) != "" {
-			return s
-		}
-		if s, ok := ev["output"].(string); ok && strings.TrimSpace(s) != "" {
-			return s
+	case "item.completed":
+		if item, ok := ev["item"].(map[string]any); ok {
+			itype, _ := item["type"].(string)
+			switch strings.ToLower(itype) {
+			case "agent_message", "assistant_message":
+				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
+					return s
+				}
+				if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
+					return s
+				}
+			case "message":
+				if role, _ := item["role"].(string); strings.EqualFold(role, "assistant") {
+					if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
+						return s
+					}
+					if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
+						return s
+					}
+				}
+			}
 		}
 	}
 	return ""

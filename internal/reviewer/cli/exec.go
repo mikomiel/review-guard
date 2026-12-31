@@ -25,6 +25,7 @@ const (
 )
 
 var (
+	errStepTimeout = errors.New("cli reviewer step timeout")
 	ansiCSIRegex   = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 	ansiOSCRegex   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	ansiOtherRegex = regexp.MustCompile(`\x1b[@-Z\\-_]`)
@@ -98,6 +99,14 @@ func buildBwrapArgs(bwrapBin, snapshotDir, rwDir, targetBin string, targetArgs [
 	if err != nil {
 		return "", nil, err
 	}
+	resolvedTarget, err := filepath.EvalSymlinks(cleanTarget)
+	if err != nil {
+		return "", nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, "resolve target binary for bwrap")
+	}
+	targetInfo, err := os.Stat(resolvedTarget)
+	if err != nil || !targetInfo.Mode().IsRegular() {
+		return "", nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, "target binary for bwrap must be a regular file")
+	}
 
 	args := []string{
 		"--unshare-pid",
@@ -117,15 +126,15 @@ func buildBwrapArgs(bwrapBin, snapshotDir, rwDir, targetBin string, targetArgs [
 		"--ro-bind-try", "/etc/hosts", "/etc/hosts",
 	}
 
-	if binDir := filepath.Dir(cleanTarget); binDir != "" && binDir != "/" && !isUnderPrefix(binDir, "/usr") && !isUnderPrefix(binDir, "/bin") {
-		args = append(args, "--ro-bind", binDir, binDir)
+	if !isUnderPrefix(resolvedTarget, "/usr") && !isUnderPrefix(resolvedTarget, "/bin") && !isUnderPrefix(resolvedTarget, "/lib") && !isUnderPrefix(resolvedTarget, "/lib64") {
+		args = append(args, "--ro-bind", resolvedTarget, resolvedTarget)
 	}
 	args = append(args,
 		"--ro-bind", cleanSnap, cleanSnap,
 		"--bind", cleanRW, cleanRW,
 		"--chdir", cleanSnap,
 		"--",
-		cleanTarget,
+		resolvedTarget,
 	)
 	args = append(args, targetArgs...)
 	return resolved, args, nil
@@ -147,6 +156,9 @@ func cleanPathArg(p, label string) (string, error) {
 
 func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 	if err := ctx.Err(); err != nil {
+		if errors.Is(context.Cause(ctx), errStepTimeout) {
+			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
+		}
 		return streamResult{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", err)
 	}
 
@@ -192,6 +204,9 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 	waitErr := cmd.Wait()
 
 	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errStepTimeout) {
+			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerTimeout, "CLI reviewer timed out")
+		}
 		return streamResult{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", ctx.Err())
 	}
 	if cancelOnStreamErr {
@@ -215,6 +230,16 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 		return streamResult{}, streamErr
 	}
 	return streamRes, nil
+}
+
+func redactGenericPatterns(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := pemBlockRegex.ReplaceAllString(s, redactedText)
+	out = jwtRegex.ReplaceAllString(out, redactedText)
+	out = tokenLikeRegex.ReplaceAllString(out, redactedText)
+	return out
 }
 
 func redactText(s string, secrets []string) string {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -141,7 +142,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 	runCtx := ctx
 	if req.Timeout > 0 {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		runCtx, cancel = context.WithTimeoutCause(ctx, req.Timeout, errStepTimeout)
 		defer cancel()
 	}
 
@@ -209,6 +210,22 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 		filesRead = slices.Clone(v.FilesRead)
 	}
 
+	if verdictContainsConfiguredSecret(&v, streamRes.finalText, spec.secrets) {
+		return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "reviewer output contained a configured secret")
+	}
+
+	rawOut := streamRes.finalText
+	if scrubVerdictPatterns(&v) {
+		if filesRead != nil {
+			filesRead = slices.Clone(v.FilesRead)
+		}
+		if reEncoded, merr := contract.MarshalDeterministicJSON(v); merr == nil {
+			rawOut = string(reEncoded)
+		} else {
+			return reviewer.Result{}, contract.NewRefusal(contract.RefusalReviewerError, "failed to re-encode redacted reviewer output")
+		}
+	}
+
 	model := streamRes.model
 	if model == "" {
 		model = a.cfg.Model
@@ -218,11 +235,96 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (reviewer.Re
 
 	return reviewer.Result{
 		Verdict:   v,
-		RawOutput: streamRes.finalText,
+		RawOutput: rawOut,
 		Model:     model,
 		Usage:     usage,
 		FilesRead: filesRead,
 	}, nil
+}
+
+func verdictContainsConfiguredSecret(v *contract.Verdict, raw string, secrets []string) bool {
+	if containsConfiguredSecret(raw, secrets) {
+		return true
+	}
+	if v == nil {
+		return false
+	}
+	if containsConfiguredSecret(v.VerdictBasis, secrets) {
+		return true
+	}
+	for _, f := range v.Findings {
+		if containsConfiguredSecret(f.Path, secrets) ||
+			containsConfiguredSecret(f.Summary, secrets) ||
+			containsConfiguredSecret(f.Detail, secrets) ||
+			containsConfiguredSecret(f.Suggestion, secrets) {
+			return true
+		}
+	}
+	for _, ef := range v.EarlierFindings {
+		if containsConfiguredSecret(ef.Reference, secrets) || containsConfiguredSecret(ef.Summary, secrets) {
+			return true
+		}
+	}
+	for _, p := range v.FilesNotReviewed {
+		if containsConfiguredSecret(p, secrets) {
+			return true
+		}
+	}
+	for _, fr := range v.FilesRead {
+		if containsConfiguredSecret(fr.Path, secrets) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsConfiguredSecret(s string, secrets []string) bool {
+	if s == "" || len(secrets) == 0 {
+		return false
+	}
+	for _, sec := range secrets {
+		if len(sec) < 4 {
+			continue
+		}
+		if strings.Contains(s, sec) {
+			return true
+		}
+		if esc := url.QueryEscape(sec); esc != sec && strings.Contains(s, esc) {
+			return true
+		}
+		if esc := url.PathEscape(sec); esc != sec && strings.Contains(s, esc) {
+			return true
+		}
+	}
+	return false
+}
+
+func scrubVerdictPatterns(v *contract.Verdict) bool {
+	changed := false
+	scrub := func(s *string) {
+		if next := redactGenericPatterns(*s); next != *s {
+			*s = next
+			changed = true
+		}
+	}
+	scrub(&v.VerdictBasis)
+	for i := range v.Findings {
+		scrub(&v.Findings[i].Path)
+		scrub(&v.Findings[i].Summary)
+		scrub(&v.Findings[i].Detail)
+		scrub(&v.Findings[i].Suggestion)
+	}
+	for i := range v.EarlierFindings {
+		scrub(&v.EarlierFindings[i].Reference)
+		scrub(&v.EarlierFindings[i].Summary)
+	}
+	for i := range v.FilesNotReviewed {
+		scrub(&v.FilesNotReviewed[i])
+	}
+	for i := range v.FilesRead {
+		scrub(&v.FilesRead[i].Path)
+	}
+	return changed
 }
 
 func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysPrompt string, req reviewer.Request) (processSpec, error) {
