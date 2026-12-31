@@ -85,15 +85,30 @@ func TestUnusableAnswerAdvancesChain(t *testing.T) {
 // because a backend refuses such an answer itself and drops its text.
 func TestUnusableRejectionStopsChain(t *testing.T) {
 	t.Parallel()
+	// A new blocking word of the protocol must be added to the rule too.
+	for _, word := range []string{
+		string(contract.VerdictRequestChanges), string(contract.SeverityBlocker),
+		string(contract.SeverityImportant), string(contract.EarlierStillPresent),
+	} {
+		if !reviewer.NamesRejection(`{"x":"` + word + `"}`) {
+			t.Errorf("%s does not count as a rejection", word)
+		}
+	}
 	for name, tc := range map[string]struct {
 		answer string
 		want   contract.RefusalCode
 		stops  bool
 	}{
-		"rejection without a finding": {`{"verdict":"REQUEST_CHANGES"}`, contract.RefusalVerdictInconsistent, true},
+		"cut at the token limit after a rejection": {`{"verdict":"REQUEST_CHANGES","verdict_basis":"the lock`, contract.RefusalReviewerTruncated, true},
+		"cut at the token limit without one":       {`{"verdict":"APPR`, contract.RefusalReviewerTruncated, false},
+		"rejection without a finding":              {`{"verdict":"REQUEST_CHANGES"}`, contract.RefusalVerdictInconsistent, true},
 		"approval with a blocker": {`{"verdict":"APPROVE","verdict_basis":"b","findings":[{"severity":"BLOCKER","path":"a.go","line":1,"summary":"s"}]}`,
 			contract.RefusalVerdictInconsistent, true},
 		"incomplete with a blocking finding": {`{"verdict":"REVIEW_INCOMPLETE","verdict_basis":"b","findings":[{"severity":"IMPORTANT","path":"a.go","line":1,"summary":"s"}]}`,
+			contract.RefusalVerdictIncomplete, true},
+		"approval with an open earlier finding": {`{"verdict":"APPROVE","verdict_basis":"b","earlier_findings":[{"status":"still_present","reference":"r"}]}`,
+			contract.RefusalVerdictInconsistent, true},
+		"incomplete with an open earlier finding": {`{"verdict":"REVIEW_INCOMPLETE","verdict_basis":"b","earlier_findings":[{"status":"still_present","reference":"r"}]}`,
 			contract.RefusalVerdictIncomplete, true},
 		"fenced rejection":        {"```json\n{\"verdict\":\"REQUEST_CHANGES\"}\n```", contract.RefusalVerdictFenced, true},
 		"cut off rejection":       {`{"verdict":"REQUEST_CHANGES","findings":[{"sev`, contract.RefusalVerdictInvalid, true},
@@ -103,8 +118,13 @@ func TestUnusableRejectionStopsChain(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			finish := "stop"
+			if tc.want == contract.RefusalReviewerTruncated {
+				finish = "length"
+			}
 			body, err := contract.MarshalDeterministicJSON(map[string]any{"choices": []any{
-				map[string]any{"message": map[string]any{"role": "assistant", "content": tc.answer}}}})
+				map[string]any{"finish_reason": finish, "message": map[string]any{"role": "assistant", "content": tc.answer}}},
+				"usage": map[string]any{"prompt_tokens": 7, "completion_tokens": 3}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +149,7 @@ func TestUnusableRejectionStopsChain(t *testing.T) {
 			}
 			res, err := r.Run(context.Background(), RunRequest{SnapshotDir: t.TempDir(), UserPrompt: "review", ChangedPaths: []string{"main.go"}, DiffBytes: 10})
 			if !tc.stops {
-				if err != nil || res.PrimaryRefusal != tc.want || calls["secondary"] != 1 {
+				if err != nil || res.PrimaryRefusal != tc.want || calls["secondary"] != 1 || (finish == "stop" && res.Usage.InputTokens != 7+10) {
 					t.Fatalf("err = %v, primary refusal = %s, calls = %v; want the next reviewer", err, res.PrimaryRefusal, calls)
 				}
 				return

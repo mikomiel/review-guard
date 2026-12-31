@@ -151,7 +151,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
-			return reviewer.Result{}, cerr
+			return reviewer.Result{Usage: usage, NamesRejection: reviewer.NamesRejection(comp.Text)}, cerr
 		}
 		if req.OnProgress != nil {
 			req.OnProgress()
@@ -173,7 +173,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if len(comp.ToolCalls) == 0 {
 			parsed, verr := verdict.ParseAndValidate([]byte(comp.Text))
 			if verr != nil {
-				return reviewer.Result{NamesRejection: reviewer.NamesRejection(comp.Text)}, verr
+				return reviewer.Result{Usage: usage, NamesRejection: reviewer.NamesRejection(comp.Text)}, verr
 			}
 			// An APPROVE counts only when read calls returned the whole change.
 			if parsed.Verdict == contract.VerdictApprove {

@@ -212,7 +212,7 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 		return streamResult{}, contract.WrapRefusal(contract.RefusalCancelled, "CLI reviewer cancelled", ctx.Err())
 	}
 	if cancelOnStreamErr {
-		return streamResult{}, streamErr
+		return streamResult{namesRejection: streamRes.namesRejection}, streamErr
 	}
 	if cause := context.Cause(runCtx); cause != nil {
 		if ref, ok := errors.AsType[*contract.RefusalError](cause); ok {

@@ -224,7 +224,8 @@ type notRunError struct{ error }
 
 func (e notRunError) Unwrap() error { return e.error }
 
-// Complete sends one turn to the configured API family.
+// Complete sends one turn to the configured API family. Together with a
+// REVIEWER_TRUNCATED error it returns the partial text.
 func (c *Client) Complete(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
 	if err := ctx.Err(); err != nil {
 		return Completion{}, mapContextErr(ctx, err)
@@ -448,7 +449,7 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt string, messag
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "openai response contained no choices")
 	}
 	if parsed.Choices[0].FinishReason == "length" {
-		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "openai completion truncated at token limit")
+		return Completion{Text: parsed.Choices[0].Message.Content}, contract.NewRefusal(contract.RefusalReviewerTruncated, "openai completion truncated at token limit")
 	}
 
 	msg := parsed.Choices[0].Message
@@ -615,19 +616,18 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt string, mes
 	if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
 		return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "decode anthropic response: "+scrub(err.Error(), c.apiKey))
 	}
-	if parsed.StopReason == "max_tokens" {
-		return Completion{}, contract.NewRefusal(contract.RefusalReviewerTruncated, "anthropic completion truncated at max_tokens")
-	}
-
 	textParts := make([]string, 0)
+	for _, blk := range parsed.Content {
+		if blk.Type == "text" && blk.Text != "" {
+			textParts = append(textParts, blk.Text)
+		}
+	}
+	if parsed.StopReason == "max_tokens" {
+		return Completion{Text: strings.Join(textParts, "\n")}, contract.NewRefusal(contract.RefusalReviewerTruncated, "anthropic completion truncated at max_tokens")
+	}
 	calls := make([]ToolCall, 0)
 	for _, blk := range parsed.Content {
-		switch blk.Type {
-		case "text":
-			if blk.Text != "" {
-				textParts = append(textParts, blk.Text)
-			}
-		case "tool_use":
+		if blk.Type == "tool_use" {
 			if strings.TrimSpace(blk.Name) == "" {
 				return Completion{}, contract.NewRefusal(contract.RefusalReviewerMalformed, "anthropic tool_use block missing name")
 			}

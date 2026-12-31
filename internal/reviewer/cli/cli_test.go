@@ -258,6 +258,13 @@ func runHelperProcess(mode string, args []string) {
 		_, _ = os.Stdout.Write(append(ev, '\n'))
 		os.Exit(0)
 
+	case "cut-off-verdict":
+		line, _ := contract.MarshalDeterministicJSON(map[string]any{"type": "message_end", "message": map[string]any{
+			"role": "assistant", "stopReason": "length",
+			"content": []any{map[string]any{"type": "text", "text": `{"verdict":"` + args[0] + `","verdict_ba`}}}})
+		_, _ = fmt.Println(string(line))
+		os.Exit(0)
+
 	case "fenced-verdict":
 		_, _ = fmt.Fprintf(os.Stdout, "```json\n{\"verdict\":%q}\n```", args[0])
 		os.Exit(0)
@@ -1087,16 +1094,24 @@ func TestRefusedAnswerNamesRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for verdict, want := range map[string]bool{"REQUEST_CHANGES": true, "APPROVE": false} {
-		a, err := New(config.ReviewerConfig{Kind: "command", Binary: exe, Args: append(helperArgs("fenced-verdict"), verdict)},
-			Options{TempBaseDir: t.TempDir(), LookPath: func(name string) (string, error) { return name, nil }})
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
-		assertRefusal(t, err, contract.RefusalVerdictFenced)
-		if res.NamesRejection != want || res.RawOutput != "" {
-			t.Fatalf("%s: NamesRejection = %v, raw output %q", verdict, res.NamesRejection, res.RawOutput)
+	for _, tc := range []struct {
+		kind, mode string
+		want       contract.RefusalCode
+	}{
+		{"command", "fenced-verdict", contract.RefusalVerdictFenced},
+		{"vibe", "cut-off-verdict", contract.RefusalReviewerTruncated},
+	} {
+		for verdict, names := range map[string]bool{"REQUEST_CHANGES": true, "APPROVE": false} {
+			a, err := New(config.ReviewerConfig{Kind: tc.kind, Binary: exe, Args: append(helperArgs(tc.mode), verdict)},
+				Options{TempBaseDir: t.TempDir(), LookPath: func(name string) (string, error) { return name, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			assertRefusal(t, err, tc.want)
+			if res.NamesRejection != names || res.RawOutput != "" {
+				t.Fatalf("%s %s: NamesRejection = %v, raw output %q", tc.mode, verdict, res.NamesRejection, res.RawOutput)
+			}
 		}
 	}
 }

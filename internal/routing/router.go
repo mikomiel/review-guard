@@ -462,6 +462,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 				StepTimeout:          effStep,
 			})
 			cr.modelCalled = cr.modelCalled || err == nil || !res.NoModelCall
+			cr.usage = addUsage(cr.usage, res.Usage)
 		}
 
 		if err == nil {
@@ -473,7 +474,6 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			cr.reviewerUsed = name
 			cr.model = res.Model
 			cr.rawOutput = res.RawOutput
-			cr.usage = addUsage(cr.usage, res.Usage)
 			cr.filesRead = slices.Clone(res.FilesRead)
 			cr.verdict = parsed
 			if err == nil {
@@ -496,7 +496,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			Detail:   capUTF8(err.Error(), maxFallbackDetailByte),
 		})
 
-		if !contract.IsRetryableReviewerRefusal(code) && (!isUnusableAnswer(code) || namesRejection(res)) {
+		if namesRejection(res) || (!contract.IsRetryableReviewerRefusal(code) && !isUnusableAnswer(code)) {
 			return cr, err
 		}
 	}
@@ -523,8 +523,8 @@ func isUnusableAnswer(code contract.RefusalCode) bool {
 	}
 }
 
-// namesRejection reports whether an unusable answer asks for changes or holds a
-// blocking finding. The next reviewer must not approve over it, so the chain
+// namesRejection reports whether an unusable answer asks for changes, holds a
+// blocking finding, or keeps an earlier finding open. The next reviewer must not approve over it, so the chain
 // stops there. A backend that refused the answer itself reports it as a flag.
 func namesRejection(res reviewer.Result) bool {
 	if res.NamesRejection || strings.TrimSpace(res.RawOutput) != "" {

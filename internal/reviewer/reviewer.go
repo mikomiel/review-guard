@@ -40,13 +40,14 @@ type Result struct {
 	// can prove that no model was called.
 	NoModelCall bool
 	// NamesRejection is set together with an error when the answer was refused,
-	// but its text asks for changes or names a blocking finding. The text itself
-	// is not returned, because it can hold content that was never checked.
+	// but NamesRejection holds for its text. The text itself is not returned,
+	// because it can hold content that was never checked.
 	NamesRejection bool
 }
 
-var rejectionRe = regexp.MustCompile(`(?i)request(?:ed|ing|s)?[-_\s]+changes|changes[-_\s]+request|["\[](?:blocker|important)["\]]`)
+var rejectionRe = regexp.MustCompile(`(?i)request(?:ed|ing|s)?[-_\s]+changes|changes[-_\s]+request|still[-_\s]+present|["\[](?:blocker|important)["\]]`)
 
-// NamesRejection reports whether the text of an unusable answer asks for changes
-// or names a blocking finding. It prefers a false alarm to a missed rejection.
+// NamesRejection reports whether the text of an unusable answer asks for changes,
+// names a blocking finding, or keeps an earlier finding open. It prefers a false
+// alarm to a missed rejection.
 func NamesRejection(text string) bool { return rejectionRe.MatchString(text) }
