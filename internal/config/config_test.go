@@ -1050,6 +1050,97 @@ command_prefix = "/review-guard"
 	}
 }
 
+func TestClassifierExtendedConfigAndRuntimeFiles(t *testing.T) {
+	t.Parallel()
+
+	legacy, err := Parse([]byte(minimalValidTOML + "\n[classifier]\nmode = \"shadow\"\nprimary_url = \"https://classifier.example.test\"\n"))
+	if err != nil {
+		t.Fatalf("legacy Parse: %v", err)
+	}
+	if legacy.Classifier.EffectiveTierMode() != "shadow" || legacy.Classifier.EffectiveSeverityMode() != "off" || legacy.Classifier.EffectivePrimary().URL != "https://classifier.example.test" || legacy.Classifier.HasFailover() {
+		t.Fatalf("unexpected legacy classifier: %+v", legacy.Classifier)
+	}
+
+	fullTOML := minimalValidTOML + `
+[classifier.primary]
+name = "primary"
+url = "https://primary.classifier.example.test"
+model = "model-a"
+api_key_env = "CLASSIFIER_PRIMARY_KEY"
+health_path = "/health"
+classify_path = "/v1/systemone"
+max_queued = 3
+health_timeout_seconds = 2
+cooldown_seconds = 0
+timeout_seconds = 8
+
+[classifier.failover]
+name = "backup"
+url = "https://backup.classifier.example.test"
+model = "model-b"
+
+[classifier.tier]
+mode = "advise"
+threshold = 0.65
+max_state_chars = 1600
+
+[classifier.severity]
+enabled = true
+mode = "advise"
+threshold = 0.8
+max_state_chars = 4096
+`
+	cfg, err := Parse([]byte(fullTOML))
+	if err != nil {
+		t.Fatalf("full Parse: %v", err)
+	}
+	if cfg.Classifier.EffectiveTierMode() != "advise" || cfg.Classifier.EffectiveSeverityMode() != "advise" || !cfg.Classifier.HasFailover() {
+		t.Fatalf("unexpected effective classifier: %+v", cfg.Classifier)
+	}
+
+	dir := t.TempDir()
+	insecureKey := filepath.Join(dir, "world.key")
+	if err := os.WriteFile(insecureKey, []byte("synthetic"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(insecureKey, 0o644); err != nil {
+			t.Fatalf("chmod key: %v", err)
+		}
+		cfgPath := filepath.Join(dir, "cfg.toml")
+		tomlStr := minimalValidTOML + "\n[classifier.primary]\nurl = \"https://classifier.example.test\"\napi_key_file = '" + insecureKey + "'\n[classifier.tier]\nmode = \"shadow\"\n"
+		if err := os.WriteFile(cfgPath, []byte(tomlStr), 0o600); err != nil {
+			t.Fatalf("write cfg: %v", err)
+		}
+		_, err = LoadFile(cfgPath)
+		assertRefusal(t, err, contract.RefusalAppConfigUnsafe)
+	}
+
+	invalid := []struct{ name, body string }{
+		{"severity-escalate-only", "[classifier.primary]\nurl = \"https://c.example.test\"\n[classifier.severity]\nenabled = true\nmode = \"escalate_only\"\n"},
+		{"severity-mode-without-enabled", "[classifier.primary]\nurl = \"https://c.example.test\"\n[classifier.severity]\nmode = \"shadow\"\n"},
+		{"severity-enabled-without-mode", "[classifier.primary]\nurl = \"https://c.example.test\"\n[classifier.severity]\nenabled = true\n"},
+		{"primary-url-conflict", "[classifier]\nprimary_url = \"https://a.example.test\"\n[classifier.primary]\nurl = \"https://b.example.test\"\n"},
+		{"failover-without-primary", "[classifier.failover]\nurl = \"https://b.example.test\"\n"},
+		{"active-tier-no-primary", "[classifier.tier]\nmode = \"shadow\"\n"},
+		{"key-env-and-file", "[classifier.primary]\nurl = \"https://c.example.test\"\napi_key_env = \"C_KEY\"\napi_key_file = \"/tmp/c.key\"\n"},
+		{"bad-health-path-dotdot", "[classifier.primary]\nurl = \"https://c.example.test\"\nhealth_path = \"/a/../b\"\n"},
+		{"bad-classify-path-query", "[classifier.primary]\nurl = \"https://c.example.test\"\nclassify_path = \"/v1?x=1\"\n"},
+		{"bad-health-path-no-slash", "[classifier.primary]\nurl = \"https://c.example.test\"\nhealth_path = \"health\"\n"},
+		{"max-queued-zero", "[classifier.primary]\nurl = \"https://c.example.test\"\nmax_queued = 0\n"},
+		{"health-timeout-zero", "[classifier.primary]\nurl = \"https://c.example.test\"\nhealth_timeout_seconds = 0\n"},
+		{"negative-cooldown", "[classifier.primary]\nurl = \"https://c.example.test\"\ncooldown_seconds = -1\n"},
+		{"bad-backend-name", "[classifier.primary]\nname = \"BAD NAME\"\nurl = \"https://c.example.test\"\n"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(minimalValidTOML + "\n" + tc.body))
+			assertRefusal(t, err, contract.RefusalConfigInvalid)
+		})
+	}
+}
+
 func TestPromptsFile(t *testing.T) {
 	t.Parallel()
 
