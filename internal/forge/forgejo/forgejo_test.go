@@ -529,6 +529,49 @@ func TestListReviewsPaginationCapAndStateNormalization(t *testing.T) {
 	if !slices.Equal(gotStates, wantStates) {
 		t.Fatalf("normalized states = %v, want %v", gotStates, wantStates)
 	}
+
+	// Empty page 2 with X-Total-Count mismatch (both echoed and omitted on page 2)
+	// must fail closed for reviews, issue comments, and review comments.
+	for _, echoPage2Header := range []bool{true, false} {
+		label := "page2_omits_header"
+		if echoPage2Header {
+			label = "page2_echoes_header"
+		}
+		t.Run("empty_page_total_count_mismatch_"+label, func(t *testing.T) {
+			truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				if page == "1" {
+					w.Header().Set("X-Total-Count", "2")
+					if strings.HasSuffix(r.URL.Path, "/reviews") {
+						_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`))
+						return
+					}
+					_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"body":"hi","created_at":"2026-12-30T10:00:00Z"}]`))
+					return
+				}
+				if echoPage2Header {
+					w.Header().Set("X-Total-Count", "2")
+				}
+				_, _ = w.Write([]byte(`[]`))
+			}))
+			t.Cleanup(truncSrv.Close)
+
+			tc, err := New(config.ForgejoConfig{
+				BaseURL:  truncSrv.URL,
+				Identity: "my-reviewer",
+				TokenEnv: "TEST_PAGE_TOK",
+			}, WithPageSize(1), WithMaxPages(3))
+			if err != nil {
+				t.Fatalf("New error = %v", err)
+			}
+			_, err = tc.ListReviews(context.Background(), "example-org/example-repo", 1)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			_, err = tc.ListIssueComments(context.Background(), "example-org/example-repo", 1)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			_, err = tc.listComments(context.Background(), "/repos/example-org/example-repo/pulls/1/reviews/1/comments", "review 1 comment history")
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		})
+	}
 }
 
 func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
@@ -588,6 +631,22 @@ func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
 	// Subtree ref syntax must be refused so private_path_globs cannot be bypassed.
 	var subtreeBuf bytes.Buffer
 	_, err = client.DownloadTarball(context.Background(), "example-org/example-repo", fix.headSHA+":private", 1<<20, &subtreeBuf)
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+
+	// Valid 40-hex tree OID pointing directly at private/ must also be refused.
+	privateTreeOID := runTestGit(t, fix.bareDir, "rev-parse", fix.headSHA+":private")
+	var treeOIDBuf bytes.Buffer
+	_, err = client.DownloadTarball(context.Background(), "example-org/example-repo", privateTreeOID, 1<<20, &treeOIDBuf)
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+	if treeOIDBuf.Len() != 0 {
+		t.Fatalf("tree OID tarball wrote %d bytes, want 0", treeOIDBuf.Len())
+	}
+	_, err = client.MaterializeSnapshot(context.Background(), SnapshotOptions{
+		Repository:  "example-org/example-repo",
+		BaseSHA:     fix.baseSHA,
+		HeadSHA:     privateTreeOID,
+		TempBaseDir: t.TempDir(),
+	})
 	assertRefusal(t, err, contract.RefusalRefInvalid)
 
 	// DownloadTarball from local bare repo also excludes private paths.

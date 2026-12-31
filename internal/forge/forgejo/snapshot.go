@@ -277,7 +277,32 @@ func (c *Client) compareLocalDiff(ctx context.Context, repo, baseSHA, headSHA st
 	return c.compareBareRepo(ctx, bareDir, baseSHA, headSHA, maxBytes)
 }
 
+func (c *Client) verifyCommitObject(ctx context.Context, bareDir, ref string) (string, error) {
+	if !commitSHARe.MatchString(ref) {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, "bare repository ref must be a full commit SHA")
+	}
+	norm := strings.ToLower(ref)
+	out, err := c.runLocalGit(ctx, bareDir, []string{"cat-file", "-t", norm}, maxGitStdoutBytes)
+	if err != nil {
+		return "", contract.WrapRefusal(contract.RefusalRefInvalid, "bare repository commit object not found", err)
+	}
+	typ := strings.TrimSpace(string(out))
+	if typ != "commit" {
+		return "", contract.NewRefusal(contract.RefusalRefInvalid, fmt.Sprintf("bare repository ref %s is %q, want commit", norm, typ))
+	}
+	return norm, nil
+}
+
 func (c *Client) compareBareRepo(ctx context.Context, bareDir, baseSHA, headSHA string, maxBytes int64) (*forge.CompareResult, error) {
+	normBase, err := c.verifyCommitObject(ctx, bareDir, baseSHA)
+	if err != nil {
+		return nil, err
+	}
+	normHead, err := c.verifyCommitObject(ctx, bareDir, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	baseSHA, headSHA = normBase, normHead
 	mbRes, err := c.runLocalGit(ctx, bareDir, []string{"merge-base", "--", baseSHA, headSHA}, maxGitStdoutBytes)
 	if err != nil {
 		return nil, contract.WrapRefusal(contract.RefusalForgeError, "no merge base between base and head commits", forge.ErrCompareNotAncestor)
@@ -479,10 +504,11 @@ type treeEntry struct {
 }
 
 func (c *Client) listTreeEntries(ctx context.Context, bareDir, ref string) ([]treeEntry, error) {
-	if !commitSHARe.MatchString(ref) {
-		return nil, contract.NewRefusal(contract.RefusalRefInvalid, "bare repository tree ref must be a full commit SHA")
+	norm, err := c.verifyCommitObject(ctx, bareDir, ref)
+	if err != nil {
+		return nil, err
 	}
-	out, err := c.runLocalGit(ctx, bareDir, []string{"ls-tree", "-r", "-z", "--full-tree", strings.ToLower(ref), "--"}, maxGitStdoutBytes)
+	out, err := c.runLocalGit(ctx, bareDir, []string{"ls-tree", "-r", "-z", "--full-tree", norm, "--"}, maxGitStdoutBytes)
 	if err != nil {
 		return nil, contract.WrapRefusal(contract.RefusalForgeError, "list bare repository tree", err)
 	}

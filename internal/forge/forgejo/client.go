@@ -540,6 +540,8 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(name), number)
 	var out []forge.ReviewRecord
 	seenIDs := make(map[int64]struct{})
+	expectedTotal := 0
+	hasExpectedTotal := false
 
 	for page := 1; page <= c.maxPages; page++ {
 		q := url.Values{
@@ -551,7 +553,15 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if err != nil {
 			return nil, err
 		}
+		total, hasTotal := parseTotalCountHeader(hdr)
+		if hasTotal {
+			expectedTotal = total
+			hasExpectedTotal = true
+		}
 		if len(batch) == 0 {
+			if hasExpectedTotal && len(out) != expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review history ended at %d entries, want X-Total-Count %d", len(out), expectedTotal))
+			}
 			return out, nil
 		}
 		added := 0
@@ -576,7 +586,6 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if added == 0 {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review pagination made no forward progress")
 		}
-		total, hasTotal := parseTotalCountHeader(hdr)
 		if hasTotal && len(out) > total {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review count exceeded X-Total-Count")
 		}
@@ -605,6 +614,8 @@ type forgejoComment struct {
 func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]forge.CommentRecord, error) {
 	var out []forge.CommentRecord
 	seenIDs := make(map[int64]struct{})
+	expectedTotal := 0
+	hasExpectedTotal := false
 	for page := 1; page <= c.maxPages; page++ {
 		q := url.Values{
 			"limit": {strconv.Itoa(c.pageSize)},
@@ -615,7 +626,15 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		if err != nil {
 			return nil, err
 		}
+		total, hasTotal := parseTotalCountHeader(hdr)
+		if hasTotal {
+			expectedTotal = total
+			hasExpectedTotal = true
+		}
 		if len(batch) == 0 {
+			if hasExpectedTotal && len(out) != expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s ended at %d entries, want X-Total-Count %d", label, len(out), expectedTotal))
+			}
 			return out, nil
 		}
 		added := 0
@@ -639,7 +658,6 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		if added == 0 {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s pagination made no forward progress", label))
 		}
-		total, hasTotal := parseTotalCountHeader(hdr)
 		if hasTotal && len(out) > total {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s count exceeded X-Total-Count", label))
 		}

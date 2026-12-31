@@ -38,7 +38,7 @@
 | Section | Status |
 | --- | --- |
 | `[forge.github]` | **Implemented (M1)** |
-| `[forge.forgejo]` | **Implemented (M4.1)** (REST API adapter plus optional read-only local bare-repo snapshots and `private_path_globs`) |
+| `[forge.forgejo]` | Adapter package **implemented (M4.1)**; CLI wiring pending |
 | `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
 | `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
@@ -64,7 +64,7 @@ field is set.
 | `api_base_url` | `"https://api.github.com"` | `https://` or loopback `http://`. |
 | `git_remote_base` | `"https://github.com"` | `https://` or loopback `http://`. |
 
-## `[forge.forgejo]` *(implemented in M4.1)*
+## `[forge.forgejo]` *(adapter package implemented in M4.1; CLI wiring pending)*
 
 Enabled when `enabled = true`, or when `enabled` is omitted and any Forgejo
 field is set:
