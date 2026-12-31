@@ -241,7 +241,7 @@ Fields emitted per step:
 - `pull_request`: pull request number
 - `refusal_code`: included only when `status` is `"refusal"`
 
-## Refusal Codes (49)
+## Refusal Codes (50)
 
 All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
 
@@ -269,7 +269,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `APP_TOKEN_INVALID` | Forge returned a malformed or empty installation token response. |
 | `APP_TOKEN_UNAVAILABLE` | Installation token could not be obtained. |
 
-### Refs, Authorization, History, and Snapshot Limits (14)
+### Refs, Authorization, History, and Snapshot Limits (15)
 
 | Code | Meaning |
 |---|---|
@@ -277,6 +277,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `BASE_MISMATCH` | Pull request base SHA does not match `--expected-base`, or compare merge base does not match. |
 | `HEAD_MISMATCH` | Pull request head SHA does not match `--expected-head`, or compare head does not match. |
 | `HEAD_MOVED` | Base or head SHA changed before posting (detected under the posting lock or prior to retry). |
+| `MERGE_CONFLICT` | The forge reports that the pull request conflicts with its base branch. Resolve the conflict, then run again. |
 | `IDENTITY_IS_AUTHOR` | Authenticated reviewer identity matches the pull request author (checked in `verify`, initial `verify_pr`, and inside the posting lock). |
 | `FORK_HEAD` | Pull request comes from a fork while `allow_fork_reviews` is `false`. |
 | `FORK_REVIEWER_REFUSED` | Pull request comes from a fork and the active reviewer is absent from `fork_allowed_reviewers` (fail-closed when empty). |

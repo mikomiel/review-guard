@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/verdict"
 )
 
 const maxNDJSONLineBytes int64 = 4 << 20
@@ -35,6 +36,9 @@ type streamResult struct {
 	// answered is true while the last assistant text has no tool call after it.
 	// Text before a tool call is a remark: a run that ends well ignores it too.
 	answered bool
+	// rejected stays true after a complete rejection, even when the model then
+	// called a tool: a verdict is never a remark.
+	rejected bool
 	// notedCalls holds the ids of the tool calls that noteToolCall already saw.
 	notedCalls map[string]struct{}
 	// sawSchemaAnswer stays true after a call of StructuredOutput, the tool that
@@ -130,6 +134,15 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, requireUs
 
 func (out *streamResult) noteAssistantText(s string) {
 	out.lastAssistantText, out.answered = s, true
+	out.noteRejection(s)
+}
+
+func (out *streamResult) noteRejection(content any) {
+	out.rejected = out.rejected || verdict.IsRejection(extractContentText(content))
+	blocks, _ := content.([]any)
+	for _, block := range blocks {
+		out.rejected = out.rejected || verdict.IsRejection(extractContentText([]any{block}))
+	}
 }
 
 // noteToolCall turns the text before a new tool call into a remark. The same
@@ -531,7 +544,9 @@ func buildFileRead(args map[string]any) (contract.FileRead, bool) {
 func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) error {
 	switch lowerType {
 	case "assistant", "message_update":
-		if msg, ok := ev["message"].(map[string]any); ok && hasAnswerText(msg["content"], firstString(msg, "stopReason", "stop_reason")) {
+		msg, _ := ev["message"].(map[string]any)
+		out.noteRejection(msg["content"])
+		if hasAnswerText(msg["content"], firstString(msg, "stopReason", "stop_reason")) {
 			// Only claude sends "assistant" events. With a usage of zero tokens
 			// the text is a notice of the CLI itself. The partial messages of pi
 			// can have zero tokens too, but the model wrote them.
@@ -546,6 +561,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 		}
 
 	case "result":
+		out.noteRejection(ev["result"])
 		if isErr, _ := ev["is_error"].(bool); isErr {
 			return contract.NewRefusal(contract.RefusalReviewerError, "CLI reviewer reported error result")
 		}
@@ -564,6 +580,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				if s := extractContentText(msg["content"]); strings.TrimSpace(s) != "" {
 					out.lastAssistantText = s
 				}
+				out.noteRejection(msg["content"])
 				if hasAnswerText(msg["content"], stopReason) {
 					out.answered = true
 				}
@@ -599,6 +616,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 			itype := strings.ToLower(firstString(item, "type"))
 			switch itype {
 			case "agent_message", "assistant_message":
+				out.noteRejection(item["content"])
 				if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
 					out.noteAssistantText(s)
 				} else if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
@@ -606,6 +624,7 @@ func applyTerminalState(lowerType string, ev map[string]any, out *streamResult) 
 				}
 			case "message":
 				if role, _ := item["role"].(string); strings.EqualFold(role, "assistant") {
+					out.noteRejection(item["content"])
 					if s := extractContentText(item["content"]); strings.TrimSpace(s) != "" {
 						out.noteAssistantText(s)
 					} else if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
