@@ -1313,3 +1313,196 @@ func TestEngineOpenAndDraftEligibility(t *testing.T) {
 		}
 	})
 }
+
+type hookFakeForge struct {
+	*fakeForge
+	onListReviews func(call int)
+	onGetEvidence func(call int)
+	evCalls       int
+}
+
+func (h *hookFakeForge) ListReviews(ctx context.Context, repo string, number int) ([]forge.ReviewRecord, error) {
+	h.mu.Lock()
+	call := h.listRevCalls + 1
+	h.mu.Unlock()
+	recs, err := h.fakeForge.ListReviews(ctx, repo, number)
+	if h.onListReviews != nil {
+		h.onListReviews(call)
+	}
+	return recs, err
+}
+
+func (h *hookFakeForge) GetReviewEvidence(ctx context.Context, nodeID string) (*forge.ReviewEvidence, error) {
+	h.mu.Lock()
+	h.evCalls++
+	call := h.evCalls
+	h.mu.Unlock()
+	ev, err := h.fakeForge.GetReviewEvidence(ctx, nodeID)
+	if h.onGetEvidence != nil {
+		h.onGetEvidence(call)
+	}
+	return ev, err
+}
+
+func TestEngineBaseOnlyChangeAndPostWindowLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("base-only change bypasses duplicate check and posts new base marker", func(t *testing.T) {
+		t.Parallel()
+		oldBase := strings.Repeat("5", 40)
+		newBase := testBaseSHA
+		head := testHeadSHA
+		ff := newFakeForge(t)
+		ff.pr.BaseSHA = newBase
+		ff.pr.HeadSHA = head
+		ff.reviews = []forge.ReviewRecord{{
+			ID:          1,
+			Author:      testIdentity,
+			State:       "APPROVED",
+			SubmittedAt: "2026-05-01T10:00:00Z",
+			Body:        verdict.FrameReviewBody(verdict.FrameOptions{Base: oldBase, Head: head, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}}),
+		}}
+		rev := &fakeReviewer{result: approveResult()}
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := eng.Review(context.Background(), RunRequest{
+			Repository:     testRepo,
+			PullRequest:    42,
+			Post:           PostReview,
+			NoCleanRefresh: true,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("expected review to succeed for base-only change, got res=%+v err=%v", res, err)
+		}
+		if rev.calls != 1 || ff.postReviewCalls != 1 {
+			t.Fatalf("expected reviewer=1 posts=1, got reviewer=%d posts=%d", rev.calls, ff.postReviewCalls)
+		}
+		recBase, recHead, ok := verdict.ExtractRecordedChange(ff.lastReviewReq.Body)
+		if !ok || recBase != newBase || recHead != head {
+			t.Fatalf("posted review markers = (%q, %q, %v), want (%q, %q, true)", recBase, recHead, ok, newBase, head)
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		mutate        func(ff *fakeForge)
+		requireOpen   bool
+		disallowDraft bool
+	}{
+		{
+			name:        "full review closes during postVerdict ListReviews",
+			mutate:      func(ff *fakeForge) { ff.pr.State = "closed" },
+			requireOpen: true,
+		},
+		{
+			name:          "full review converts to draft during postVerdict ListReviews",
+			mutate:        func(ff *fakeForge) { ff.pr.Draft = true },
+			disallowDraft: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := newFakeForge(t)
+			hf := &hookFakeForge{
+				fakeForge: base,
+				onListReviews: func(call int) {
+					if call == 2 {
+						base.mu.Lock()
+						tc.mutate(base)
+						base.mu.Unlock()
+					}
+				},
+			}
+			rev := &fakeReviewer{result: approveResult()}
+			eng, err := New(Options{Forge: hf, Reviewer: rev, LockRoot: t.TempDir()})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = eng.Review(context.Background(), RunRequest{
+				Repository:    testRepo,
+				PullRequest:   42,
+				Post:          PostReview,
+				RequireOpen:   tc.requireOpen,
+				DisallowDraft: tc.disallowDraft,
+			})
+			assertRefusal(t, err, contract.RefusalHeadMoved)
+			base.mu.Lock()
+			posts := base.postReviewCalls
+			base.mu.Unlock()
+			if posts != 0 {
+				t.Fatalf("expected 0 PostReview calls, got %d", posts)
+			}
+		})
+	}
+
+	oldBase := strings.Repeat("a", 40)
+	oldHead := strings.Repeat("b", 40)
+	standingReview := forge.ReviewRecord{
+		ID:          10,
+		NodeID:      "PRR_10",
+		Author:      testIdentity,
+		State:       "APPROVED",
+		SubmittedAt: "2026-01-01T10:00:00Z",
+		Body:        verdict.FrameReviewBody(verdict.FrameOptions{Base: oldBase, Head: oldHead, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}}),
+	}
+	for _, tc := range []struct {
+		name          string
+		mutate        func(ff *fakeForge)
+		requireOpen   bool
+		disallowDraft bool
+	}{
+		{
+			name:        "clean refresh closes during GetReviewEvidence",
+			mutate:      func(ff *fakeForge) { ff.pr.State = "closed" },
+			requireOpen: true,
+		},
+		{
+			name:          "clean refresh converts to draft during GetReviewEvidence",
+			mutate:        func(ff *fakeForge) { ff.pr.Draft = true },
+			disallowDraft: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := newFakeForge(t)
+			base.reviews = []forge.ReviewRecord{standingReview}
+			hf := &hookFakeForge{
+				fakeForge: base,
+				onGetEvidence: func(call int) {
+					if call == 2 {
+						base.mu.Lock()
+						tc.mutate(base)
+						base.mu.Unlock()
+					}
+				},
+			}
+			eng, err := New(Options{
+				Forge:    hf,
+				LockRoot: t.TempDir(),
+				ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+					return contract.CleanRefreshResult{Approved: true}
+				},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = eng.Review(context.Background(), RunRequest{
+				Repository:    testRepo,
+				PullRequest:   42,
+				Post:          PostReview,
+				RefreshOnly:   true,
+				RequireOpen:   tc.requireOpen,
+				DisallowDraft: tc.disallowDraft,
+			})
+			assertRefusal(t, err, contract.RefusalHeadMoved)
+			base.mu.Lock()
+			posts := base.postReviewCalls
+			base.mu.Unlock()
+			if posts != 0 {
+				t.Fatalf("expected 0 PostReview calls, got %d", posts)
+			}
+		})
+	}
+}

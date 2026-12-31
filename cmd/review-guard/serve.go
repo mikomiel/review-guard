@@ -99,6 +99,18 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Secret:      secret,
 		Logger:      logger,
 		RemoveLabel: client.RemoveLabel,
+		FetchPRState: func(fetchCtx context.Context, repo string, number int) (*daemon.LivePRState, error) {
+			pr, err := client.GetPullRequest(fetchCtx, repo, number)
+			if err != nil {
+				return nil, err
+			}
+			return &daemon.LivePRState{
+				State:   pr.State,
+				Draft:   pr.Draft,
+				BaseSHA: pr.BaseSHA,
+				HeadSHA: pr.HeadSHA,
+			}, nil
+		},
 		ReviewPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
 			return executeReviewWithClient(runCtx, cfg, client, "", engine.RunRequest{
 				Repository:    req.Repository,

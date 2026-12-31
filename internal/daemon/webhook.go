@@ -30,6 +30,7 @@ const (
 	defaultWebhookConcur    = 2
 	defaultWebhookDedupCap  = 4096
 	defaultShutdownTimeout  = 30 * time.Second
+	prStateFetchTimeout     = 5 * time.Second
 	maxGitHubEventLen       = 64
 	maxGitHubDeliveryLen    = 128
 	sigPrefix               = "sha256="
@@ -55,6 +56,15 @@ type WebhookRequest struct {
 	TriggerMode string
 }
 
+// LivePRState holds authoritative pull-request lifecycle and ref state fetched
+// from the forge to prevent out-of-order webhooks from overriding newer state.
+type LivePRState struct {
+	State   string
+	Draft   bool
+	BaseSHA string
+	HeadSHA string
+}
+
 // WebhookOptions configures a WebhookServer.
 type WebhookOptions struct {
 	Triggers        config.TriggersConfig
@@ -62,6 +72,7 @@ type WebhookOptions struct {
 	ReviewPR        func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error)
 	RefreshPR       func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error)
 	RemoveLabel     func(ctx context.Context, repo string, number int, label string) error
+	FetchPRState    func(ctx context.Context, repo string, number int) (*LivePRState, error)
 	Logger          *slog.Logger
 	ShutdownTimeout time.Duration
 	QueueSize       int
@@ -103,6 +114,7 @@ type WebhookServer struct {
 	reviewPR        func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error)
 	refreshPR       func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error)
 	removeLabel     func(ctx context.Context, repo string, number int, label string) error
+	fetchPRState    func(ctx context.Context, repo string, number int) (*LivePRState, error)
 	logger          *slog.Logger
 	maxConcurrent   int
 	maxBodyBytes    int64
@@ -255,6 +267,7 @@ func NewWebhookServer(opts WebhookOptions) (*WebhookServer, error) {
 		reviewPR:         opts.ReviewPR,
 		refreshPR:        opts.RefreshPR,
 		removeLabel:      opts.RemoveLabel,
+		fetchPRState:     opts.FetchPRState,
 		logger:           logger,
 		maxConcurrent:    maxConcurrent,
 		maxBodyBytes:     maxBody,
@@ -515,6 +528,112 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			baseSHA = strings.ToLower(p.PullRequest.Base.SHA)
 			headSHA = strings.ToLower(p.PullRequest.Head.SHA)
 		}
+	}
+
+	if s.shouldFetchPRState(event, &p) {
+		fetchCtx, cancel := context.WithTimeout(r.Context(), prStateFetchTimeout)
+		live, err := s.fetchPRState(fetchCtx, repo, prNum)
+		cancel()
+		if err != nil || live == nil {
+			s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "unavailable", "", 0, nil, "")
+			writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+		liveBase := strings.ToLower(live.BaseSHA)
+		liveHead := strings.ToLower(live.HeadSHA)
+		liveOpen := strings.EqualFold(live.State, "open")
+
+		if event == "pull_request" {
+			switch p.Action {
+			case "closed":
+				if liveOpen {
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "stale closed delivery"})
+					return
+				}
+				cancelled := s.applyClose(key, errPRClosedOrMerged)
+				s.recordDelivery(deliveryID)
+				status := "ignored"
+				if cancelled > 0 {
+					status = "cancelled"
+				}
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
+				return
+			case "converted_to_draft":
+				if !liveOpen {
+					cancelled := s.applyClose(key, errPRClosedOrMerged)
+					s.recordDelivery(deliveryID)
+					status := "ignored"
+					if cancelled > 0 {
+						status = "cancelled"
+					}
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
+					return
+				}
+				if !live.Draft {
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "stale draft delivery"})
+					return
+				}
+				cancelled := s.applyConvertedToDraft(key, errPRConvertedToDraft)
+				s.recordDelivery(deliveryID)
+				status := "ignored"
+				if cancelled > 0 {
+					status = "cancelled"
+				}
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
+				return
+			case "labeled", "synchronize", "reopened", "ready_for_review":
+				if !liveOpen {
+					s.applyClose(key, errPRClosedOrMerged)
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request is not open"})
+					return
+				}
+				if live.Draft && !s.cfg.AllowDrafts {
+					s.applyConvertedToDraft(key, errPRConvertedToDraft)
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "draft pull request skipped"})
+					return
+				}
+				if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) && (liveBase != baseSHA || liveHead != headSHA) {
+					s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, liveBase, liveHead, errPRHeadMoved)
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "stale pull request sha"})
+					return
+				}
+				s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, baseSHA, headSHA, errPRHeadMoved)
+			}
+		} else if event == "issue_comment" {
+			if !liveOpen {
+				s.applyClose(key, errPRClosedOrMerged)
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request is not open"})
+				return
+			}
+			if live.Draft && !s.cfg.AllowDrafts {
+				s.applyConvertedToDraft(key, errPRConvertedToDraft)
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "draft pull request skipped"})
+				return
+			}
+			if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) {
+				baseSHA = liveBase
+				headSHA = liveHead
+			}
+			s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, baseSHA, headSHA, errPRHeadMoved)
+		}
+	} else if event == "pull_request" {
 		switch p.Action {
 		case "closed":
 			cancelled := s.applyClose(key, errPRClosedOrMerged)
@@ -937,6 +1056,24 @@ func (s *WebhookServer) recordDeliveryLocked(deliveryID string) {
 		s.dedupQueue = s.dedupQueue[:len(s.dedupQueue)-1]
 		delete(s.dedup, oldest)
 	}
+}
+
+func (s *WebhookServer) shouldFetchPRState(event string, p *webhookPayload) bool {
+	if s.fetchPRState == nil {
+		return false
+	}
+	switch event {
+	case "pull_request":
+		switch p.Action {
+		case "closed", "converted_to_draft", "labeled", "synchronize", "reopened", "ready_for_review":
+			return true
+		}
+	case "issue_comment":
+		return p.Action == "created" && p.Issue.PullRequest != nil &&
+			matchesCommandPrefix(p.Comment.Body, s.cfg.CommandPrefix) &&
+			s.isAuthorizedRequester(p.Sender.Login)
+	}
+	return false
 }
 
 func (s *WebhookServer) isAllowedRepo(repo string) bool {

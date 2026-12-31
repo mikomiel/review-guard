@@ -199,7 +199,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	wantCleanRefresh := req.RefreshOnly || (req.Post == PostReview && strings.TrimSpace(req.Focus) == "" && !req.NoCleanRefresh)
 	reviews, issueComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment || wantCleanRefresh)
 	if err == nil && req.Post != PostNone {
-		if hasOwnDuplicateForHead(reviews, issueComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
+		if hasOwnDuplicateForChange(reviews, issueComments, identity, pr.BaseSHA, pr.HeadSHA, req.Post, e.legacyPrefixes) {
 			err = contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
 		}
 	}
@@ -612,15 +612,22 @@ func (e *Engine) fetchHistory(ctx context.Context, repo string, prNum int, inclu
 	return reviews, comments, nil
 }
 
-func hasOwnDuplicateForHead(reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity, headSHA string, post PostMode, legacyPrefixes []string) bool {
+func bodyMatchesChange(body, baseSHA, headSHA string, legacyPrefixes []string) bool {
+	if recBase, recHead, ok := verdict.ExtractRecordedChange(body, legacyPrefixes...); ok {
+		return strings.EqualFold(recHead, headSHA) && (baseSHA == "" || strings.EqualFold(recBase, baseSHA))
+	}
+	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
+}
+
+func hasOwnDuplicateForChange(reviews []forge.ReviewRecord, comments []forge.CommentRecord, identity, baseSHA, headSHA string, post PostMode, legacyPrefixes []string) bool {
 	for _, r := range reviews {
-		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, legacyPrefixes...) {
+		if strings.EqualFold(r.Author, identity) && bodyMatchesChange(r.Body, baseSHA, headSHA, legacyPrefixes) {
 			return true
 		}
 	}
 	if post == PostComment {
 		for _, c := range comments {
-			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, legacyPrefixes...) {
+			if strings.EqualFold(c.Author, identity) && bodyMatchesChange(c.Body, baseSHA, headSHA, legacyPrefixes) {
 				return true
 			}
 		}
@@ -756,14 +763,11 @@ func (e *Engine) tryCleanRefresh(
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
-		return nil, err
-	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, true)
 	if err != nil {
 		return nil, err
 	}
-	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, PostReview, e.legacyPrefixes) {
+	if hasOwnDuplicateForChange(curReviews, curComments, identity, pr.BaseSHA, pr.HeadSHA, PostReview, e.legacyPrefixes) {
 		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
 	}
 	recheck, stillOK := e.evaluateRefreshCandidate(ctx, curReviews, curComments, identity)
@@ -976,14 +980,11 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	}
 	defer unlock()
 
-	if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
-		return nil, err
-	}
 	curReviews, curComments, err := e.fetchHistory(ctx, req.Repository, req.PullRequest, req.Post == PostComment)
 	if err != nil {
 		return nil, err
 	}
-	if hasOwnDuplicateForHead(curReviews, curComments, identity, pr.HeadSHA, req.Post, e.legacyPrefixes) {
+	if hasOwnDuplicateForChange(curReviews, curComments, identity, pr.BaseSHA, pr.HeadSHA, req.Post, e.legacyPrefixes) {
 		return nil, contract.NewRefusal(contract.RefusalReviewExists, fmt.Sprintf("pull request head %s already has a review from %s", pr.HeadSHA, identity))
 	}
 
@@ -1054,6 +1055,9 @@ func (e *Engine) postAndRecover(
 	disallowDraft bool,
 	doPost func() (*contract.PostedReview, error),
 ) (*contract.PostedReview, error) {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
+		return nil, moveErr
+	}
 	posted, err := doPost()
 	if err == nil {
 		return posted, nil
@@ -1068,7 +1072,7 @@ func (e *Engine) postAndRecover(
 		return nil, err
 	}
 
-	recovered, found, recErr := e.findPostedForHead(ctx, mode, repo, prNum, identity, pr.HeadSHA)
+	recovered, found, recErr := e.findPostedForChange(ctx, mode, repo, prNum, identity, pr.BaseSHA, pr.HeadSHA)
 	if recErr != nil {
 		return nil, err
 	}
@@ -1084,14 +1088,14 @@ func (e *Engine) postAndRecover(
 	return doPost()
 }
 
-func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo string, prNum int, identity, headSHA string) (*contract.PostedReview, bool, error) {
+func (e *Engine) findPostedForChange(ctx context.Context, mode PostMode, repo string, prNum int, identity, baseSHA, headSHA string) (*contract.PostedReview, bool, error) {
 	if mode == PostComment {
 		comments, err := e.forge.ListIssueComments(ctx, repo, prNum)
 		if err != nil {
 			return nil, false, err
 		}
 		for _, c := range comments {
-			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, e.legacyPrefixes...) {
+			if strings.EqualFold(c.Author, identity) && bodyMatchesChange(c.Body, baseSHA, headSHA, e.legacyPrefixes) {
 				return &contract.PostedReview{
 					Kind: "comment",
 					ID:   strconv.FormatInt(c.ID, 10),
@@ -1107,7 +1111,7 @@ func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo stri
 		return nil, false, err
 	}
 	for _, r := range reviews {
-		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, e.legacyPrefixes...) {
+		if strings.EqualFold(r.Author, identity) && bodyMatchesChange(r.Body, baseSHA, headSHA, e.legacyPrefixes) {
 			return &contract.PostedReview{
 				Kind:  "review",
 				ID:    strconv.FormatInt(r.ID, 10),
