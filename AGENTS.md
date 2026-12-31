@@ -5,6 +5,9 @@ Read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), and
 per change. Run the documented checks and report anything not tested. Use
 synthetic data only. Do not copy real logs, credentials, or host settings.
 
+Before a design change, read `docs/decisions/`. If the task conflicts with an
+active entry, stop and ask the maintainer.
+
 Keep untrusted repository and pull-request input separate from execution, token,
 and snapshot boundaries. Write JSON and protocol output to `stdout`, and write
 diagnostics to `stderr`. Never weaken `os.Root` confinement, non-self-approval
