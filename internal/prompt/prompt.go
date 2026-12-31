@@ -144,6 +144,11 @@ func BuildReviewPrompt(opts ReviewPromptOptions) (string, error) {
 		return "", err
 	}
 
+	phase := profile.Phases.Review
+	if opts.HasEarlierReview || opts.HasEarlierHeads {
+		phase = profile.Phases.ReReview
+	}
+
 	metaFile := defaultIfEmpty(opts.MetadataFile, defaultMetaFile)
 	diffFile := defaultIfEmpty(opts.CandidateDiffFile, defaultDiffFile)
 	sinceFile := defaultIfEmpty(opts.SinceHeadDiffFile, defaultSinceFile)
@@ -252,7 +257,7 @@ func BuildReviewPrompt(opts ReviewPromptOptions) (string, error) {
 	}
 
 	b.WriteString("## Review procedure\n\n")
-	b.WriteString(profile.Phases.Review.Procedure)
+	b.WriteString(phase.Procedure)
 	b.WriteString("\n\n")
 
 	b.WriteString("## Blocking rubric\n\n")
