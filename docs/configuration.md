@@ -71,7 +71,7 @@ format, the verdict consistency rules, or the snapshot confinement.
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
 | `[state]` | **Implemented** (private directory for review receipts and rejection streaks) |
 | `[stop_rule]` | **Implemented** (needs `[state]`) |
-| `[triggers]` | **Implemented** for the `poll` command; webhook server **planned for M3** |
+| `[triggers]` | **Implemented** for the `poll` and `serve` commands |
 
 ## `[forge.github]`
 
@@ -260,9 +260,9 @@ not posted twice. A receipt holds the review result, findings included.
 
 The stop rule limits how long `IMPORTANT` findings can block one pull request.
 When `max_rejections` other heads were rejected in a row, it demotes such
-findings to `OPTIONAL`. The posted review and `demoted_findings` in the result
-name each demoted finding. When nothing else blocks, the review becomes
-`APPROVE`.
+findings to `OPTIONAL`. `demoted_findings` in the result names each demoted
+finding. The posted review also lists them, but in a very long review this list can
+be cut. When nothing else blocks, the review becomes `APPROVE`.
 
 | Key | Default | Rules |
 | --- | --- | --- |
@@ -279,7 +279,7 @@ Each reviewer identity has its own count.
 The stop rule does not run for pull requests from forks, because these write no
 receipt: their rejections are not counted, and no finding is demoted.
 
-## `[triggers]` *(webhook server planned for M3)*
+## `[triggers]`
 
 Configure at most one webhook secret source (setting both returns
 `CONFIG_INVALID`):
