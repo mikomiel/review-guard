@@ -1203,6 +1203,278 @@ func TestWebhookAuditRegressions(t *testing.T) {
 	})
 }
 
+func waitForPRLockRefs(t *testing.T, ws *WebhookServer, key prKey, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ws.mu.Lock()
+		var got int
+		if entry := ws.prLocks[key]; entry != nil {
+			got = entry.refs
+		}
+		ws.mu.Unlock()
+		if got == want {
+			return
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	ws.mu.Lock()
+	var got int
+	if entry := ws.prLocks[key]; entry != nil {
+		got = entry.refs
+	}
+	ws.mu.Unlock()
+	t.Fatalf("timed out waiting for prLocks[%v].refs == %d (got %d)", key, want, got)
+}
+
+func TestWebhookPerPRSerialization(t *testing.T) {
+	secret := []byte("example-hmac-prlock")
+	base := strings.Repeat("a", 40)
+	head1 := strings.Repeat("1", 40)
+	head2 := strings.Repeat("2", 40)
+
+	postWithCtx := func(ctx context.Context, handler http.Handler, event, delivery string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/webhook", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", event)
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		req.Header.Set("X-Hub-Signature-256", signWebhook(secret, body))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	assertNoLocks := func(t *testing.T, ws *WebhookServer) {
+		t.Helper()
+		ws.mu.Lock()
+		n := len(ws.prLocks)
+		ws.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("len(prLocks) = %d, want 0", n)
+		}
+	}
+
+	runSerializedPair := func(t *testing.T, prNum int, live LivePRState, firstID string, firstBody []byte, secondID string, secondBody []byte, check func(t *testing.T, rr1, rr2 *httptest.ResponseRecorder, completed string, cancelled bool)) {
+		t.Helper()
+		key := prKey{repo: "example-org/example-repo", number: prNum}
+		var fetchActive, fetchPeak atomic.Int32
+		firstInFetch := make(chan struct{})
+		releaseFirstFetch := make(chan struct{})
+		var fetchCount atomic.Int32
+		var cancelled atomic.Bool
+		completed := make(chan string, 1)
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				cur := fetchActive.Add(1)
+				for {
+					p := fetchPeak.Load()
+					if cur <= p || fetchPeak.CompareAndSwap(p, cur) {
+						break
+					}
+				}
+				defer fetchActive.Add(-1)
+				if fetchCount.Add(1) == 1 {
+					close(firstInFetch)
+					<-releaseFirstFetch
+				}
+				cp := live
+				return &cp, nil
+			},
+			ReviewPR: func(ctx context.Context, req WebhookRequest) (*contract.ReviewResult, error) {
+				if ctx.Err() != nil {
+					cancelled.Store(true)
+					return nil, ctx.Err()
+				}
+				completed <- req.HeadSHA
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		rr1Ch := make(chan *httptest.ResponseRecorder, 1)
+		rr2Ch := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rr1Ch <- postWithCtx(context.Background(), ws.Handler(), "pull_request", firstID, firstBody)
+		}()
+		<-firstInFetch
+		go func() {
+			rr2Ch <- postWithCtx(context.Background(), ws.Handler(), "pull_request", secondID, secondBody)
+		}()
+		waitForPRLockRefs(t, ws, key, 2)
+		close(releaseFirstFetch)
+
+		rr1 := <-rr1Ch
+		rr2 := <-rr2Ch
+		var gotHead string
+		select {
+		case gotHead = <-completed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for winning review job")
+		}
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if peak := fetchPeak.Load(); peak != 1 {
+			t.Fatalf("maxConcurrentFetch = %d, want 1", peak)
+		}
+		assertNoLocks(t, ws)
+		check(t, rr1, rr2, gotHead, cancelled.Load())
+	}
+
+	makeSync := func(pr int, h string) []byte {
+		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, pr, base, h))
+	}
+
+	t.Run("sync-h1-then-h2", func(t *testing.T) {
+		runSerializedPair(t, 20, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
+			"s-h1", makeSync(20, head1), "s-h2", makeSync(20, head2),
+			func(t *testing.T, rr1, rr2 *httptest.ResponseRecorder, completed string, cancelled bool) {
+				if rr1.Code != http.StatusOK || !strings.Contains(rr1.Body.String(), "stale pull request sha") {
+					t.Fatalf("H1 = %d %s, want 200 stale sha", rr1.Code, rr1.Body.String())
+				}
+				if rr2.Code != http.StatusAccepted {
+					t.Fatalf("H2 = %d %s, want 202", rr2.Code, rr2.Body.String())
+				}
+				if completed != head2 || cancelled {
+					t.Fatalf("completed=%q cancelled=%v, want %q false", completed, cancelled, head2)
+				}
+			})
+	})
+
+	t.Run("sync-h2-then-h1", func(t *testing.T) {
+		runSerializedPair(t, 21, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
+			"s2-h2", makeSync(21, head2), "s2-h1", makeSync(21, head1),
+			func(t *testing.T, rr1, rr2 *httptest.ResponseRecorder, completed string, cancelled bool) {
+				if rr1.Code != http.StatusAccepted {
+					t.Fatalf("H2 = %d %s, want 202", rr1.Code, rr1.Body.String())
+				}
+				if rr2.Code != http.StatusOK || !strings.Contains(rr2.Body.String(), "stale pull request sha") {
+					t.Fatalf("H1 = %d %s, want 200 stale sha", rr2.Code, rr2.Body.String())
+				}
+				if completed != head2 || cancelled {
+					t.Fatalf("completed=%q cancelled=%v, want %q false", completed, cancelled, head2)
+				}
+			})
+	})
+
+	t.Run("reopened-vs-delayed-closed", func(t *testing.T) {
+		reopen := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":22,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head2))
+		closed := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":22,"state":"closed","base":{"sha":%q},"head":{"sha":%q}}}`, base, head2))
+		runSerializedPair(t, 22, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
+			"rc-reopen", reopen, "rc-closed", closed,
+			func(t *testing.T, rr1, rr2 *httptest.ResponseRecorder, completed string, cancelled bool) {
+				if rr1.Code != http.StatusAccepted {
+					t.Fatalf("reopened = %d %s, want 202", rr1.Code, rr1.Body.String())
+				}
+				if rr2.Code != http.StatusOK || !strings.Contains(rr2.Body.String(), "stale closed delivery") {
+					t.Fatalf("closed = %d %s, want 200 stale closed", rr2.Code, rr2.Body.String())
+				}
+				if completed != head2 || cancelled {
+					t.Fatalf("completed=%q cancelled=%v, want %q false", completed, cancelled, head2)
+				}
+			})
+	})
+
+	t.Run("ready-vs-delayed-converted-to-draft", func(t *testing.T) {
+		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":23,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head2))
+		toDraft := []byte(fmt.Sprintf(`{"action":"converted_to_draft","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":23,"state":"open","draft":true,"base":{"sha":%q},"head":{"sha":%q}}}`, base, head2))
+		runSerializedPair(t, 23, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
+			"rd-ready", ready, "rd-draft", toDraft,
+			func(t *testing.T, rr1, rr2 *httptest.ResponseRecorder, completed string, cancelled bool) {
+				if rr1.Code != http.StatusAccepted {
+					t.Fatalf("ready = %d %s, want 202", rr1.Code, rr1.Body.String())
+				}
+				if rr2.Code != http.StatusOK || !strings.Contains(rr2.Body.String(), "stale draft delivery") {
+					t.Fatalf("draft = %d %s, want 200 stale draft", rr2.Code, rr2.Body.String())
+				}
+				if completed != head2 || cancelled {
+					t.Fatalf("completed=%q cancelled=%v, want %q false", completed, cancelled, head2)
+				}
+			})
+	})
+
+	t.Run("context-cancel-while-waiting-on-lockPR", func(t *testing.T) {
+		key := prKey{repo: "example-org/example-repo", number: 24}
+		firstInFetch := make(chan struct{})
+		releaseFirstFetch := make(chan struct{})
+		var fetchCount atomic.Int32
+		done := make(chan struct{}, 2)
+
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: baseWebhookTriggers(),
+			Secret:   secret,
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				if fetchCount.Add(1) == 1 {
+					close(firstInFetch)
+					<-releaseFirstFetch
+				}
+				return &LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2}, nil
+			},
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				done <- struct{}{}
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		body := makeSync(24, head2)
+		rr1Ch := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rr1Ch <- postWithCtx(context.Background(), ws.Handler(), "pull_request", "lk-1", body)
+		}()
+		<-firstInFetch
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		rr2Ch := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rr2Ch <- postWithCtx(ctx2, ws.Handler(), "pull_request", "lk-2", body)
+		}()
+		waitForPRLockRefs(t, ws, key, 2)
+		cancel2()
+
+		rr2 := <-rr2Ch
+		if rr2.Code != http.StatusServiceUnavailable || !strings.Contains(rr2.Body.String(), `"unavailable"`) {
+			t.Fatalf("cancelled waiter = %d %s, want 503 unavailable", rr2.Code, rr2.Body.String())
+		}
+		close(releaseFirstFetch)
+		rr1 := <-rr1Ch
+		if rr1.Code != http.StatusAccepted {
+			t.Fatalf("first = %d %s, want 202", rr1.Code, rr1.Body.String())
+		}
+		<-done
+
+		// Wait for lk-1's worker defer to clear active tracking so retry deterministically gets 202.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			ws.mu.Lock()
+			busy := len(ws.active[key]) > 0
+			ws.mu.Unlock()
+			if !busy {
+				break
+			}
+			runtime.Gosched()
+			time.Sleep(time.Millisecond)
+		}
+
+		// Retrying lk-2 must succeed because cancellation did not record lk-2 in dedup.
+		rrRetry := postWithCtx(context.Background(), ws.Handler(), "pull_request", "lk-2", body)
+		if rrRetry.Code != http.StatusAccepted {
+			t.Fatalf("retry lk-2 = %d %s, want 202", rrRetry.Code, rrRetry.Body.String())
+		}
+		<-done
+		assertNoLocks(t, ws)
+	})
+}
+
 func FuzzWebhookVerify(f *testing.F) {
 	f.Add([]byte("secret"), []byte(`{}`), signWebhook([]byte("secret"), []byte(`{}`)))
 	f.Add([]byte("secret"), []byte(`{}`), "sha256=BAD")

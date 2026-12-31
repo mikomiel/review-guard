@@ -88,6 +88,11 @@ type prLifecycleState struct {
 	draft  bool
 }
 
+type prLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
 type activeJob struct {
 	id        uint64
 	baseSHA   string
@@ -136,6 +141,7 @@ type WebhookServer struct {
 	active       map[prKey][]*activeJob
 	prState      map[prKey]prLifecycleState
 	prStateQueue []prKey
+	prLocks      map[prKey]*prLockEntry
 	dedup        map[string]struct{}
 	dedupQueue   []string
 
@@ -278,6 +284,7 @@ func NewWebhookServer(opts WebhookOptions) (*WebhookServer, error) {
 		workerBaseCancel: baseCancel,
 		active:           make(map[prKey][]*activeJob),
 		prState:          make(map[prKey]prLifecycleState),
+		prLocks:          make(map[prKey]*prLockEntry),
 		dedup:            make(map[string]struct{}),
 	}
 
@@ -528,6 +535,24 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			baseSHA = strings.ToLower(p.PullRequest.Base.SHA)
 			headSHA = strings.ToLower(p.PullRequest.Head.SHA)
 		}
+	}
+
+	entry, err := s.lockPR(r.Context(), key)
+	if err != nil {
+		s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "unavailable", "", 0, nil, "")
+		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	defer s.unlockPR(key, entry)
+
+	if s.isShuttingDown() {
+		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "shutting_down"})
+		return
+	}
+	if s.isDuplicate(deliveryID) {
+		s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "duplicate", "", 0, nil, "")
+		writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
+		return
 	}
 
 	if s.shouldFetchPRState(event, &p) {
@@ -1022,6 +1047,42 @@ func (s *WebhookServer) cancelStaleRefForPR(key prKey, baseSHA, headSHA string, 
 		cancel(cause)
 	}
 	return len(cancels)
+}
+
+func (s *WebhookServer) lockPR(ctx context.Context, key prKey) (*prLockEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	entry := s.prLocks[key]
+	if entry == nil {
+		entry = &prLockEntry{sem: make(chan struct{}, 1)}
+		s.prLocks[key] = entry
+	}
+	entry.refs++
+	s.mu.Unlock()
+
+	select {
+	case entry.sem <- struct{}{}:
+		return entry, nil
+	case <-ctx.Done():
+		s.releasePRRef(key, entry)
+		return nil, ctx.Err()
+	}
+}
+
+func (s *WebhookServer) unlockPR(key prKey, entry *prLockEntry) {
+	<-entry.sem
+	s.releasePRRef(key, entry)
+}
+
+func (s *WebhookServer) releasePRRef(key prKey, entry *prLockEntry) {
+	s.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && s.prLocks[key] == entry {
+		delete(s.prLocks, key)
+	}
+	s.mu.Unlock()
 }
 
 func (s *WebhookServer) isShuttingDown() bool {
