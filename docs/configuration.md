@@ -182,7 +182,7 @@ not posted twice. A receipt holds the review result, findings included.
 | `--post review` or `--post comment` that calls a reviewer | yes |
 | `--post none` | no |
 | Fork pull request | no |
-| Clean refresh | no (the empty lock file stays) |
+| Clean refresh | no (only an empty lock file) |
 
 - Use a directory that survives between runs. On a fresh CI runner there is no
   earlier receipt, so the directory changes nothing.
@@ -202,19 +202,23 @@ not posted twice. A receipt holds the review result, findings included.
 - A receipt keeps at most 500 findings or 512 KiB of findings, blocking ones
   first. A larger review is posted as it is stored: the text says how many
   findings were cut off, and the result has `findings_omitted`.
-- Each run with a receipt removes, at its end, other receipts of posted and
-  failed reviews whose last write is more than 30 days old. The time is fixed.
-  After that, a head that is blocked (`RECEIPT_BLOCKED`) can be reviewed again.
-  A head whose review is still on the forge is not: the run refuses with
-  `REVIEW_EXISTS`.
-- These files are never removed: receipts of interrupted reviews, of results that
-  are not posted, and of uncertain publications; receipts that another run has
-  locked; damaged files; the small streak file of each pull request; and the
-  empty lock file of each review. A failed cleanup does not fail the review.
-  When no run is active, you can delete the files of closed pull requests.
+- Each run with a receipt removes, at its end, every document in the directory
+  that nobody wrote for 30 days, together with its lock file. This includes
+  damaged documents and the rejection streaks of the stop rule. A lock file
+  without a document goes at the same age. The time is fixed.
+- One document stays: a receipt in state `publication_uncertain`, because it is
+  the only record of a post that may exist. You can delete it by hand when no run
+  is active.
+- A file that another run has locked is skipped. A file with an unsafe owner,
+  mode, type, or size stays, and `prune_receipts` reports a refusal. A failed
+  cleanup does not fail the review.
+- After the removal, a head that was blocked (`RECEIPT_BLOCKED`) can be reviewed
+  again. A head whose review is still on the forge is not: the run refuses with
+  `REVIEW_EXISTS`. A removed streak starts again at zero, so the stop rule
+  demotes later, never earlier.
 - On Windows and other non-Unix systems the lock covers one process only. Do not
-  share a state directory between processes there. Old receipts are not removed
-  there, because a run cannot see the lock of another process.
+  share a state directory between processes there. Nothing is removed there,
+  because a run cannot see the lock of another process.
 
 ## `[stop_rule]`
 

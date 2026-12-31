@@ -104,25 +104,56 @@ func (h *harness) age() {
 	}
 }
 
-func TestOldReceiptsAreRemovedButStreaksCount(t *testing.T) {
+func TestOldReceiptsAndStreaksAreRemoved(t *testing.T) {
 	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
 	h.reject(1, 2)
 	h.age()
-	h.head(3)
+	// The run of another reviewer removes the old files of the first one.
+	h.forge.identity = "second-reviewer[bot]"
+	h.reject(3)
+	h.forge.identity = testIdentity
+	stored := h.stored()
+	if r, s := strings.Count(stored, receipt.Schema), strings.Count(stored, stoprule.Schema); r != 1 || s != 1 {
+		t.Fatalf("%d receipts and %d streaks are left, want the new ones only:\n%s", r, s, stored)
+	}
+
+	// The count starts again, so the limit of two is reached later.
+	h.reject(4, 5)
+	h.head(6)
 	res, err, _ := h.run()
 	if err != nil || res.Verdict.Verdict != contract.VerdictApprove || len(res.DemotedFindings) != 1 {
-		t.Fatalf("run after two old rejections = %+v, %v", res, err)
-	}
-	stored := h.stored()
-	if n := strings.Count(stored, receipt.Schema); n != 1 || !strings.Contains(stored, stoprule.Schema) {
-		t.Fatalf("%d receipts are left, want the new one and the streak:\n%s", n, stored)
+		t.Fatalf("run after two new rejections = %+v, %v", res, err)
 	}
 
 	// Without its receipt, a reviewed head is still not reviewed or posted again.
 	h.head(1)
 	_, err, _ = h.run()
 	assertRefusal(t, err, contract.RefusalReviewExists)
-	h.want(3, 3)
+	h.want(6, 6)
+}
+
+// The streak is gone, but an uncertain rejection still counts once it is proven.
+func TestUncertainReceiptOutlivesItsStreak(t *testing.T) {
+	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
+	h.reject(1)
+	h.head(2)
+	if _, _, crashed := h.run(func(f *landingForge) { f.afterPost = func() { panic(crash{}) } }); !crashed {
+		t.Fatal("run did not crash")
+	}
+	h.age()
+	if err := receipt.Prune(h.opts.StateDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.streak(); got != 0 {
+		t.Fatalf("streak after Prune = %d, want 0", got)
+	}
+	if res, err, _ := h.run(); err != nil || res.Posted == nil {
+		t.Fatalf("settling run = %+v, %v", res, err)
+	}
+	if got := h.streak(); got != 1 {
+		t.Fatalf("streak after the proof = %d, want 1", got)
+	}
+	h.want(2, 2)
 }
 
 func TestCleanupFailureDoesNotFailTheReview(t *testing.T) {

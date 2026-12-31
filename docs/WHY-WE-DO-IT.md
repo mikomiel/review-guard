@@ -53,6 +53,17 @@ not delete an entry when a decision changes: say what replaced it and why.
 - **Revisit when:** the signal comes from a party that the author cannot
   influence.
 
+### State files live 30 days, with one exception
+
+- **Status:** in force.
+- **Why:** every review leaves files. With an exception for each kind of file,
+  some kind always grew without a limit.
+- **Evidence:** none counted; we found it by reading the code.
+- **Consequence:** a file that nobody wrote for 30 days is removed with its lock,
+  whatever its state. Only a receipt of a post that may exist stays, because
+  without it the same review could be posted twice.
+- **Revisit when:** pull requests often wait longer than 30 days between reviews.
+
 ### The engine fails closed
 
 - **Status:** in force.

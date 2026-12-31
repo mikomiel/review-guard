@@ -7,6 +7,7 @@
 package receipt
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"regexp"
@@ -29,8 +30,7 @@ const (
 	MaxFindings      = 500
 	MaxFindingsBytes = 512 << 10
 
-	// Retention is how long Prune keeps a published or failed receipt after its
-	// last write.
+	// Retention is how long Prune keeps a document after its last write.
 	Retention = 30 * 24 * time.Hour
 
 	maxAttempts      = 2 // the first attempt and one automatic retry
@@ -208,15 +208,20 @@ func ReadStatus(dir string, id Identity) (Status, error) {
 	return s, nil
 }
 
-// Prune removes the published and failed receipts in dir whose last write is
-// older than Retention, except those that a live handle has locked. Receipts in
-// every other state, streaks, damaged files, and all lock files stay. It removes
-// nothing on !unix platforms, where the lock of another process is not visible.
+// Prune removes every document in dir, streaks included, whose last write is
+// older than Retention, together with its lock file, and every lock file of that
+// age without a document. Only a publication_uncertain receipt stays, because it
+// is the only record of a post that may exist. A damaged document goes too,
+// because no run can use it. Prune skips what a live handle has locked, and
+// removes nothing on !unix platforms, where the lock of another process is not
+// visible.
 func Prune(dir string) error {
-	return privfile.Prune(dir, MaxBytes, time.Now().Add(-Retention), func(key string, data []byte) bool {
-		r := &Receipt{}
-		return privfile.Decode(data, r) == nil && r.Identity.key() == key && r.validate() == nil &&
-			(r.State == StatePublished || r.State == StateFailed)
+	return privfile.Prune(dir, MaxBytes, time.Now().Add(-Retention), func(data []byte) bool {
+		// Not strict, so that a receipt of a newer version is recognized.
+		var doc struct {
+			State State `json:"state"`
+		}
+		return json.Unmarshal(data, &doc) == nil && doc.State == StatePublicationUncertain
 	})
 }
 

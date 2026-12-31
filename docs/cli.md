@@ -213,7 +213,7 @@ During `review`, the engine writes newline-delimited JSON objects to `stderr` vi
 Fields emitted per step:
 
 - `event`: always `"review_step"`
-- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`, `prune_receipts`). `receipt`, `complete_receipt`, and `prune_receipts` appear only when `state.dir` is set and the run writes a receipt. A refusal in `prune_receipts` does not change the result. When a stored result is reused, `run_reviewer` is `"skipped"`.
+- `step`: lifecycle step name (`verify_identity`, `verify_pr`, `check_existing_reviews`, `receipt`, `compare_diff`, `clean_refresh`, `since_head_interdiff`, `download_tarball`, `build_snapshot`, `build_prompt`, `run_reviewer`, `validate_verdict`, `complete_receipt`, `post_review`, `prune_receipts`). `receipt`, `complete_receipt`, and `prune_receipts` appear only when `state.dir` is set and the run writes a receipt. `prune_receipts` removes state files that nobody wrote for 30 days; a refusal in it does not change the result. When a stored result is reused, `run_reviewer` is `"skipped"`.
 - `status`: `"ok"`, `"refusal"`, `"skipped"`, or `"error"`
 - `duration_ms`: step duration in milliseconds
 - `repository`: target `OWNER/NAME`

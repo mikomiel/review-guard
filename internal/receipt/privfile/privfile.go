@@ -2,8 +2,9 @@
 // checks, atomic replacement, and a per-document advisory lock.
 //
 // A document KEY is the file KEY.json; its lock is KEY.lock in the same
-// directory. Lock files are never removed, because removing one that a process
-// still holds would let a second process lock a different file.
+// directory. Only Prune removes a lock file, and only while it holds the
+// exclusive lock. A process can still have the removed file open, so every lock
+// counts only after a check that the name still refers to the locked file.
 package privfile
 
 import (
@@ -41,7 +42,8 @@ const (
 	fileMode fs.FileMode = 0o600
 
 	lockRetryInterval = 5 * time.Millisecond
-	openTries         = 10 // a reader can meet several atomic replacements
+	openTries         = 10 // a file can be replaced or removed several times
+	pruneBatch        = 256
 )
 
 // Key returns a file-name-safe digest of the length-delimited parts.
@@ -205,12 +207,13 @@ func (d *Doc) verifyUnchanged() error {
 	return nil
 }
 
-// Prune removes the documents in dir that were last written before cutoff and
-// for which remove returns true. It decides under the exclusive lock of each
-// document and skips one that another handle holds. An error of one document
-// does not stop the others. Where locks of other processes are not visible, it
-// does nothing.
-func Prune(dir string, maxBytes int, cutoff time.Time, remove func(key string, data []byte) bool) error {
+// Prune removes every document in dir that was last written before cutoff,
+// except when keep returns true for its content, and every lock file without a
+// document that was created before cutoff. It skips a key that another handle
+// has locked. A file that fails the safety checks stays; the first such error is
+// returned and does not stop the others. Where locks of other processes are not
+// visible, it does nothing.
+func Prune(dir string, maxBytes int, cutoff time.Time, keep func(data []byte) bool) error {
 	if !seesOtherLocks {
 		return nil
 	}
@@ -219,39 +222,68 @@ func Prune(dir string, maxBytes int, cutoff time.Time, remove func(key string, d
 		return err
 	}
 	defer d.close()
-	names, err := d.names()
+	f, err := d.root.Open(".")
+	if err != nil {
+		return unsafeErr("open state directory", err)
+	}
+	defer f.Close()
+	var first error
+	for {
+		names, err := f.Readdirnames(pruneBatch)
+		for _, name := range names {
+			ext := filepath.Ext(name)
+			key := strings.TrimSuffix(name, ext)
+			if ext != ".json" && ext != ".lock" || len(key) != hex.EncodedLen(sha256.Size) {
+				continue
+			}
+			if err := d.prune(key, maxBytes, cutoff, keep); first == nil {
+				first = err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return first
+		}
+		if err != nil {
+			return errors.Join(first, unsafeErr("list state directory", err))
+		}
+	}
+}
+
+// prune applies the rule of Prune to one key.
+func (d *directory) prune(key string, maxBytes int, cutoff time.Time, keep func(data []byte) bool) error {
+	old := func() bool {
+		info, err := d.root.Lstat(key + ".json")
+		if errors.Is(err, fs.ErrNotExist) {
+			info, err = d.root.Lstat(key + ".lock")
+		}
+		return err == nil && info.ModTime().Before(cutoff)
+	}
+	if !old() {
+		return nil
+	}
+	lock, err := d.lock(key+".lock", true)
+	if errors.Is(err, ErrBusy) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	old := func(name string) bool {
-		info, err := d.root.Lstat(name)
-		return err == nil && info.ModTime().Before(cutoff)
+	defer lock.release()
+	data, err := d.read(key+".json", maxBytes)
+	if err != nil {
+		return err
 	}
-	var errs []error
-	for _, name := range names {
-		key, ok := strings.CutSuffix(name, ".json")
-		if !ok || len(key) != hex.EncodedLen(sha256.Size) || !old(name) {
-			continue
-		}
-		doc, err := Open(dir, key, maxBytes, 0)
-		if errors.Is(err, ErrBusy) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		// Look at the time again, because it could change before the lock.
-		if doc.last != nil && old(name) && remove(key, doc.last) {
-			if err := doc.verifyUnchanged(); err != nil {
-				errs = append(errs, err)
-			} else if err := doc.dir.root.Remove(name); err != nil {
-				errs = append(errs, unsafeErr("remove stored document", err))
-			}
-		}
-		doc.Close()
+	// Look at the time again, because it could change before the lock.
+	if data != nil && (!old() || keep(data)) {
+		return nil
 	}
-	return errors.Join(errs...)
+	// The lock goes last, so that a crash leaves no document without a lock.
+	for _, ext := range []string{".json", ".tmp", ".lock"} {
+		if err := d.root.Remove(key + ext); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return unsafeErr("remove old state file", err)
+		}
+	}
+	return nil
 }
 
 // Close releases the lock. It is safe to call more than once.
@@ -348,20 +380,6 @@ func (d *directory) verify() error {
 }
 
 func (d *directory) close() { _ = d.root.Close() }
-
-// names lists the directory.
-func (d *directory) names() ([]string, error) {
-	f, err := d.root.Open(".")
-	if err != nil {
-		return nil, unsafeErr("open state directory", err)
-	}
-	defer f.Close()
-	names, err := f.Readdirnames(-1)
-	if err != nil {
-		return nil, unsafeErr("list state directory", err)
-	}
-	return names, nil
-}
 
 // inspect checks the named file without following a symlink.
 func (d *directory) inspect(name string) (fs.FileInfo, error) {
@@ -461,47 +479,60 @@ type lockFile struct {
 }
 
 // lock takes an exclusive lock and creates the lock file, or takes a shared
-// lock on an existing file.
+// lock on an existing file. It starts again when the file was removed before it
+// was locked, because a lock on a removed file excludes nobody.
 func (d *directory) lock(name string, exclusive bool) (*lockFile, error) {
-	if exclusive {
-		f, err := d.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|openNoFollow, fileMode)
-		if err == nil {
-			err = f.Close()
-		}
-		if err != nil && !errors.Is(err, fs.ErrExist) {
-			return nil, unsafeErr("create lock file", err)
-		}
-	}
 	flag := os.O_RDONLY
 	if exclusive {
 		flag = os.O_RDWR
 	}
-	f, err := d.open(name, flag)
-	if err != nil {
-		return nil, err
-	}
-	unlock, err := tryLock(f, filepath.Join(d.path, name), exclusive)
-	if err != nil {
-		_ = f.Close()
-		return nil, unsafeErr("lock state file", err)
-	}
-	l := &lockFile{dir: d, name: name, file: f, unlock: unlock}
-	if err := l.verify(); err != nil {
+	for range openTries {
+		if exclusive {
+			f, err := d.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|openNoFollow, fileMode)
+			if err == nil {
+				err = f.Close()
+			}
+			if err != nil && !errors.Is(err, fs.ErrExist) {
+				return nil, unsafeErr("create lock file", err)
+			}
+		}
+		f, err := d.open(name, flag)
+		if exclusive && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		unlock, err := tryLock(f, filepath.Join(d.path, name), exclusive)
+		if err != nil {
+			_ = f.Close()
+			return nil, unsafeErr("lock state file", err)
+		}
+		l := &lockFile{dir: d, name: name, file: f, unlock: unlock}
+		if err = l.verify(); err == nil {
+			return l, nil
+		}
 		l.release()
-		return nil, err
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
 	}
-	return l, nil
+	return nil, unsafeErr("lock file is replaced all the time", ErrBusy)
 }
 
-// verify proves that the lock name still refers to the locked file.
+// verify proves that the lock name still refers to the locked file. When that
+// file has lost its name, the error wraps fs.ErrNotExist.
 func (l *lockFile) verify() error {
 	named, err := l.dir.inspect(l.name)
 	if err != nil {
 		return err
 	}
 	held, err := l.file.Stat()
-	if err != nil || !os.SameFile(named, held) {
-		return unsafeErr("lock file was replaced", err)
+	if err != nil {
+		return unsafeErr("inspect held lock file", err)
+	}
+	if !os.SameFile(named, held) {
+		return unsafeErr("lock file was replaced", fs.ErrNotExist)
 	}
 	return nil
 }
