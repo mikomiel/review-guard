@@ -70,6 +70,41 @@ only from your configuration, never from the pull request or its snapshot.
 You cannot configure the security notice, the untrusted-data fences, the output
 format, the verdict consistency rules, or the snapshot confinement.
 
+### Addons
+
+An addon is a short extra text for some changes, for example checks for one
+language or one repository. The built-in profile has none. The prompt shows the
+addons after the rubric.
+
+```toml
+max_addons = 3 # before the first table
+
+[[addons]]
+name = "ci-workflows"
+paths = [".github/workflows/*.yml"]
+text = '''
+- Does a job with write access run code from the pull request?
+- Can a skipped job make a required check pass?
+'''
+```
+
+| Key | Rules |
+| --- | --- |
+| `max_addons` | At most this many addons for one review, `1` to `10`. Default `3`. The first matching addons in the order of the file win, so write the most important one first: a change that also touches other files can push out a later one. |
+| `addons[].name` | Required and unique, same form as the profile name. Results show it. |
+| `addons[].paths` | Matches when a changed path matches one of these globs. |
+| `addons[].repositories` | Matches when `owner/name` matches one of these globs, without case. |
+| `addons[].text` | Required. |
+
+An addon needs `paths`, `repositories`, or both. When it has both, both must
+match. The text of the pull request never selects an addon, because its author
+controls it. For another text on another forge, name another `prompts_file` in the
+configuration of that forge.
+
+**Measure an addon before you use it**, with cases that you did not use to write
+it. A text can look better on the cases that it was written from and change
+nothing on others. See [evals](evals.md).
+
 ## Implementation status by section
 
 | Section | Status |

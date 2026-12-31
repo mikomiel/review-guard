@@ -230,7 +230,7 @@ Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitte
 | `usage` | `object` | Accumulated reviewer metrics: `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tool_calls, latency_ms}`. `input_tokens` does not include the cached tokens, for any backend. |
 | `posted` | `object` | Published record: `{kind, id, url, event}` (`kind` is `"review"` or `"comment"`). Together with `ok: false` it means that the forge has the review, but the local state could not be written. Run the same review again to settle it. |
 | `seconds` | `float64` | Wall-clock duration in seconds. |
-| `prompt` | `object` | Prompt texts used: `{profile, digest}`; `digest` is `sha256:` over the profile name and texts. Omitted when no prompt was built. |
+| `prompt` | `object` | Prompt texts used: `{profile, digest, addons}`; `digest` is `sha256:` over the profile name, texts, and addon rules. `addons` holds the names of the addons in this prompt and is omitted when there are none. Omitted when no prompt was built. |
 
 ## Content-Free `review_step` Telemetry (`stderr`)
 

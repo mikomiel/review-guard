@@ -213,3 +213,18 @@ An entry is never rewritten: a new entry supersedes it.
   remarks would win.
 - **Evidence:** The weights are a decision of the maintainer, not a measurement.
 - **Revisit when:** Reports hold confirmed labels for the findings.
+
+## WHY-017: The configuration and the changed paths select an addon
+
+- **Status:** active, 2026-12-31
+- **Decision:** An addon applies by its globs for changed paths and repositories. The
+  built-in profile has no addon. A result names the addons in its prompt.
+- **Why:** The author controls the title, the description, and the labels, and could
+  switch an unwelcome check off. The changed paths come from the diff. The author can still
+  push out a later addon with changes in more areas, so the order in the file is the order
+  of importance.
+- **Rejected:** Selection by a model or by the text of the pull request. Built-in texts for
+  common languages, because we have no proof that they help.
+- **Evidence:** Our first texts for areas found more defects on the cases that they were
+  written from, and not more on other cases.
+- **Revisit when:** A text shows a gain on cases that were not used to write it.
