@@ -155,8 +155,9 @@ jobs:
           err="$(printf '' | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m --cap-drop=ALL \
             --entrypoint /usr/libexec/git-core/git-remote-https review-guard:ci-smoke 2>&1)" || rc=$?
           printf '%s\n' "$err"
+          # remote-curl prints via error() and returns 1 (not usage() exit 129) when invoked without arguments.
           test "$rc" -eq 1
-          printf '%s\n' "$err" | grep -qF 'usage: git remote-curl'
+          printf '%s\n' "$err" | grep -qF 'error: remote-curl: usage: git remote-curl'
           cid="$(docker create review-guard:ci-smoke)"
           trap 'docker rm -f "$cid" >/dev/null' EXIT
           entries="$(docker export "$cid" | tar -t)"
