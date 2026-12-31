@@ -72,6 +72,10 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     run_body = step.get("run", "")
                     self.assertIsNone(EXPR_IN_RUN_RE.search(run_body), f"{path.name}:{job_name}")
 
+        reusable_raw = REUSABLE_PATH.read_text(encoding="utf-8")
+        self.assertIn("ref: ${{ job.workflow_sha }}", reusable_raw)
+        self.assertNotIn("github.workflow_sha", reusable_raw)
+        self.assertNotIn("github.job_workflow_sha", reusable_raw)
         reusable = load_yaml(REUSABLE_PATH)
         self.assertIn("workflow_call", reusable[True] if True in reusable else reusable["on"])
         perms = reusable["jobs"]["review"]["permissions"]

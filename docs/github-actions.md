@@ -52,8 +52,9 @@ pull request reviews in CI without granting merge authority.
 
 Configure your repository's `review-guard.toml` on the default branch (see
 [Configuration reference](configuration.md)) with `allow_fork_reviews = false`
-unless you explicitly restrict `fork_allowed_reviewers` to `direct` or
-`sandbox = "bwrap"` reviewers.
+unless you explicitly restrict `fork_allowed_reviewers` to built-in `direct`
+reviewers (optional Linux `sandbox = "bwrap"` CLI reviewers are introduced in
+M2.2).
 
 ## Inputs (`action.yml` and `reusable-review.yml`)
 
