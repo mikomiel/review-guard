@@ -18,6 +18,7 @@ import (
 
 const (
 	defaultMaxTurns     = 20
+	candidateDiffFile   = "candidate.diff"
 	defaultSystemPrompt = "You are a read-only code reviewer. Inspect the snapshot using only the provided tools and return only a JSON object matching the review verdict schema."
 )
 
@@ -126,8 +127,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 	var usage contract.Usage
 	modelUsed := r.cfg.Model
 	start := time.Now()
+	reminded := false
 
-	for range maxTurns {
+	for turn := range maxTurns {
 		if parentCtx.Err() != nil {
 			return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 		}
@@ -166,6 +168,25 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			parsed, verr := verdict.ParseAndValidate([]byte(comp.Text))
 			if verr != nil {
 				return reviewer.Result{}, verr
+			}
+			// An APPROVE counts only when read calls returned the whole change.
+			if parsed.Verdict == contract.VerdictApprove {
+				unread, uerr := tb.unreadLines(candidateDiffFile)
+				if uerr != nil {
+					return reviewer.Result{}, contract.NewRefusal(contract.RefusalVerdictIncomplete, "cannot verify that "+candidateDiffFile+" was read: "+scrub(uerr.Error(), r.apiKey))
+				}
+				if unread != "" {
+					// Remind once, only if a read turn and an answer turn remain.
+					if !reminded && maxTurns-turn > 2 {
+						reminded = true
+						messages = append(messages, Message{
+							Role: "user",
+							Text: fmt.Sprintf("APPROVE is not accepted until the read tool has returned all of %s. Unread lines: %s. Read them (at most %d lines per call), then return the JSON verdict object.", candidateDiffFile, unread, maxReadLines),
+						})
+						continue
+					}
+					return reviewer.Result{}, contract.NewRefusal(contract.RefusalVerdictIncomplete, "APPROVE without reading "+candidateDiffFile+" lines "+unread)
+				}
 			}
 			filesRead := tb.FilesRead()
 			v := *parsed
