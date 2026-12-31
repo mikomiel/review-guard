@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -2670,5 +2671,79 @@ func TestCompareDiffMissingBaseInterdiffFallbackAndCurrentSnapshotFailClosed(t *
 	}
 	if res.InterdiffStatus != string(snapshot.InterdiffNotAncestor) {
 		t.Fatalf("InterdiffStatus = %q, want %q", res.InterdiffStatus, snapshot.InterdiffNotAncestor)
+	}
+}
+
+func TestGetPullRequestMergeableAndListReviewsRequestReview(t *testing.T) {
+	t.Setenv("TEST_MERGE_RR_TOK", "tok-merge-rr-test")
+	const baseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	newClient := func(t *testing.T, fn http.HandlerFunc, opts ...Option) *Client {
+		t.Helper()
+		srv := httptest.NewServer(fn)
+		t.Cleanup(srv.Close)
+		c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_MERGE_RR_TOK"}, opts...)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return c
+	}
+
+	for _, tc := range []struct {
+		name, mJSON               string
+		wantNil, wantVal, wantCon bool
+	}{
+		{"true", "true", false, true, false},
+		{"false", "false", false, false, true},
+		{"null", "null", true, false, false},
+	} {
+		t.Run("mergeable_"+tc.name, func(t *testing.T) {
+			c := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"number":1,"user":{"login":"alice"},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"topic","sha":%q,"repo":{"full_name":"example-org/example-repo"}},"state":"open","mergeable":%s}`, baseSHA, headSHA, tc.mJSON)
+			})
+			pr, err := c.GetPullRequest(context.Background(), "example-org/example-repo", 1)
+			if err != nil {
+				t.Fatalf("GetPullRequest: %v", err)
+			}
+			if (pr.Mergeable == nil) != tc.wantNil || (!tc.wantNil && *pr.Mergeable != tc.wantVal) || pr.HasMergeConflict() != tc.wantCon {
+				t.Fatalf("got Mergeable=%v conflict=%v, want nil=%v val=%v conflict=%v", pr.Mergeable, pr.HasMergeConflict(), tc.wantNil, tc.wantVal, tc.wantCon)
+			}
+		})
+	}
+
+	t.Run("skips_request_review_across_pages", func(t *testing.T) {
+		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Total-Count", "3")
+			if r.URL.Query().Get("page") == "1" {
+				w.Header().Set("Link", `<`+r.URL.Path+`?limit=2&page=2>; rel="next"`)
+				_, _ = w.Write([]byte(`[{"id":1,"user":null,"state":"REQUEST_REVIEW","body":"","commit_id":"","submitted_at":""},{"id":2,"user":{"login":""},"state":"request_review","dismissed":true,"body":"","commit_id":""}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":3,"user":{"login":"alice"},"state":"APPROVED","body":"ok","commit_id":"` + headSHA + `","submitted_at":"2026-12-30T10:00:00Z"}]`))
+		}, WithPageSize(2))
+		got, err := c.ListReviews(context.Background(), "example-org/example-repo", 1)
+		if err != nil || len(got) != 1 || got[0].ID != 3 || got[0].State != "APPROVED" {
+			t.Fatalf("ListReviews = %+v, err=%v, want single APPROVED id=3", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, total, body string
+		opts              []Option
+	}{
+		{"request_review_then_approved_same_id", "2", `[{"id":5,"user":null,"state":"REQUEST_REVIEW"},{"id":5,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`, nil},
+		{"approved_then_request_review_same_id", "2", `[{"id":5,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"},{"id":5,"user":null,"state":"REQUEST_REVIEW"}]`, nil},
+		{"duplicate_request_review_stall", "", `[{"id":7,"user":null,"state":"REQUEST_REVIEW"}]`, []Option{WithMaxPages(3), WithPageSize(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tc.total != "" {
+					w.Header().Set("X-Total-Count", tc.total)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}, tc.opts...)
+			_, err := c.ListReviews(context.Background(), "example-org/example-repo", 1)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		})
 	}
 }

@@ -478,6 +478,7 @@ type forgejoPullRequest struct {
 	Head      forgejoBranch `json:"head"`
 	State     string        `json:"state"`
 	Draft     bool          `json:"draft"`
+	Mergeable *bool         `json:"mergeable"`
 	Title     string        `json:"title"`
 	Body      string        `json:"body"`
 	HTMLURL   string        `json:"html_url"`
@@ -523,6 +524,11 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 		headRepo == "" ||
 		!strings.EqualFold(baseRepo, owner+"/"+name) ||
 		!strings.EqualFold(baseRepo, headRepo)
+	var mergeable *bool
+	if raw.Mergeable != nil {
+		m := *raw.Mergeable
+		mergeable = &m
+	}
 	return &forge.PullRequest{
 		Number:           raw.Number,
 		Repository:       owner + "/" + name,
@@ -536,6 +542,7 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 		IsFork:           isFork,
 		State:            strings.ToLower(raw.State),
 		Draft:            raw.Draft,
+		Mergeable:        mergeable,
 		Title:            raw.Title,
 		Body:             raw.Body,
 		HTMLURL:          raw.HTMLURL,
@@ -588,6 +595,7 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(name), number)
 	var out []forge.ReviewRecord
 	seenIDs := make(map[int64]forge.ReviewRecord)
+	skippedIDs := make(map[int64]struct{})
 	expectedTotal := 0
 	hasExpectedTotal := false
 
@@ -616,12 +624,13 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 			expectedTotal = total
 			hasExpectedTotal = true
 		}
+		totalSeen := len(seenIDs) + len(skippedIDs)
 		if len(batch) == 0 {
 			if hasNext {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history returned empty page with rel=next Link")
 			}
-			if hasExpectedTotal && len(out) != expectedTotal {
-				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review history ended at %d entries, want X-Total-Count %d", len(out), expectedTotal))
+			if hasExpectedTotal && totalSeen != expectedTotal {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review history ended at %d entries, want X-Total-Count %d", totalSeen, expectedTotal))
 			}
 			return out, nil
 		}
@@ -629,6 +638,17 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		for _, r := range batch {
 			if r.ID <= 0 {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review record has invalid id %d", r.ID))
+			}
+			if strings.EqualFold(strings.TrimSpace(r.State), "REQUEST_REVIEW") {
+				if _, conflict := seenIDs[r.ID]; conflict {
+					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review pagination returned conflicting duplicate id %d", r.ID))
+				}
+				if _, dup := skippedIDs[r.ID]; dup {
+					continue
+				}
+				skippedIDs[r.ID] = struct{}{}
+				added++
+				continue
 			}
 			state, ok := normalizeReviewState(r.State, r.Dismissed)
 			if !ok {
@@ -646,6 +666,9 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 				SubmittedAt: r.SubmittedAt,
 				HTMLURL:     r.HTMLURL,
 			}
+			if _, conflict := skippedIDs[rec.ID]; conflict {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review pagination returned conflicting duplicate id %d", rec.ID))
+			}
 			if prev, dup := seenIDs[rec.ID]; dup {
 				if prev != rec {
 					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review pagination returned conflicting duplicate id %d", rec.ID))
@@ -659,22 +682,23 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 		if added == 0 {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review pagination made no forward progress")
 		}
-		if hasExpectedTotal && len(out) > expectedTotal {
+		totalSeen = len(seenIDs) + len(skippedIDs)
+		if hasExpectedTotal && totalSeen > expectedTotal {
 			return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review count exceeded X-Total-Count")
 		}
 		if len(batch) < c.pageSize {
 			if !hasNext {
-				if hasExpectedTotal && len(out) != expectedTotal {
+				if hasExpectedTotal && totalSeen != expectedTotal {
 					return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review history ended before X-Total-Count")
 				}
 				return out, nil
 			}
-			if hasExpectedTotal && len(out) == expectedTotal {
+			if hasExpectedTotal && totalSeen == expectedTotal {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review X-Total-Count matched while rel=next Link remained")
 			}
 			continue
 		}
-		if hasExpectedTotal && len(out) == expectedTotal {
+		if hasExpectedTotal && totalSeen == expectedTotal {
 			if hasNext {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, "Forgejo review X-Total-Count matched while rel=next Link remained")
 			}

@@ -1423,3 +1423,52 @@ func TestRedactorTruncatedMultilinePEM(t *testing.T) {
 		t.Fatalf("sanitize = %q, want %q", got, "prefix "+redactedPlaceholder)
 	}
 }
+
+func TestGetPullRequestMergeability(t *testing.T) {
+	t.Parallel()
+	_, _, pkcs8 := getTestRSAKey(t)
+	cases := []struct {
+		name, mJSON, state string
+		wantM              *bool
+		wantState          string
+		wantConf, wantUnk  bool
+	}{
+		{"true_blocked", "true", "BLOCKED", new(true), "blocked", false, false},
+		{"true_unstable", "true", "unstable", new(true), "unstable", false, false},
+		{"true_behind", "true", "behind", new(true), "behind", false, false},
+		{"false_dirty", "false", "dirty", new(false), "dirty", true, false},
+		{"null_dirty", "null", " dirty ", nil, "dirty", true, false},
+		{"null_unknown", "null", "unknown", nil, "unknown", false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/app":
+					writeJSONResp(t, w, http.StatusOK, map[string]any{"id": testAppID, "slug": testAppSlug, "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+				case fmt.Sprintf("/app/installations/%d/access_tokens", testInstallID):
+					writeJSONResp(t, w, http.StatusCreated, map[string]any{"token": "tok-mergeability-test", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339), "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+				case "/repos/" + testRepo + "/pulls/42":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","draft":false,"mergeable":%s,"mergeable_state":%q,"user":{"login":"contributor"},"base":{"ref":"main","sha":%q,"repo":{"full_name":%q}},"head":{"ref":"topic","sha":%q,"repo":{"full_name":%q}}}`,
+						tc.mJSON, tc.state, testBaseSHA, testRepo, testHeadSHA, testRepo)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			pr, err := newTestClientWithKeyFile(t, srv.URL, pkcs8).GetPullRequest(context.Background(), testRepo, 42)
+			if err != nil {
+				t.Fatalf("GetPullRequest: %v", err)
+			}
+			if (pr.Mergeable == nil) != (tc.wantM == nil) || (pr.Mergeable != nil && *pr.Mergeable != *tc.wantM) {
+				t.Fatalf("Mergeable = %v, want %v", pr.Mergeable, tc.wantM)
+			}
+			if pr.MergeableState != tc.wantState || pr.HasMergeConflict() != tc.wantConf || pr.MergeabilityUnknown() != tc.wantUnk {
+				t.Fatalf("got state=%q conflict=%v unknown=%v, want %q %v %v", pr.MergeableState, pr.HasMergeConflict(), pr.MergeabilityUnknown(), tc.wantState, tc.wantConf, tc.wantUnk)
+			}
+		})
+	}
+}
