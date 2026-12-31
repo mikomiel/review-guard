@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mikomiel/review-guard/internal/config"
@@ -24,6 +25,7 @@ func TestTruncatedAnswerReachesTheNextReviewerOnlyWithoutText(t *testing.T) {
 		openaiUsage = `"usage":{"prompt_tokens":7,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}`
 		anthUsage   = `"usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":2}`
 		openaiRead  = `{"choices":[{"finish_reason":"tool_calls","message":{"content":"I read the diff first.","tool_calls":[{"id":"c","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}],` + openaiUsage + `}`
+		rejects     = `"{\"verdict\":\"REQUEST_CHANGES\",\"findings\":[{\"severity\":\"BLOCKER\",\"summary\":\"s\"}]}"`
 		anthRead    = `{"stop_reason":"tool_use","content":[{"type":"text","text":"I read the diff first."},{"type":"tool_use","id":"c","name":"read","input":{"path":"candidate.diff"}}],` + anthUsage + `}`
 	)
 	for name, tc := range map[string]struct {
@@ -34,7 +36,9 @@ func TestTruncatedAnswerReachesTheNextReviewerOnlyWithoutText(t *testing.T) {
 		"openai text":         {"openai", []string{`{"choices":[{"finish_reason":"length","message":{"content":` + rejection + `}}],` + openaiUsage + `}`}, false},
 		"openai reasoning":    {"openai", []string{`{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning_content":"The lock"}}],` + openaiUsage + `}`}, true},
 		"openai tool call":    {"openai", []string{openaiRead, `{"choices":[{"finish_reason":"length","message":{"content":"","tool_calls":[{"id":"d","function":{"name":"","arguments":"{\"pa"}}]}}],` + openaiUsage + `}`}, true},
+		"openai early reject": {"openai", []string{strings.Replace(openaiRead, `"I read the diff first."`, rejects, 1), `{"choices":[{"finish_reason":"length","message":{"content":""}}],` + openaiUsage + `}`}, false},
 		"openai later text":   {"openai", []string{openaiRead, `{"choices":[{"finish_reason":"length","message":{"content":` + rejection + `}}],` + openaiUsage + `}`}, false},
+		"anthropic two texts": {"anthropic", []string{strings.Replace(anthRead, `{"type":"tool_use"`, `{"type":"text","text":`+rejects+`},{"type":"tool_use"`, 1), `{"stop_reason":"max_tokens","content":[],` + anthUsage + `}`}, false},
 		"anthropic text":      {"anthropic", []string{`{"stop_reason":"max_tokens","content":[{"type":"text","text":` + rejection + `}],` + anthUsage + `}`}, false},
 		"anthropic reasoning": {"anthropic", []string{`{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"The lock"}],` + anthUsage + `}`}, true},
 		"anthropic tool call": {"anthropic", []string{anthRead, `{"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"d","name":"read","input":{}}],` + anthUsage + `}`}, true},
