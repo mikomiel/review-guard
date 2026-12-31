@@ -161,21 +161,7 @@ func executeReviewWithClient(
 		maxDiffBytes = *cfg.Policy.MaxDiffBytes
 	}
 
-	factory := func(name string) (reviewer.Reviewer, error) {
-		revCfg, ok := cfg.Reviewers[name]
-		if !ok {
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
-		}
-		switch revCfg.Kind {
-		case "direct":
-			return direct.New(revCfg, direct.Options{})
-		case "pi", "vibe", "claude", "codex", "command":
-			return cli.New(revCfg, cli.Options{})
-		default:
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
-		}
-	}
-	router, err := routing.NewRouter(cfg, factory)
+	router, err := routing.NewRouter(cfg, reviewerFactory(cfg))
 	if err != nil {
 		return result, err
 	}
@@ -195,6 +181,24 @@ func executeReviewWithClient(
 	}
 	req.Reviewer = overrideName
 	return eng.Review(ctx, req)
+}
+
+// reviewerFactory builds the configured reviewer backends by name.
+func reviewerFactory(cfg *config.Config) routing.Factory {
+	return func(name string) (reviewer.Reviewer, error) {
+		revCfg, ok := cfg.Reviewers[name]
+		if !ok {
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
+		}
+		switch revCfg.Kind {
+		case "direct":
+			return direct.New(revCfg, direct.Options{})
+		case "pi", "vibe", "claude", "codex", "command":
+			return cli.New(revCfg, cli.Options{})
+		default:
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
+		}
+	}
 }
 
 func writeReviewUsage(w io.Writer) error {
