@@ -159,3 +159,19 @@ An entry is never rewritten: a new entry supersedes it.
   We do not know how often this happens in real reviews. See
   [architecture](../architecture.md) and pull request #49.
 - **Revisit when:** A cut answer can be read well enough to use its verdict.
+
+## WHY-012: Vibe gets one read tool and a private configuration
+
+- **Status:** active, 2026-12-31
+- **Decision:** Each run with `kind = "vibe"` gets its own `VIBE_HOME`. It switches off
+  telemetry, connectors, MCP servers, subagents and background processes, trusts no
+  folder and permits `read_file` only below the snapshot.
+- **Why:** Without a configuration file, Vibe starts with these parts on, and a reviewer
+  needs none of them. A configuration in the reviewed repository could also change the
+  review.
+- **Rejected:** A shell for searching. The model has no search tool, so it lists
+  directories and reads files. A review of a large repository needs more turns.
+- **Evidence:** Vibe 3.2.10 has no other built-in read tool that works without a terminal
+  and without a shell. We gave the tool names as one list before; Vibe read the list as
+  one unknown name and refused each read. See [architecture](../architecture.md).
+- **Revisit when:** Vibe gets a search tool that works without a shell.
