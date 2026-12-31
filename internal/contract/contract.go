@@ -415,8 +415,9 @@ type FallbackAttempt struct {
 
 // PromptInfo identifies the prompt texts behind a result.
 type PromptInfo struct {
-	Profile string `json:"profile"`
-	Digest  string `json:"digest"`
+	Profile string   `json:"profile"`
+	Digest  string   `json:"digest"`
+	Addons  []string `json:"addons,omitzero"` // names of the addons in the prompt
 }
 
 // ReviewResult is the top-level structured output for a review-guard run.

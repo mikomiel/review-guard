@@ -419,8 +419,10 @@ func (ev *Evaluation) review(ctx context.Context, name string, pc preparedCase) 
 		override = ""
 		tier = string(routing.Classify(snap.ChangedPaths, snap.DiffBytes, ev.opts.Config.Policy).Tier)
 	}
+	addons := routing.SelectAddons(ev.opts.Profile, fakeRepository, snap.ChangedPaths)
+	rec.Addons = prompt.AddonNames(addons)
 	text, err := prompt.BuildReviewPrompt(prompt.ReviewPromptOptions{
-		Profile:    ev.opts.Profile,
+		Profile: ev.opts.Profile, Addons: addons,
 		Repository: fakeRepository, PullRequest: 1,
 		Base: fakeBase, Head: fakeHead,
 		PRAuthor: fakeAuthor, ReviewerIdentity: fakeIdentity,
