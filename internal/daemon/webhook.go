@@ -40,6 +40,7 @@ const (
 var (
 	errPRHeadMoved        = errors.New("pull request head moved mid-run")
 	errPRConvertedToDraft = errors.New("pull request converted to draft mid-run")
+	errPRMergeConflict    = errors.New("pull request has merge conflicts")
 	webhookRepoRe         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
 )
 
@@ -59,10 +60,20 @@ type WebhookRequest struct {
 // LivePRState holds authoritative pull-request lifecycle and ref state fetched
 // from the forge to prevent out-of-order webhooks from overriding newer state.
 type LivePRState struct {
-	State   string
-	Draft   bool
-	BaseSHA string
-	HeadSHA string
+	State          string
+	Draft          bool
+	BaseSHA        string
+	HeadSHA        string
+	Mergeable      *bool
+	MergeableState string
+}
+
+// HasMergeConflict reports whether the live pull request state has a known merge conflict.
+func (l *LivePRState) HasMergeConflict() bool {
+	if l == nil {
+		return false
+	}
+	return (l.Mergeable != nil && !*l.Mergeable) || strings.EqualFold(strings.TrimSpace(l.MergeableState), "dirty")
 }
 
 // WebhookOptions configures a WebhookServer.
@@ -422,10 +433,12 @@ type webhookPayload struct {
 		Name string `json:"name"`
 	} `json:"label"`
 	PullRequest struct {
-		Number int    `json:"number"`
-		State  string `json:"state"`
-		Draft  bool   `json:"draft"`
-		Base   struct {
+		Number         int    `json:"number"`
+		State          string `json:"state"`
+		Draft          bool   `json:"draft"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
+		Base           struct {
 			SHA string `json:"sha"`
 		} `json:"base"`
 		Head struct {
@@ -628,6 +641,13 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "draft pull request skipped"})
 					return
 				}
+				if live.HasMergeConflict() {
+					s.cancelAllForPR(key, errPRMergeConflict)
+					s.recordDelivery(deliveryID)
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
+					return
+				}
 				if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) && (liveBase != baseSHA || liveHead != headSHA) {
 					s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, liveBase, liveHead, errPRHeadMoved)
 					s.recordDelivery(deliveryID)
@@ -650,6 +670,13 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 				s.recordDelivery(deliveryID)
 				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
 				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "draft pull request skipped"})
+				return
+			}
+			if live.HasMergeConflict() {
+				s.cancelAllForPR(key, errPRMergeConflict)
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
 				return
 			}
 			if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) {
@@ -680,12 +707,22 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
 			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
 			return
-		case "reopened":
-			s.setPRLifecycleAndCancelStale(key, true, false, p.PullRequest.Draft, baseSHA, headSHA, errPRHeadMoved)
-		case "ready_for_review":
-			s.setPRLifecycleAndCancelStale(key, false, false, false, baseSHA, headSHA, errPRHeadMoved)
-		case "synchronize", "labeled":
-			s.cancelStaleRefForPR(key, baseSHA, headSHA, errPRHeadMoved)
+		case "labeled", "synchronize", "reopened", "ready_for_review":
+			if (&LivePRState{Mergeable: p.PullRequest.Mergeable, MergeableState: p.PullRequest.MergeableState}).HasMergeConflict() {
+				s.cancelAllForPR(key, errPRMergeConflict)
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
+				return
+			}
+			switch p.Action {
+			case "reopened":
+				s.setPRLifecycleAndCancelStale(key, true, false, p.PullRequest.Draft, baseSHA, headSHA, errPRHeadMoved)
+			case "ready_for_review":
+				s.setPRLifecycleAndCancelStale(key, false, false, false, baseSHA, headSHA, errPRHeadMoved)
+			default:
+				s.cancelStaleRefForPR(key, baseSHA, headSHA, errPRHeadMoved)
+			}
 		}
 	}
 
@@ -909,7 +946,7 @@ func (s *WebhookServer) runJob(job *webhookJob) {
 	if err != nil {
 		status := "refused"
 		var refCode contract.RefusalCode
-		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) {
+		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) || errors.Is(cause, errPRMergeConflict) {
 			status = "cancelled"
 		} else if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
 			refCode = ref.Code
@@ -948,6 +985,16 @@ func (s *WebhookServer) removeActive(key prKey, id uint64) {
 	} else {
 		s.active[key] = jobs
 	}
+}
+
+func (s *WebhookServer) cancelAllForPR(key prKey, cause error) int {
+	s.mu.Lock()
+	cancels := s.collectAllCancelsLocked(key)
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(cause)
+	}
+	return len(cancels)
 }
 
 func (s *WebhookServer) applyClose(key prKey, cause error) int {

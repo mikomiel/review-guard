@@ -211,6 +211,19 @@ func TestWebhookSignatureBodyDedupAndAuth(t *testing.T) {
 			t.Fatalf("ping %s = %d %s", id, prr.Code, prr.Body.String())
 		}
 	}
+	// Wait for worker defer to clear active tracking before post-eviction re-delivery.
+	pr1Key := prKey{repo: "example-org/example-repo", number: 1}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ws.mu.Lock()
+		busy := len(ws.active[pr1Key]) > 0
+		ws.mu.Unlock()
+		if !busy {
+			break
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
 	// deliv-1 evicted: re-delivery is accepted again.
 	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-1", goodSig, labeledBody); rr.Code != http.StatusAccepted {
 		t.Fatalf("post-eviction deliv-1 code = %d, want 202", rr.Code)
@@ -1473,6 +1486,91 @@ func TestWebhookPerPRSerialization(t *testing.T) {
 		<-done
 		assertNoLocks(t, ws)
 	})
+}
+
+func TestWebhookMergeConflictHandling(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-hmac-conflict")
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	mkLabeled := func(num int, extra string) []byte {
+		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":%d,"state":"open","draft":false%s,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, num, extra, base, head))
+	}
+
+	for _, tc := range []struct {
+		name, state, extra string
+		m                  *bool
+		useFetch, wantSkip bool
+	}{
+		{"live_false", "", "", new(false), true, true},
+		{"live_dirty", "dirty", "", nil, true, true},
+		{"live_blocked", "blocked", "", new(true), true, false},
+		{"live_unknown", "unknown", "", nil, true, false},
+		{"payload_false", "", `,"mergeable":false`, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var conflict atomic.Bool
+			started := make(chan struct{}, 1)
+			cancelled := make(chan error, 1)
+			release := make(chan struct{})
+			var fetchFn func(context.Context, string, int) (*LivePRState, error)
+			if tc.useFetch {
+				fetchFn = func(context.Context, string, int) (*LivePRState, error) {
+					if conflict.Load() {
+						return &LivePRState{State: "open", BaseSHA: base, HeadSHA: head, Mergeable: tc.m, MergeableState: tc.state}, nil
+					}
+					return &LivePRState{State: "open", BaseSHA: base, HeadSHA: head, Mergeable: new(true), MergeableState: "clean"}, nil
+				}
+			}
+			ws, err := NewWebhookServer(WebhookOptions{
+				Triggers: baseWebhookTriggers(), Secret: secret, FetchPRState: fetchFn,
+				ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+					started <- struct{}{}
+					select {
+					case <-ctx.Done():
+						cancelled <- context.Cause(ctx)
+						return nil, ctx.Err()
+					case <-release:
+						return &contract.ReviewResult{OK: true}, nil
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewWebhookServer: %v", err)
+			}
+			defer func() { _ = ws.Shutdown(context.Background()) }()
+
+			if !tc.wantSkip {
+				conflict.Store(true)
+				b := mkLabeled(30, tc.extra)
+				if rr := postWebhook(t, ws.Handler(), "pull_request", "mc-ok", signWebhook(secret, b), b); rr.Code != http.StatusAccepted {
+					t.Fatalf("got %d %s, want 202", rr.Code, rr.Body.String())
+				}
+				close(release)
+				return
+			}
+			initial := mkLabeled(30, "")
+			if rr := postWebhook(t, ws.Handler(), "pull_request", "mc-1", signWebhook(secret, initial), initial); rr.Code != http.StatusAccepted {
+				t.Fatalf("initial = %d, want 202", rr.Code)
+			}
+			<-started
+			conflict.Store(true)
+			next := mkLabeled(30, tc.extra)
+			rr := postWebhook(t, ws.Handler(), "pull_request", "mc-2", signWebhook(secret, next), next)
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "merge conflicts") {
+				t.Fatalf("conflict = %d %s, want 200 ignored merge conflicts", rr.Code, rr.Body.String())
+			}
+			select {
+			case cause := <-cancelled:
+				if !errors.Is(cause, errPRMergeConflict) {
+					t.Fatalf("cause = %v, want errPRMergeConflict", cause)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for errPRMergeConflict")
+			}
+			close(release)
+		})
+	}
 }
 
 func FuzzWebhookVerify(f *testing.F) {
