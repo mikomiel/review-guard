@@ -1506,3 +1506,113 @@ func TestEngineBaseOnlyChangeAndPostWindowLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestEngineMergeConflictRefusal(t *testing.T) {
+	t.Parallel()
+	newEng := func(t *testing.T, ff *fakeForge, rev reviewer.Reviewer, prove func(context.Context, string, string, string, string, string) contract.CleanRefreshResult) *Engine {
+		t.Helper()
+		eng, err := New(Options{Forge: ff, Reviewer: rev, LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), ProveCleanRefresh: prove})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng
+	}
+	approve := &callbackReviewer{result: reviewer.Result{Verdict: contract.Verdict{Verdict: contract.VerdictApprove}}}
+
+	for _, tc := range []struct {
+		name, state string
+		m           *bool
+	}{
+		{"verifyPR_mergeable_false", "", new(false)},
+		{"verifyPR_null_dirty", "dirty", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.pr.Mergeable, ff.pr.MergeableState = tc.m, tc.state
+			var diffCalls int
+			ff.compareDiffFn = func(string, string, int64) (*forge.CompareResult, error) {
+				diffCalls++
+				return nil, errors.New("unexpected CompareDiff")
+			}
+			rev := &callbackReviewer{}
+			_, err := newEng(t, ff, rev, nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalMergeConflict)
+			if ff.listRevCalls != 0 || diffCalls != 0 || ff.tarballCalls != 0 || rev.calls != 0 || ff.postReviewCalls != 0 {
+				t.Fatalf("side effects: listRev=%d diff=%d tarball=%d rev=%d post=%d", ff.listRevCalls, diffCalls, ff.tarballCalls, rev.calls, ff.postReviewCalls)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, state string
+		m           *bool
+	}{
+		{"allow_true_blocked", "blocked", new(true)},
+		{"allow_true_unstable", "unstable", new(true)},
+		{"allow_true_behind", "behind", new(true)},
+		{"allow_null_unknown", "unknown", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.pr.Mergeable, ff.pr.MergeableState = tc.m, tc.state
+			res, err := newEng(t, ff, approve, nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+			if err != nil || !res.OK {
+				t.Fatalf("%s: res=%+v err=%v", tc.name, res, err)
+			}
+		})
+	}
+
+	for _, state := range []string{"closed", "merged"} {
+		t.Run(state+"_respects_require_open", func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			ff.pr.State, ff.pr.Mergeable, ff.pr.MergeableState = state, new(false), "dirty"
+			eng := newEng(t, ff, approve, nil)
+			if _, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
+				t.Fatalf("RequireOpen=false unexpected error: %v", err)
+			}
+			_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone, RequireOpen: true})
+			assertRefusal(t, err, contract.RefusalHeadMoved)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, initState, finalState string
+		initM, finalM               *bool
+	}{
+		{"verifyUnmoved_unknown_to_false", "unknown", "dirty", nil, new(false)},
+		{"verifyUnmoved_true_to_dirty", "clean", "dirty", new(true), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ff := newFakeForge(t)
+			first, second := *ff.pr, *ff.pr
+			first.Mergeable, first.MergeableState = tc.initM, tc.initState
+			second.Mergeable, second.MergeableState = tc.finalM, tc.finalState
+			ff.prSequence = []*forge.PullRequest{&first, &second}
+			_, err := newEng(t, ff, approve, nil).Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalMergeConflict)
+			if ff.postReviewCalls != 0 {
+				t.Fatalf("PostReview calls = %d, want 0", ff.postReviewCalls)
+			}
+		})
+	}
+
+	t.Run("refresh_only_refuses_before_git_proof_or_post", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		ff.pr.Mergeable, ff.pr.MergeableState = new(false), "dirty"
+		var proveCalls int
+		eng := newEng(t, ff, nil, func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+			proveCalls++
+			return contract.CleanRefreshResult{Approved: true}
+		})
+		_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview, RefreshOnly: true})
+		assertRefusal(t, err, contract.RefusalMergeConflict)
+		if proveCalls != 0 || ff.postReviewCalls != 0 {
+			t.Fatalf("unexpected calls: prove=%d post=%d", proveCalls, ff.postReviewCalls)
+		}
+	})
+}
