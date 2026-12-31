@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
 
 const (
@@ -153,9 +154,7 @@ func (r *redactor) sanitize(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := ansiOSCRegex.ReplaceAllString(s, "")
-	out = ansiCSIRegex.ReplaceAllString(out, "")
-	out = ansiOtherRegex.ReplaceAllString(out, "")
+	out := stripANSIAndControls(s)
 
 	r.mu.RLock()
 	secrets := r.secrets
@@ -169,31 +168,112 @@ func (r *redactor) sanitize(s string) string {
 	out = jwtRegex.ReplaceAllString(out, redactedPlaceholder)
 	out = ghTokenRegex.ReplaceAllString(out, redactedPlaceholder)
 	out = authTokenRegex.ReplaceAllString(out, redactedPlaceholder)
-	out = stripControlChars(out)
 
+	if r.containsRegisteredSecretInBytes([]byte(out)) {
+		return redactedPlaceholder
+	}
 	if len(out) > maxErrorSnippetBytes {
 		out = out[:maxErrorSnippetBytes] + "..."
 	}
 	return strings.TrimSpace(out)
 }
 
-func (r *redactor) containsRegisteredSecretFold(s string) bool {
+func stripANSIAndControls(s string) string {
 	if s == "" {
-		return false
+		return ""
 	}
-	r.mu.RLock()
-	secrets := r.secrets
-	r.mu.RUnlock()
-
-	for _, sec := range secrets {
-		if containsFold(s, sec) {
-			return true
-		}
-	}
-	return false
+	out := ansiOSCRegex.ReplaceAllString(s, "")
+	out = ansiCSIRegex.ReplaceAllString(out, "")
+	out = ansiOtherRegex.ReplaceAllString(out, "")
+	return stripControlChars(out)
 }
 
-func (r *redactor) containsRegisteredSecretInJSON(data []byte) bool {
+func parseHex4(s string) (rune, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	var v uint32
+	for i := range 4 {
+		c := s[i]
+		var d uint32
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint32(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return rune(v), true
+}
+
+func unescapeJSONLike(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		switch s[i+1] {
+		case '"':
+			b.WriteByte('"')
+			i += 2
+		case '\\':
+			b.WriteByte('\\')
+			i += 2
+		case '/':
+			b.WriteByte('/')
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'u':
+			if i+6 <= len(s) {
+				if r1, ok := parseHex4(s[i+2 : i+6]); ok {
+					if utf16.IsSurrogate(r1) && i+12 <= len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
+						if r2, ok2 := parseHex4(s[i+8 : i+12]); ok2 {
+							b.WriteRune(utf16.DecodeRune(r1, r2))
+							i += 12
+							continue
+						}
+					}
+					b.WriteRune(r1)
+					i += 6
+					continue
+				}
+			}
+			b.WriteByte(s[i])
+			i++
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+func (r *redactor) containsRegisteredSecretInBytes(data []byte) bool {
 	if len(data) == 0 {
 		return false
 	}
@@ -204,12 +284,28 @@ func (r *redactor) containsRegisteredSecretInJSON(data []byte) bool {
 		return false
 	}
 
-	raw := string(data)
-	for _, sec := range secrets {
-		if containsFold(raw, sec) {
-			return true
+	hasSecret := func(s string) bool {
+		for _, sec := range secrets {
+			if containsFold(s, sec) {
+				return true
+			}
 		}
+		return false
 	}
+
+	raw := string(data)
+	if hasSecret(raw) {
+		return true
+	}
+	norm := stripANSIAndControls(raw)
+	if norm != raw && hasSecret(norm) {
+		return true
+	}
+	unesc := stripANSIAndControls(unescapeJSONLike(raw))
+	if unesc != raw && unesc != norm && hasSecret(unesc) {
+		return true
+	}
+
 	dec := jsontext.NewDecoder(bytes.NewReader(data))
 	for {
 		tok, err := dec.ReadToken()
@@ -220,23 +316,25 @@ func (r *redactor) containsRegisteredSecretInJSON(data []byte) bool {
 			continue
 		}
 		val := tok.String()
-		for _, sec := range secrets {
-			if containsFold(val, sec) {
-				return true
-			}
+		if hasSecret(val) {
+			return true
+		}
+		if normVal := stripANSIAndControls(val); normVal != val && hasSecret(normVal) {
+			return true
 		}
 	}
 }
 
 func (r *redactor) containsSecretFold(s string) bool {
-	if r.containsRegisteredSecretFold(s) {
+	if r.containsRegisteredSecretInBytes([]byte(s)) {
 		return true
 	}
-	return pemBlockRegex.MatchString(s) ||
-		pemOpenRegex.MatchString(s) ||
-		jwtRegex.MatchString(s) ||
-		ghTokenRegex.MatchString(s) ||
-		authTokenRegex.MatchString(s)
+	norm := stripANSIAndControls(s)
+	return pemBlockRegex.MatchString(norm) ||
+		pemOpenRegex.MatchString(norm) ||
+		jwtRegex.MatchString(norm) ||
+		ghTokenRegex.MatchString(norm) ||
+		authTokenRegex.MatchString(norm)
 }
 
 func containsFold(s, needle string) bool {

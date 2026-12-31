@@ -2079,4 +2079,177 @@ func TestDoJSONReflectedSecretAndEngineInvalidPostID(t *testing.T) {
 			}
 		})
 	}
+
+	// Additional non-2xx error-body redaction tests (escaped, truncated, NUL-split, ANSI-split, oversized).
+	t.Run("non_2xx_error_body_redaction", func(t *testing.T) {
+		errCases := []struct {
+			name    string
+			body    string
+			wantErr string
+		}{
+			{name: "valid_json_unicode_escape", body: `{"message":"` + dynTokEscaped + `"}`, wantErr: "Forgejo API HTTP 400"},
+			{name: "truncated_json_unicode_escape", body: `{"message":"` + dynTokEscaped, wantErr: "Forgejo API HTTP 400"},
+			{name: "nul_split", body: dynTok[:6] + "\x00" + dynTok[6:], wantErr: "Forgejo API HTTP 400"},
+			{name: "ansi_split", body: dynTok[:6] + "\x1b[31m" + dynTok[6:], wantErr: "Forgejo API HTTP 400"},
+			{name: "oversized_error_body", body: strings.Repeat("x", defaultMaxErrorBodyBytes+32), wantErr: "Forgejo API HTTP 400"},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				t.Cleanup(srv.Close)
+				c, err := New(config.ForgejoConfig{BaseURL: srv.URL, Identity: "my-reviewer", TokenEnv: "TEST_JSON_TOK"})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				_, err = c.GetIdentity(context.Background())
+				assertRefusal(t, err, contract.RefusalForgeError)
+				assertNoToken(t, tc.name, err.Error())
+				ref, ok := errors.AsType[*contract.RefusalError](err)
+				if !ok || ref.Detail != tc.wantErr {
+					t.Fatalf("detail = %q, want %q (no snippet)", ref.Detail, tc.wantErr)
+				}
+			})
+		}
+
+		// Direct redactor.sanitize checks for NUL-split, ANSI-split, \u00xx-escaped, and literal replacement.
+		r := newRedactor()
+		r.add(dynTok)
+		for _, tc := range []struct {
+			name string
+			in   string
+			want string
+		}{
+			{name: "nul_split", in: "bad " + dynTok[:6] + "\x00" + dynTok[6:], want: "bad [REDACTED]"},
+			{name: "ansi_split", in: "bad " + dynTok[:6] + "\x1b[31m" + dynTok[6:], want: "bad [REDACTED]"},
+			{name: "unicode_escaped", in: "bad " + dynTokEscaped, want: "[REDACTED]"},
+			{name: "literal_preserves_context", in: "bad " + dynTok, want: "bad [REDACTED]"},
+		} {
+			if got := r.sanitize(tc.in); got != tc.want {
+				assertNoToken(t, "sanitize_"+tc.name, got)
+				t.Fatalf("sanitize(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	// Engine recovery path: non-recoverable HTTP 200 POST failures (truncated JSON,
+	// interrupted body read, oversized body) return HISTORY_UNREADABLE with POST count == 1.
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{name: "truncated_json", mode: "truncated"},
+		{name: "interrupted_read", mode: "reset"},
+		{name: "oversized_body", mode: "oversized"},
+	} {
+		t.Run("engine_post_2xx_failure_"+tc.name, func(t *testing.T) {
+			fix := setupFixtureBareRepo(t)
+			var (
+				mu        sync.Mutex
+				postCount int
+			)
+			misAnchoredBody := verdict.FrameReviewBody(verdict.FrameOptions{
+				Base:    fix.baseSHA,
+				Head:    fix.headSHA,
+				Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+			})
+			makeJSONResp := func(body string) *http.Response {
+				h := make(http.Header)
+				h.Set("X-Total-Count", "0")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}
+			}
+			hc := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/user":
+						return makeJSONResp(`{"login":"my-reviewer"}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7":
+						return makeJSONResp(`{"number":7,"user":{"login":"alice"},"base":{"ref":"main","sha":"` + fix.baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feature","sha":"` + fix.headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open","draft":false,"title":"PR","body":"Body"}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/issues/7/comments":
+						return makeJSONResp(`[]`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+						mu.Lock()
+						postCount++
+						mu.Unlock()
+						switch tc.mode {
+						case "truncated":
+							return makeJSONResp(`{"id":`), nil
+						case "reset":
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     make(http.Header),
+								Body:       errReadCloser{err: errors.New("connection reset by peer")},
+							}, nil
+						default:
+							return makeJSONResp(strings.Repeat("a", 2048)), nil
+						}
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+						mu.Lock()
+						posted := postCount > 0
+						mu.Unlock()
+						if !posted {
+							return makeJSONResp(`[]`), nil
+						}
+						raw, _ := json.Marshal([]forgejoReview{{
+							ID:          55,
+							User:        forgejoUser{Login: "my-reviewer"},
+							State:       "APPROVED",
+							CommitID:    fix.baseSHA, // wrong commit_id
+							Body:        misAnchoredBody,
+							SubmittedAt: "2026-12-30T10:00:00Z",
+						}})
+						h := make(http.Header)
+						h.Set("X-Total-Count", "1")
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     h,
+							Body:       io.NopCloser(bytes.NewReader(raw)),
+						}, nil
+					default:
+						return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+					}
+				}),
+			}
+			opts := []Option{WithHTTPClient(hc)}
+			if tc.mode == "oversized" {
+				opts = append(opts, WithMaxAPIBodyBytes(1024))
+			}
+			c, err := New(config.ForgejoConfig{
+				BaseURL:           "https://forge.example.test",
+				Identity:          "my-reviewer",
+				TokenEnv:          "TEST_JSON_TOK",
+				LocalBareRepoRoot: fix.bareRoot,
+			}, opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			eng, err := engine.New(engine.Options{
+				Forge:       c,
+				Reviewer:    stubApproveReviewer{},
+				LockRoot:    t.TempDir(),
+				TempBaseDir: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("engine.New: %v", err)
+			}
+			_, err = eng.Review(context.Background(), engine.RunRequest{
+				Repository:  "example-org/example-repo",
+				PullRequest: 7,
+				Post:        engine.PostReview,
+			})
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			mu.Lock()
+			gotPosts := postCount
+			mu.Unlock()
+			if gotPosts != 1 {
+				t.Fatalf("POST count = %d, want 1 (no retry)", gotPosts)
+			}
+		})
+	}
 }
