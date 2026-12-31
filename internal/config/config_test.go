@@ -798,6 +798,42 @@ default_reviewer = "r"
 			reviewer:  "[reviewers.r]\nkind = \"pi\"\nsandbox = \"docker\"\n",
 			wantError: true,
 		},
+		{
+			name:      "fork_allowed_reviewers rejects unconfined cli",
+			reviewer:  "[reviewers.r]\nkind = \"pi\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+			wantError: true,
+		},
+		{
+			name:      "fork_allowed_reviewers rejects sandbox none cli",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nsandbox = \"none\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+			wantError: true,
+		},
+		{
+			name:     "fork_allowed_reviewers accepts bwrap cli",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"bwrap\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+		},
+		{
+			name:     "fork_allowed_reviewers accepts direct reviewer",
+			reviewer: "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+		},
+		{
+			name:     "cli max_turns zero accepted",
+			reviewer: "[reviewers.r]\nkind = \"claude\"\nmax_turns = 0\n",
+		},
+		{
+			name:     "cli max_turns upper bound accepted",
+			reviewer: "[reviewers.r]\nkind = \"claude\"\nmax_turns = 100\n",
+		},
+		{
+			name:      "cli negative max_turns rejected",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nmax_turns = -1\n",
+			wantError: true,
+		},
+		{
+			name:      "cli max_turns above cap rejected",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nmax_turns = 101\n",
+			wantError: true,
+		},
 	}
 
 	for _, tc := range cases {

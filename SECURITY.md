@@ -25,9 +25,9 @@ Never send live credentials, private host names, or unsanitized logs.
   a minimal allowlisted environment, read-only tool flags, discarded stderr,
   bounded output, and Unix `Setpgid` process-group reaping so child processes
   cannot outlive their run. Set `sandbox = "bwrap"` on Linux for OS-level
-  read-only snapshot confinement via Bubblewrap. When enabling
-  `allow_fork_reviews`, list only `direct` or externally/`bwrap`-confined
-  reviewers in `fork_allowed_reviewers`.
+  read-only snapshot confinement via Bubblewrap. `fork_allowed_reviewers`
+  enforces `kind = "direct"` or `sandbox = "bwrap"`, refusing unconfined CLI
+  reviewers fail-closed at config load and routing time.
 - **Secret handling:** secrets are read only from environment variables, `0600`
   files, or configured commands. Never pass secrets inline in configuration,
   CLI arguments, logs, or structured output.

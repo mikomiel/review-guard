@@ -257,6 +257,17 @@ func runHelperProcess(mode string, args []string) {
 		})
 		_, _ = os.Stdout.Write(append(ev, '\n'))
 		os.Exit(0)
+
+	case "invalid-verdict-short-secret":
+		key := os.Getenv("MY_CLI_KEY")
+		rawVerdict, _ := json.Marshal(map[string]any{"verdict": key})
+		ev, _ := json.Marshal(map[string]any{
+			"type":   "result",
+			"usage":  map[string]any{"input_tokens": 5, "output_tokens": 2},
+			"result": string(rawVerdict),
+		})
+		_, _ = os.Stdout.Write(append(ev, '\n'))
+		os.Exit(0)
 	}
 }
 
@@ -545,6 +556,34 @@ func TestSecretInSuccessfulOutputRefused(t *testing.T) {
 					t.Fatalf("FilesRead = %+v / %+v, want empty", res.FilesRead, res.Verdict.FilesRead)
 				}
 			})
+		}
+	})
+
+	t.Run("short_3byte_secret_redacted_in_verdict_invalid_detail", func(t *testing.T) {
+		t.Setenv("MY_CLI_KEY", "x9z")
+		a, err := New(config.ReviewerConfig{
+			Kind:      "pi",
+			Binary:    exe,
+			APIKeyEnv: "MY_CLI_KEY",
+			Args:      helperArgs("invalid-verdict-short-secret"),
+		}, Options{TempBaseDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = a.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review"})
+		ref := assertRefusal(t, err, contract.RefusalVerdictInvalid)
+		if strings.Contains(ref.Detail, "x9z") {
+			t.Fatalf("VERDICT_INVALID detail leaked 3-byte secret: %q", ref.Detail)
+		}
+		if !strings.Contains(ref.Detail, redactedText) {
+			t.Fatalf("VERDICT_INVALID detail = %q, want %q marker", ref.Detail, redactedText)
+		}
+
+		// Escaped forms (query/path) are scrubbed longest-first without leaking.
+		got := redactText("raw=a/b q=a%2Fb sp=a+b p=a%20b short=x9z", []string{"a/b", "a b", "x9z", ""})
+		want := "raw=[REDACTED] q=[REDACTED] sp=[REDACTED] p=[REDACTED] short=[REDACTED]"
+		if got != want {
+			t.Fatalf("redactText = %q, want %q", got, want)
 		}
 	})
 }

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -249,10 +251,34 @@ func redactText(s string, secrets []string) string {
 	out := ansiOSCRegex.ReplaceAllString(s, "")
 	out = ansiCSIRegex.ReplaceAllString(out, "")
 	out = ansiOtherRegex.ReplaceAllString(out, "")
-	for _, sec := range secrets {
-		if len(sec) >= 4 {
-			out = strings.ReplaceAll(out, sec, redactedText)
+	var forms []string
+	seen := make(map[string]struct{}, len(secrets)*3)
+	addForm := func(v string) {
+		if v == "" {
+			return
 		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		forms = append(forms, v)
+	}
+	for _, sec := range secrets {
+		if sec == "" {
+			continue
+		}
+		addForm(sec)
+		addForm(url.QueryEscape(sec))
+		addForm(url.PathEscape(sec))
+	}
+	slices.SortFunc(forms, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	for _, form := range forms {
+		out = strings.ReplaceAll(out, form, redactedText)
 	}
 	out = pemBlockRegex.ReplaceAllString(out, redactedText)
 	out = jwtRegex.ReplaceAllString(out, redactedText)

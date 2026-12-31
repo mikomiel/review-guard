@@ -68,9 +68,9 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - **Fail-closed fork policy:** fork pull requests are refused by default
   (`FORK_HEAD`); enabling `allow_fork_reviews` still refuses unless the active
   reviewer is explicitly listed in `fork_allowed_reviewers`
-  (`FORK_REVIEWER_REFUSED`). Operators enabling `allow_fork_reviews` should
-  only list `direct` or externally/`bwrap`-confined reviewers in
-  `fork_allowed_reviewers`.
+  (`FORK_REVIEWER_REFUSED`). `fork_allowed_reviewers` enforces `kind = "direct"`
+  or `sandbox = "bwrap"`, refusing unconfined CLI reviewers fail-closed at config
+  load and routing time.
 - **No inline secrets & content-free telemetry:** credentials load only from
   `0600` files, environment variables, or commands. `stderr` emits content-free
   `review_step` JSON events without diffs, PR text, verdicts, keys, or tokens.
