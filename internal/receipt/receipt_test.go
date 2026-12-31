@@ -487,6 +487,31 @@ func TestInvalidContentFailsClosed(t *testing.T) {
 	}
 }
 
+func TestFailUncalledUsesNoAttempt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	step := func(fail func(*receipt.Attempt) error, want receipt.Action, attempts int) {
+		t.Helper()
+		a := acquire(t, dir)
+		must(t, a.Start())
+		must(t, fail(a))
+		a.Close()
+		if r := wantStatus(t, dir, receipt.StateFailed, want); r.Attempts != attempts {
+			t.Fatalf("attempts = %d, want %d", r.Attempts, attempts)
+		}
+	}
+	free := func(a *receipt.Attempt) error { return a.FailUncalled(contract.RefusalReviewerUnavailable) }
+	paid := func(a *receipt.Attempt) error { return a.Fail(contract.RefusalReviewerError, true) }
+	step(free, receipt.ActionRetry, 0)
+	step(free, receipt.ActionRetry, 0)
+	step(paid, receipt.ActionRetry, 1)
+	step(free, receipt.ActionRetry, 1)
+	step(paid, receipt.ActionOperator, 2)
+
+	a := acquire(t, dir)
+	defer a.Close()
+	wantErr(t, free(a), contract.RefusalLockUnsafe, receipt.ErrConflict)
+}
+
 func TestFailedWriteKeepsPreviousReceipt(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	a := acquire(t, dir)

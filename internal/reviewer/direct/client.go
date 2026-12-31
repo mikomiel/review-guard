@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -217,6 +218,12 @@ func resolveAnthropicEndpoint(base *url.URL) string {
 	return u.String()
 }
 
+// notRunError marks a failed turn for which no model can have run: the
+// connection was never made, or the provider refused access or quota.
+type notRunError struct{ error }
+
+func (e notRunError) Unwrap() error { return e.error }
+
 // Complete sends one turn to the configured API family.
 func (c *Client) Complete(ctx context.Context, systemPrompt string, messages []Message, specs []ToolSpec, effort string, maxTokens int) (Completion, error) {
 	if err := ctx.Err(); err != nil {
@@ -253,7 +260,11 @@ func (c *Client) doPost(ctx context.Context, headers map[string]string, body []b
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, c.mapTransportErr(ctx, "http request failed", err)
+		mapped := c.mapTransportErr(ctx, "http request failed", err)
+		if opErr, ok := errors.AsType[*net.OpError](err); ok && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
+			return nil, notRunError{mapped}
+		}
+		return nil, mapped
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -280,7 +291,13 @@ func (c *Client) doPost(ctx context.Context, headers map[string]string, body []b
 			http.StatusGatewayTimeout:
 			code = contract.RefusalReviewerUnavailable
 		}
-		return nil, contract.NewRefusal(code, fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet))
+		refusal := contract.NewRefusal(code, fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet))
+		// A 5xx answer proves nothing: a gateway can lose the answer of a paid run.
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+			return nil, notRunError{refusal}
+		}
+		return nil, refusal
 	}
 	return data, nil
 }

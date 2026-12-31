@@ -15,7 +15,8 @@
 | Engine orchestration & posting lock (`internal/engine`) | Implemented (M1/M2.1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery, router integration. |
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
 | Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
-| Composite GitHub Action, poller, webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
+| Composite GitHub Action (`action.yml`), poller (`internal/daemon`) | Implemented (M3) | The action needs a released version. `review-guard poll` handles review labels and clean refreshes. |
+| Webhook server, GHCR OCI image | **Planned (M3)** | Not yet implemented. |
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
 | Forgejo adapter, classifier | **Planned (M4)** | Not yet implemented. |
 
@@ -67,9 +68,9 @@ Runs with `--post review` or `--post comment` on a non-fork pull request keep on
 | State | Next step |
 |---|---|
 | none | Normal run. The receipt is started just before the reviewer call, so a clean refresh writes none. |
-| `live` (interrupted) or `failed` | One more attempt, then `RECEIPT_BLOCKED`. |
+| `live` (interrupted) or `failed` | One more attempt, then `RECEIPT_BLOCKED`. A failure that proves that no model was called is not counted. |
 | `completed` | Post the stored result. No model call. |
-| `publication_uncertain` | Read the forge history. Found: record it as posted. Read completely and not found: post the stored result. Not readable: `PUBLICATION_UNCERTAIN`. |
+| `publication_uncertain` | Read the forge history. Found with the body of the stored result: record it as posted. Found with another body: `REVIEW_EXISTS`, and the receipt stays. Read completely and not found: post the stored result. Not readable: `PUBLICATION_UNCERTAIN`. |
 | `published` | `REVIEW_EXISTS`, or `RECEIPT_BLOCKED` when the forge no longer shows the review. |
 
 A held lock is `RECEIPT_BUSY`. A damaged file or an unsafe directory fails before any model call. The receipt becomes `publication_uncertain` directly before the POST, after the in-lock checks of Step 10, and `published` after the forge confirmed the review.
@@ -193,7 +194,7 @@ Inside the lock:
 2. `fetchHistory` + `hasOwnDuplicateForHead`: refuses with `REVIEW_EXISTS` if a matching review (including `DISMISSED`) or issue comment (for `--post comment`) appeared.
 3. `postAndRecover`: sends the POST once. On `FORGE_ERROR`, `FORGE_TIMEOUT`, or `FORGE_INVALID_JSON`:
    - Reads the same history listing (`ListReviews` for `review`, `ListIssueComments` for `comment`) matching `identity` and `verdict.NamesHead(entry.Body, pr.HeadSHA, legacyPrefixes...)`.
-   - If found: returns the recovered `PostedReview` without retrying.
+   - If found: returns the recovered `PostedReview` without retrying. A run with a receipt accepts only its own body and otherwise refuses with `REVIEW_EXISTS`.
    - If not found and the error was `FORGE_INVALID_JSON`: **never retries**; returns the original `FORGE_INVALID_JSON`.
    - If not found and the error was `FORGE_ERROR` or `FORGE_TIMEOUT`: calls `verifyUnmoved` (`HEAD_MOVED` check), then retries POST **at most once**.
    - If recovery history reads fail: returns the original POST error.

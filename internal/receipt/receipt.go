@@ -226,7 +226,12 @@ func (r *Receipt) validate() error {
 	if r.Schema != Schema {
 		return errors.New("unknown receipt schema")
 	}
-	if r.Attempts < 1 || r.Attempts > maxAttempts {
+	// Only a failure that called no model can leave no counted attempt.
+	minAttempts := 1
+	if r.State == StateFailed && r.Retryable {
+		minAttempts = 0
+	}
+	if r.Attempts < minAttempts || r.Attempts > maxAttempts {
 		return errors.New("attempt count is out of range")
 	}
 	failed := r.State == StateFailed

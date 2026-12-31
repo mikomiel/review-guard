@@ -183,13 +183,13 @@ func runProcess(ctx context.Context, spec processSpec) (streamResult, error) {
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return streamResult{}, contract.WrapRefusal(contract.RefusalReviewerNotStarted, "open CLI reviewer stdout pipe", err)
+		return streamResult{notStarted: true}, contract.WrapRefusal(contract.RefusalReviewerNotStarted, "open CLI reviewer stdout pipe", err)
 	}
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return streamResult{}, contract.NewRefusal(contract.RefusalReviewerUnavailable, "CLI reviewer binary not found")
+			return streamResult{notStarted: true}, contract.NewRefusal(contract.RefusalReviewerUnavailable, "CLI reviewer binary not found")
 		}
-		return streamResult{}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "start CLI reviewer: "+redactText(err.Error(), spec.secrets))
+		return streamResult{notStarted: true}, contract.NewRefusal(contract.RefusalReviewerNotStarted, "start CLI reviewer: "+redactText(err.Error(), spec.secrets))
 	}
 
 	streamRes, streamErr := spec.streamFn(runCtx, stdoutPipe, maxStdoutBytes, spec.onProgress, spec.onTurnStart)

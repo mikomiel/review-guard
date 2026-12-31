@@ -401,12 +401,13 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	}
 
 	failRun := fail
+	uncalled := false // proven that no model was called
 	if attempt != nil {
 		if err := attempt.Start(); err != nil {
 			return fail(err)
 		}
 		// Until the receipt is completed, every failure is recorded in it.
-		fail = func(err error) (*contract.ReviewResult, error) { return failRun(failReceipt(attempt, err)) }
+		fail = func(err error) (*contract.ReviewResult, error) { return failRun(failReceipt(attempt, err, uncalled)) }
 	}
 
 	var parsed *contract.Verdict
@@ -443,6 +444,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 			parsed = runRes.Verdict
 		}
 		if rerr != nil {
+			uncalled = runRes != nil && runRes.NoModelCall
 			if parsed != nil {
 				result.Verdict = parsed
 			}
@@ -468,6 +470,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		if e.reviewer == nil {
 			err := contract.NewRefusal(contract.RefusalReviewerUnavailable, "no reviewer backend configured")
 			tel.step("run_reviewer", "refusal", 0, contract.RefusalReviewerUnavailable)
+			uncalled = true
 			return fail(err)
 		}
 
@@ -482,6 +485,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		status, code = stepStatus(err)
 		tel.step("run_reviewer", status, time.Since(t), code)
 		if err != nil {
+			uncalled = revRes.NoModelCall
 			return fail(err)
 		}
 		usage := revRes.Usage
@@ -856,7 +860,7 @@ func (e *Engine) tryCleanRefresh(
 		ReviewedHead: cand.reviewedHead,
 		ReviewID:     cand.elig.ReviewID,
 	})
-	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, result.ChangedPaths, result.DiffBytes, func() (*contract.PostedReview, error) {
+	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1030,14 +1034,23 @@ func validateReviewerVerdict(revRes reviewer.Result) (*contract.Verdict, error) 
 	return parsed, nil
 }
 
-func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult) (*contract.PostedReview, error) {
-	v, changedPaths, diffBytes := result.Verdict, result.ChangedPaths, result.DiffBytes
-	body := verdict.FrameReviewBody(verdict.FrameOptions{
-		Base:    pr.BaseSHA,
-		Head:    pr.HeadSHA,
-		Verdict: v,
+// reviewBody renders the body that is posted for result.
+func reviewBody(base, head string, result *contract.ReviewResult) string {
+	return verdict.FrameReviewBody(verdict.FrameOptions{
+		Base:    base,
+		Head:    head,
+		Verdict: result.Verdict,
 		Demoted: result.DemotedFindings,
 	})
+}
+
+func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult) (*contract.PostedReview, error) {
+	v, changedPaths, diffBytes := result.Verdict, result.ChangedPaths, result.DiffBytes
+	body := reviewBody(pr.BaseSHA, pr.HeadSHA, result)
+	ownBody := ""
+	if attempt != nil {
+		ownBody = body
+	}
 
 	unlock, err := acquirePostLock(e.lockRoot, req.Repository, req.PullRequest, identity)
 	if err != nil {
@@ -1056,14 +1069,14 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 		return nil, reviewExists(pr.HeadSHA, identity)
 	}
 
-	return e.publish(req, pr.HeadSHA, attempt, v, func() (*contract.PostedReview, error) {
-		return e.postBody(ctx, req, identity, pr, string(v.Verdict), body, changedPaths, diffBytes)
+	return e.publish(req, identity, pr.HeadSHA, attempt, v, func() (*contract.PostedReview, error) {
+		return e.postBody(ctx, req, identity, pr, string(v.Verdict), body, ownBody, changedPaths, diffBytes)
 	})
 }
 
-func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body string, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
+func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body, ownBody string, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
 	if req.Post == PostComment {
-		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
 			return e.forge.PostComment(ctx, forge.PostCommentRequest{
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
@@ -1072,7 +1085,7 @@ func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, 
 		})
 	}
 
-	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
+	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1116,6 +1129,7 @@ func (e *Engine) postAndRecover(
 	pr *forge.PullRequest,
 	identity string,
 	overrideReviewer string,
+	ownBody string,
 	changedPaths []string,
 	diffBytes int64,
 	doPost func() (*contract.PostedReview, error),
@@ -1134,9 +1148,12 @@ func (e *Engine) postAndRecover(
 		return nil, err
 	}
 
-	recovered, found, recErr := e.findPostedForHead(ctx, mode, repo, prNum, identity, pr.HeadSHA)
+	recovered, found, recErr := e.findPostedForHead(ctx, mode, repo, prNum, identity, pr.HeadSHA, ownBody)
 	if recErr != nil {
 		return nil, err
+	}
+	if found && recovered == nil {
+		return nil, reviewExists(pr.HeadSHA, identity)
 	}
 	if found {
 		return recovered, nil
@@ -1150,14 +1167,24 @@ func (e *Engine) postAndRecover(
 	return doPost()
 }
 
-func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo string, prNum int, identity, headSHA string) (*contract.PostedReview, bool, error) {
+// findPostedForHead looks for a review of headSHA by identity. When ownBody is
+// not empty, only a review with that body is returned; found with a nil review
+// then means that the head has a review from another run.
+func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo string, prNum int, identity, headSHA, ownBody string) (posted *contract.PostedReview, found bool, err error) {
+	matches := func(author, body string) bool {
+		if !strings.EqualFold(author, identity) || !verdict.NamesHead(body, headSHA, e.legacyPrefixes...) {
+			return false
+		}
+		found = true
+		return ownBody == "" || verdict.SameBody(body, ownBody)
+	}
 	if mode == PostComment {
 		comments, err := e.forge.ListIssueComments(ctx, repo, prNum)
 		if err != nil {
 			return nil, false, err
 		}
 		for _, c := range comments {
-			if strings.EqualFold(c.Author, identity) && verdict.NamesHead(c.Body, headSHA, e.legacyPrefixes...) {
+			if matches(c.Author, c.Body) {
 				return &contract.PostedReview{
 					Kind: "comment",
 					ID:   strconv.FormatInt(c.ID, 10),
@@ -1165,7 +1192,7 @@ func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo stri
 				}, true, nil
 			}
 		}
-		return nil, false, nil
+		return nil, found, nil
 	}
 
 	reviews, err := e.forge.ListReviews(ctx, repo, prNum)
@@ -1173,7 +1200,7 @@ func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo stri
 		return nil, false, err
 	}
 	for _, r := range reviews {
-		if strings.EqualFold(r.Author, identity) && verdict.NamesHead(r.Body, headSHA, e.legacyPrefixes...) {
+		if matches(r.Author, r.Body) {
 			return &contract.PostedReview{
 				Kind:  "review",
 				ID:    strconv.FormatInt(r.ID, 10),
@@ -1182,7 +1209,7 @@ func (e *Engine) findPostedForHead(ctx context.Context, mode PostMode, repo stri
 			}, true, nil
 		}
 	}
-	return nil, false, nil
+	return nil, found, nil
 }
 
 func toReviewInfos(reviews []forge.ReviewRecord) []gitproof.ReviewInfo {

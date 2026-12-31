@@ -62,6 +62,7 @@ type RunResult struct {
 	Stage1Reviewer   string
 	Stage1Model      string
 	Stage1Verdict    string
+	NoModelCall      bool // the run failed, and no reviewer called a model
 }
 
 // Router executes tiered reviewer chains, fork confinement, watchdogs,
@@ -420,6 +421,7 @@ type chainResult struct {
 	primaryReviewer string
 	primaryRefusal  contract.RefusalCode
 	attempts        []contract.FallbackAttempt
+	modelCalled     bool // false only with a proof from every reviewer
 }
 
 func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, deadline time.Time) (chainResult, error) {
@@ -459,6 +461,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 				IdleTimeout:          r.idleTimeout,
 				StepTimeout:          effStep,
 			})
+			cr.modelCalled = cr.modelCalled || err == nil || !res.NoModelCall
 		}
 
 		if err == nil {
@@ -520,26 +523,15 @@ func isUnusableAnswer(code contract.RefusalCode) bool {
 	}
 }
 
-// rejectionWords are the exact protocol words of a rejection.
-var rejectionWords = []string{
-	string(contract.VerdictRequestChanges),
-	`"` + string(contract.SeverityBlocker) + `"`,
-	`"` + string(contract.SeverityImportant) + `"`,
-}
-
 // namesRejection reports whether an unusable answer asks for changes or holds a
 // blocking finding. The next reviewer must not approve over it, so the chain
-// stops there.
+// stops there. A backend that refused the answer itself reports it as a flag.
 func namesRejection(res reviewer.Result) bool {
-	raw := res.RawOutput
-	if strings.TrimSpace(raw) == "" {
-		data, err := contract.MarshalDeterministicJSON(res.Verdict)
-		if err != nil {
-			return true
-		}
-		raw = string(data)
+	if res.NamesRejection || strings.TrimSpace(res.RawOutput) != "" {
+		return res.NamesRejection || reviewer.NamesRejection(res.RawOutput)
 	}
-	return slices.ContainsFunc(rejectionWords, func(word string) bool { return strings.Contains(raw, word) })
+	data, err := contract.MarshalDeterministicJSON(res.Verdict)
+	return err != nil || reviewer.NamesRejection(string(data))
 }
 
 func asUnavailableRefusal(name string, err error) error {
@@ -580,6 +572,7 @@ func applyChainMeta(out *RunResult, cr chainResult) {
 	out.PrimaryReviewer = cr.primaryReviewer
 	out.PrimaryRefusal = cr.primaryRefusal
 	out.FallbackAttempts = cr.attempts
+	out.NoModelCall = !cr.modelCalled
 }
 
 func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {

@@ -1179,6 +1179,79 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 	})
 }
 
+func TestNoModelCallNeedsProof(t *testing.T) {
+	const toolTurn = `{"model":"m","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"list","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
+	run := func(t *testing.T, url string) (reviewer.Result, error) {
+		r, err := New(config.ReviewerConfig{Kind: "direct", APIFamily: "openai", BaseURL: url, Model: "m"}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+	}
+	for _, tc := range []struct {
+		status    int
+		paidTurns int32
+		want      bool
+	}{
+		{http.StatusUnauthorized, 0, true},
+		{http.StatusPaymentRequired, 0, true},
+		{http.StatusForbidden, 0, true},
+		{http.StatusTooManyRequests, 0, true},
+		{http.StatusTooManyRequests, 1, false},
+		{http.StatusInternalServerError, 0, false},
+		{http.StatusBadGateway, 0, false},
+		{http.StatusServiceUnavailable, 0, false},
+		{http.StatusGatewayTimeout, 0, false},
+	} {
+		t.Run(fmt.Sprintf("%d after %d turns", tc.status, tc.paidTurns), func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) <= tc.paidTurns {
+					_, _ = w.Write([]byte(toolTurn))
+					return
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			res, err := run(t, srv.URL)
+			if err == nil || res.NoModelCall != tc.want || calls.Load() != tc.paidTurns+1 {
+				t.Fatalf("NoModelCall = %v, err = %v, calls = %d", res.NoModelCall, err, calls.Load())
+			}
+		})
+	}
+	t.Run("connection refused", func(t *testing.T) {
+		srv := httptest.NewServer(nil)
+		srv.Close()
+		if res, err := run(t, srv.URL); err == nil || !res.NoModelCall {
+			t.Fatalf("NoModelCall = %v, err = %v", res.NoModelCall, err)
+		}
+	})
+	t.Run("proxy refused", func(t *testing.T) {
+		proxy := httptest.NewServer(nil)
+		proxy.Close()
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := New(config.ReviewerConfig{Kind: "direct", APIFamily: "openai", BaseURL: "https://api.example.test", Model: "m"},
+			Options{HTTPClient: &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		if err == nil || !strings.Contains(err.Error(), "proxyconnect") || !res.NoModelCall {
+			t.Fatalf("NoModelCall = %v, err = %v", res.NoModelCall, err)
+		}
+	})
+	t.Run("connection lost", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+		defer srv.Close()
+		if res, err := run(t, srv.URL); err == nil || res.NoModelCall {
+			t.Fatalf("NoModelCall = %v, err = %v", res.NoModelCall, err)
+		}
+	})
+}
+
 func TestApproveRequiresFullCandidateDiffRead(t *testing.T) {
 	const (
 		approve = `{"verdict":"APPROVE"}`

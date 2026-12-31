@@ -177,6 +177,21 @@ func normalizeLineEndings(s string) string {
 	return s
 }
 
+// SameBody reports whether two framed bodies have the same text. It ignores what
+// a forge may change when it stores a body: line endings and white space at the
+// end of a line or around the body.
+func SameBody(a, b string) bool {
+	return normalizeStored(a) == normalizeStored(b)
+}
+
+func normalizeStored(s string) string {
+	lines := strings.Split(normalizeLineEndings(s), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
 func sanitizeMarkerValue(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", "")

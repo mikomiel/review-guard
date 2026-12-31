@@ -59,7 +59,7 @@ func (f *landingForge) PostReview(ctx context.Context, req forge.PostReviewReque
 	p, err := f.fakeForge.PostReview(ctx, req)
 	if err == nil {
 		f.reviews = append(f.reviews, forge.ReviewRecord{
-			ID: int64(900 + f.posts), Author: testIdentity, State: p.Event, Body: req.Body,
+			ID: int64(900 + f.posts), Author: f.identity, State: p.Event, Body: req.Body,
 			SubmittedAt: fmt.Sprintf("2026-05-01T10:00:%02dZ", f.posts),
 		})
 	}
@@ -73,7 +73,7 @@ func (f *landingForge) PostComment(ctx context.Context, req forge.PostCommentReq
 	f.posts++
 	p, err := f.fakeForge.PostComment(ctx, req)
 	if err == nil {
-		f.comments = append(f.comments, forge.CommentRecord{ID: int64(900 + f.posts), Author: testIdentity, Body: req.Body})
+		f.comments = append(f.comments, forge.CommentRecord{ID: int64(900 + f.posts), Author: f.identity, Body: req.Body})
 	}
 	if f.afterPost != nil {
 		f.afterPost()
@@ -242,6 +242,85 @@ func TestInterruptedReviewerGetsOneRetry(t *testing.T) {
 	h.want(3, 1)
 }
 
+// stepReviewer fails as told by its step function.
+type stepReviewer func() (reviewer.Result, error)
+
+func (f stepReviewer) Review(context.Context, reviewer.Request) (reviewer.Result, error) { return f() }
+
+func TestOnlyFailuresWithoutModelCallAreFree(t *testing.T) {
+	down := contract.NewRefusal(contract.RefusalReviewerUnavailable, "synthetic")
+	free := stepReviewer(func() (reviewer.Result, error) { return reviewer.Result{NoModelCall: true}, down })
+	paid := stepReviewer(func() (reviewer.Result, error) { return reviewer.Result{}, down })
+	works := stepReviewer(func() (reviewer.Result, error) { return approveResult(), nil })
+
+	for name, tc := range map[string]struct {
+		chain   []stepReviewer // nil stands for a backend that cannot be built
+		blocked bool
+	}{
+		"not built":        {[]stepReviewer{nil}, false},
+		"no call":          {[]stepReviewer{free}, false},
+		"no call in chain": {[]stepReviewer{nil, free}, false},
+		"no proof":         {[]stepReviewer{paid}, true},
+		"paid then free":   {[]stepReviewer{paid, free}, true},
+		"free then paid":   {[]stepReviewer{free, paid}, true},
+		"paid not built":   {[]stepReviewer{paid, nil}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, approveResult())
+			cfg := &config.Config{Reviewers: map[string]config.ReviewerConfig{}}
+			byName := map[string]stepReviewer{}
+			for i, rev := range tc.chain {
+				n := fmt.Sprintf("r%d", i)
+				cfg.Reviewers[n], byName[n] = config.ReviewerConfig{Kind: "direct", Model: "m-1"}, rev
+				cfg.Routing.TierOrdinaryChain = append(cfg.Routing.TierOrdinaryChain, n)
+			}
+			r, err := routing.NewRouter(cfg, func(n string) (reviewer.Reviewer, error) {
+				if byName[n] == nil {
+					return nil, down
+				}
+				return byName[n], nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.opts.Router = r
+			for range 2 {
+				_, err, _ := h.run()
+				assertRefusal(t, err, contract.RefusalReviewerUnavailable)
+			}
+			if !tc.blocked {
+				_, err, _ := h.run()
+				assertRefusal(t, err, contract.RefusalReviewerUnavailable)
+			}
+			for n := range byName {
+				byName[n] = works
+			}
+			res, err, _ := h.run()
+			if tc.blocked {
+				assertRefusal(t, err, contract.RefusalReceiptBlocked)
+				return
+			}
+			if err != nil || !res.OK {
+				t.Fatalf("run after the outage = %+v, %v", res, err)
+			}
+		})
+	}
+
+	// Free failures do not give a paid failure more than its one retry.
+	t.Run("single reviewer", func(t *testing.T) {
+		h := newHarness(t, approveResult())
+		h.rev.err = down
+		for _, noCall := range []bool{true, false, true, true, false} {
+			h.rev.result = reviewer.Result{NoModelCall: noCall}
+			_, err, _ := h.run()
+			assertRefusal(t, err, contract.RefusalReviewerUnavailable)
+		}
+		_, err, _ := h.run()
+		assertRefusal(t, err, contract.RefusalReceiptBlocked)
+		h.want(5, 0)
+	})
+}
+
 func TestIncompleteReviewIsNeverStoredAsResult(t *testing.T) {
 	h := newHarness(t, reviewer.Result{RawOutput: `{"verdict":"REVIEW_INCOMPLETE"}`})
 	_, err, _ := h.run()
@@ -289,6 +368,89 @@ func TestUncertainPublicationIsPostedOnlyOnProof(t *testing.T) {
 		h.want(1, 0)
 		h.wantState(receipt.StatePublicationUncertain)
 	})
+}
+
+// Another run of the same head with other inputs posts the same decision. Its
+// review must not pass for the stored one, whose finding is not on the forge.
+func TestForeignReviewWithSameDecisionIsNotOwn(t *testing.T) {
+	foreign := func(h *harness) {
+		h.t.Helper()
+		other := *h
+		other.rev, other.logs = &fakeReviewer{result: rejecting(contract.SeverityBlocker, "hello.go")}, bytes.Buffer{}
+		other.req.Focus = "synthetic focus"
+		if res, err, _ := other.run(); err != nil || !res.OK {
+			h.t.Fatalf("other run = %+v, %v", res, err)
+		}
+	}
+	refused := func(h *harness, res *contract.ReviewResult, err error) {
+		h.t.Helper()
+		assertRefusal(h.t, err, contract.RefusalReviewExists)
+		if res.Posted != nil {
+			h.t.Fatalf("a foreign review was reported as posted: %+v", res.Posted)
+		}
+		h.wantState(receipt.StatePublicationUncertain)
+	}
+	for _, tc := range []struct {
+		name      string
+		mode      PostMode
+		dismissed bool
+	}{{"review", PostReview, false}, {"dismissed review", PostReview, true}, {"comment", PostComment, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, requestChangesResult())
+			h.req.Post = tc.mode
+			// The process dies after the POST, and the forge never kept the review.
+			if _, _, crashed := h.run(func(f *landingForge) { f.afterPost = func() { panic(crash{}) } }); !crashed {
+				t.Fatal("run did not crash")
+			}
+			h.forge.reviews, h.forge.comments = nil, nil
+			foreign(h)
+			if tc.dismissed {
+				h.forge.reviews[0].State = "DISMISSED"
+			}
+			res, err, _ := h.run()
+			refused(h, res, err)
+			h.want(1, 1)
+		})
+	}
+
+	t.Run("failed POST", func(t *testing.T) {
+		h := newHarness(t, requestChangesResult())
+		res, err, _ := h.run(func(f *landingForge) {
+			f.beforePost = func() {
+				h.opts.LockRoot = t.TempDir() // the other run is on another host
+				foreign(h)
+				f.postReviewErrs = make([]error, f.postReviewCalls+1)
+				f.postReviewErrs[f.postReviewCalls] = contract.NewRefusal(contract.RefusalForgeTimeout, "synthetic")
+			}
+		})
+		refused(h, res, err)
+	})
+}
+
+// A forge may change line endings and white space, and a person may dismiss the
+// review. It is still the stored one.
+func TestOwnReviewIsFoundAfterForgeChanges(t *testing.T) {
+	for _, mode := range []PostMode{PostReview, PostComment} {
+		t.Run(string(mode), func(t *testing.T) {
+			h := newHarness(t, requestChangesResult())
+			h.req.Post = mode
+			if _, _, crashed := h.run(func(f *landingForge) { f.afterPost = func() { panic(crash{}) } }); !crashed {
+				t.Fatal("run did not crash")
+			}
+			changed := func(body string) string { return strings.ReplaceAll(body, "\n", " \r\n") + "\r\n" }
+			for i := range h.forge.reviews {
+				h.forge.reviews[i].Body, h.forge.reviews[i].State = changed(h.forge.reviews[i].Body), "DISMISSED"
+			}
+			for i := range h.forge.comments {
+				h.forge.comments[i].Body = changed(h.forge.comments[i].Body)
+			}
+			if res, err, _ := h.run(); err != nil || !res.OK || res.Posted == nil {
+				t.Fatalf("second run = %+v, %v", res, err)
+			}
+			h.want(1, 1)
+			h.wantState(receipt.StatePublished)
+		})
+	}
 }
 
 func TestHeadMovedBeforePostKeepsResult(t *testing.T) {
@@ -506,10 +668,10 @@ func (h *harness) reject(heads ...int) {
 	}
 }
 
-// streak returns the number of rejected heads on record.
+// streak returns the number of rejected heads on record for the current identity.
 func (h *harness) streak() int {
 	h.t.Helper()
-	lane := h.opts.ForgeURL + " " + stoprule.LaneKey(testRepo, 42)
+	lane := (&Engine{forgeURL: h.opts.ForgeURL}).lane(h.req, h.forge.identity)
 	d, err := stoprule.Decide(h.opts.StopRule, h.opts.StateDir, stoprule.Input{
 		Lane: lane, Head: testMovedSHA, FindingsStatus: receipt.FindingsUnavailable, Verdict: &contract.Verdict{Verdict: contract.VerdictIncomplete}})
 	if err != nil {
@@ -564,6 +726,24 @@ func TestStopRuleDemotesAfterLimit(t *testing.T) {
 				t.Fatal("the receipt does not keep the finding")
 			}
 		})
+	}
+}
+
+// A rejection by one reviewer must not demote the first one of another.
+func TestStopRuleKeepsReviewersApart(t *testing.T) {
+	h := stopRuleHarness(t, rejecting(contract.SeverityImportant, "hello.go"))
+	h.reject(1, 2)
+	h.forge.identity = "second-reviewer[bot]"
+	if got := h.streak(); got != 0 {
+		t.Fatalf("streak of the second reviewer = %d, want 0", got)
+	}
+	h.reject(3)
+	if got := h.streak(); got != 1 {
+		t.Fatalf("streak of the second reviewer = %d, want 1", got)
+	}
+	h.forge.identity = testIdentity
+	if got := h.streak(); got != 2 {
+		t.Fatalf("streak of the first reviewer = %d, want 2", got)
 	}
 }
 

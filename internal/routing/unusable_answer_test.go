@@ -2,11 +2,14 @@ package routing
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 )
 
 // An answer that decides nothing must reach the next reviewer of the chain. It
@@ -78,36 +81,59 @@ func TestUnusableAnswerAdvancesChain(t *testing.T) {
 }
 
 // An unusable answer that names a rejection stops the chain: an approval by the
-// next reviewer would hide it.
+// next reviewer would hide it. The first reviewer is the real direct backend,
+// because a backend refuses such an answer itself and drops its text.
 func TestUnusableRejectionStopsChain(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
-		raw  string
-		want contract.RefusalCode
+		answer string
+		want   contract.RefusalCode
+		stops  bool
 	}{
-		"rejection without a finding": {`{"verdict":"REQUEST_CHANGES"}`, contract.RefusalVerdictInconsistent},
+		"rejection without a finding": {`{"verdict":"REQUEST_CHANGES"}`, contract.RefusalVerdictInconsistent, true},
 		"approval with a blocker": {`{"verdict":"APPROVE","verdict_basis":"b","findings":[{"severity":"BLOCKER","path":"a.go","line":1,"summary":"s"}]}`,
-			contract.RefusalVerdictInconsistent},
-		"incomplete with a blocker": {`{"verdict":"REVIEW_INCOMPLETE","verdict_basis":"b","findings":[{"severity":"IMPORTANT","path":"a.go","line":1,"summary":"s"}]}`,
-			contract.RefusalVerdictIncomplete},
-		"rejection in prose": {"I REQUEST_CHANGES because the lock is lost.", contract.RefusalVerdictInvalid},
+			contract.RefusalVerdictInconsistent, true},
+		"incomplete with a blocking finding": {`{"verdict":"REVIEW_INCOMPLETE","verdict_basis":"b","findings":[{"severity":"IMPORTANT","path":"a.go","line":1,"summary":"s"}]}`,
+			contract.RefusalVerdictIncomplete, true},
+		"fenced rejection":        {"```json\n{\"verdict\":\"REQUEST_CHANGES\"}\n```", contract.RefusalVerdictFenced, true},
+		"cut off rejection":       {`{"verdict":"REQUEST_CHANGES","findings":[{"sev`, contract.RefusalVerdictInvalid, true},
+		"rejection in prose":      {"I requested changes: the lock is lost.", contract.RefusalVerdictInvalid, true},
+		"class in lower case":     {`{"verdict":"APPROVE","findings":[{"severity":"blocker"}]}`, contract.RefusalVerdictInvalid, true},
+		"fenced approval goes on": {"```json\n{\"verdict\":\"APPROVE\",\"verdict_basis\":\"No BLOCKER or IMPORTANT finding.\"}\n```", contract.RefusalVerdictFenced, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			body, err := contract.MarshalDeterministicJSON(map[string]any{"choices": []any{
+				map[string]any{"message": map[string]any{"role": "assistant", "content": tc.answer}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
 			calls := map[string]int{}
 			r, err := NewRouter(baseTestConfig(), func(name string) (reviewer.Reviewer, error) {
+				calls[name]++
+				if name == "primary" {
+					return direct.New(config.ReviewerConfig{Kind: "direct", APIFamily: "openai", BaseURL: srv.URL, Model: "m-1",
+						APIKeyEnv: "REVIEW_GUARD_TEST_KEY"}, direct.Options{APIKey: "example-key"})
+				}
 				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
-					calls[name]++
-					if name != "primary" {
-						return approveVerdict("m-2", 10), nil
-					}
-					return reviewer.Result{RawOutput: tc.raw, Model: "m-1"}, nil
+					return approveVerdict("m-2", 10), nil
 				}), nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = r.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			res, err := r.Run(context.Background(), RunRequest{SnapshotDir: t.TempDir(), UserPrompt: "review", ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			if !tc.stops {
+				if err != nil || res.PrimaryRefusal != tc.want || calls["secondary"] != 1 {
+					t.Fatalf("err = %v, primary refusal = %s, calls = %v; want the next reviewer", err, res.PrimaryRefusal, calls)
+				}
+				return
+			}
 			assertRefusal(t, err, tc.want)
 			if calls["primary"] != 1 || calls["secondary"] != 0 {
 				t.Fatalf("calls = %v, want the chain to stop", calls)

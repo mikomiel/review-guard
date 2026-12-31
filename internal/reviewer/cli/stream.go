@@ -30,6 +30,7 @@ type streamResult struct {
 	sawPositiveUse    bool
 	sawProgressEvnt   bool
 	sawTerminal       bool
+	notStarted        bool // set with an error when no process was started
 }
 
 func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgress, _ func()) (streamResult, error) {

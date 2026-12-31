@@ -91,6 +91,21 @@ func (a *Attempt) Fail(code contract.RefusalCode, retryable bool) error {
 	return a.store(next)
 }
 
+// FailUncalled ends the live attempt and takes it off the count, so it can
+// always be repeated. By this call the caller states a proof that no model was
+// called; without a proof, call Fail.
+func (a *Attempt) FailUncalled(code contract.RefusalCode) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.started {
+		return a.illegal(StateFailed)
+	}
+	next := a.next(StateFailed)
+	next.Attempts--
+	next.FailureCode, next.Retryable = code, true
+	return a.store(next)
+}
+
 // Complete durably stores the result of the live attempt before publication.
 // The result must describe this exact review, have a decisive verdict (APPROVE
 // or REQUEST_CHANGES), and not be posted yet. For any other review call Fail,

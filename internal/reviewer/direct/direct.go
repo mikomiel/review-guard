@@ -69,8 +69,10 @@ func New(cfg config.ReviewerConfig, opts Options) (*Reviewer, error) {
 // Review runs the direct tool loop inside an os.Root-confined snapshot and
 // returns a validated structured verdict with accumulated usage and files read.
 func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res reviewer.Result, err error) {
+	called := false
 	defer func() {
 		err = scrubRefusal(err, r.apiKey)
+		res.NoModelCall = err != nil && !called
 	}()
 	if err := ctx.Err(); err != nil {
 		return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
@@ -140,8 +142,12 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if req.OnTurnStart != nil {
 			req.OnTurnStart()
 		}
+		called = true
 		comp, cerr := r.client.Complete(runCtx, systemPrompt, messages, specs, effort, req.MaxTokens)
 		if cerr != nil {
+			if _, ok := errors.AsType[notRunError](cerr); ok && turn == 0 {
+				called = false
+			}
 			if parentCtx.Err() != nil {
 				return reviewer.Result{}, contract.NewRefusal(contract.RefusalCancelled, "review cancelled")
 			}
@@ -167,7 +173,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 		if len(comp.ToolCalls) == 0 {
 			parsed, verr := verdict.ParseAndValidate([]byte(comp.Text))
 			if verr != nil {
-				return reviewer.Result{}, verr
+				return reviewer.Result{NamesRejection: reviewer.NamesRejection(comp.Text)}, verr
 			}
 			// An APPROVE counts only when read calls returned the whole change.
 			if parsed.Verdict == contract.VerdictApprove {

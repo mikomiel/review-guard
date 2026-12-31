@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Supported runtime status: M1 GitHub CLI, built-in `direct` reviewer, and M2.1 tiered routing/fallback/watchdogs/fork confinement are implemented. Subprocess CLI reviewer adapters (M2.2), GitHub Action / poller / webhook triggers (M3), and Forgejo / classifier / stop-rule automation (M4) are **planned** and not yet implemented.
+- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` command, review receipts, and the stop rule are implemented on `main`. The webhook server, the Forgejo adapter, and the classifier are **planned** and not yet implemented.
 
 ## Global Options and Commands
 
@@ -163,8 +163,6 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 
 CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
 
-> Note: Subprocess CLI reviewer adapters (M2.2) and `--classifier` / trigger modes (M3–M4) are **planned** and not yet available in `review-guard review`. During fallback chains, non-`direct` reviewers return `REVIEWER_UNAVAILABLE` so fallback advances to the next configured reviewer.
-
 ## `review-guard.v1` Result Schema
 
 Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
@@ -283,9 +281,9 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | Code | Meaning |
 |---|---|
 | `REVIEWER_ERROR` | Reviewer backend failed to start, returned a non-2xx HTTP error, refused a redirect, or hit a transport error. *(Retryable for fallback.)* |
-| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
+| `REVIEWER_UNAVAILABLE` | No reviewer backend is configured/supported, its binary was not found, its `api_key_env` variable is not set, or upstream returned HTTP `402`, `429`, `502`, `503`, or `504`. *(Retryable for fallback.)* |
 | `REVIEWER_STALLED` | Reviewer exceeded `first_progress_timeout_seconds` (default `180s`) before first progress or `idle_timeout_seconds` (default `120s`) after first progress. *(Retryable for fallback.)* |
-| `REVIEWER_NOT_STARTED` | Reserved for planned CLI reviewer startup refusal (M2.2). *(Retryable for fallback.)* |
+| `REVIEWER_NOT_STARTED` | CLI reviewer did not start, or ended without a usable result (no output, no reported token usage, or no final message). *(Retryable for fallback.)* |
 | `REVIEWER_TRUNCATED` | Upstream reviewer stopped due to token limit (OpenAI `finish_reason: "length"` or Anthropic `stop_reason: "max_tokens"`). *(Retryable for fallback.)* |
 | `REVIEWER_TIMEOUT` | Reviewer exceeded its step timeout, shared budget (`< fallback_margin_seconds`), or `max_turns`. |
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |

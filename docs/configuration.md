@@ -46,7 +46,7 @@
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
 | `[state]` | **Implemented** (private directory for review receipts and rejection streaks) |
 | `[stop_rule]` | **Implemented** (needs `[state]`) |
-| `[triggers]` | Schema validated now; webhook/poller listeners **planned for M3** |
+| `[triggers]` | **Implemented** for the `poll` command; webhook server **planned for M3** |
 
 ## `[forge.github]`
 
@@ -91,7 +91,7 @@ and be unique case-insensitively.
 | `api_family` | required | `"openai"` or `"anthropic"`. |
 | `base_url` | required | `https://` or loopback `http://`. Trailing `/`, `/v1`, `/chat/completions`, or `/messages` are normalized. |
 | `model` | required | Non-empty model identifier. |
-| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. |
+| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. If the variable is empty or not set, the reviewer is not called (`REVIEWER_UNAVAILABLE`). For a local server that needs no key, set it to any placeholder. |
 | `max_turns` | `20` | Integer in `1..100`. |
 | `effort` | `""` | Optional provider-specific lowercase effort token matching `^[a-z0-9_-]{1,32}$` (for example `low`, `medium`, `high`, `xhigh`, or `max`). Passed through to the provider without assuming cost differences between aliased levels. |
 | `max_tokens` | `0` | Optional token cap: `0` (use backend default; Anthropic defaults to `8192`) or `1..1000000`. Sent as `max_completion_tokens` on OpenAI requests only when explicitly configured. |
@@ -113,7 +113,7 @@ fail-closed at config load and routing time.
 | `args` | `[]` | Optional string slice; no NUL bytes. |
 | `model` | `""` | Optional model identifier forwarded via `--model` (`pi`, `vibe`, `claude`) or `-m` (`codex`). |
 | `effort` | `""` | Optional lowercase token matching `^[a-z0-9_-]{1,32}$`; forwarded via `--thinking` (`pi`) or `--effort` (`claude`). |
-| `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. |
+| `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. If you name a variable that is empty or not set, the CLI is not started (`REVIEWER_UNAVAILABLE`). Leave this key out when the CLI uses its own stored login. |
 | `sandbox` | `""` (`"none"`) | Optional: `""`, `"none"`, or `"bwrap"` (rejected on `kind = "direct"`). `"bwrap"` requires Linux Bubblewrap on `PATH` and fails closed with `REVIEWER_UNAVAILABLE` otherwise. |
 | `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded to `claude`; ignored by other CLI adapters. |
 | `max_tokens` | `0` | Applies to `kind = "direct"` only. |
@@ -192,6 +192,11 @@ not posted twice. A receipt holds the review result, findings included.
 - A failed or interrupted review gets one more attempt. After that the run
   refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
   permit a new review.
+- A failure that proves that no model was called does not count as an attempt:
+  the API key variable is not set, the reviewer could not be built or started, no
+  network connection to the provider or its proxy could be opened, or the first
+  request got HTTP `401`, `402`, `403`, or `429`. If any reviewer of the
+  chain did run, or there is no such proof, the attempt counts.
 - Old receipts are never removed. When no run is active, you can delete files of
   closed pull requests.
 - On Windows and other non-Unix systems the lock covers one process only. Do not
@@ -215,8 +220,9 @@ a finding without a path or on a path that is protected or not changed, and any
 finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
 counts and demotes. A rejection counts after the forge confirms the posted
 review. A posted approval resets the count; a clean refresh does not change it.
+Each reviewer identity has its own count.
 
-## `[triggers]` *(planned for M3)*
+## `[triggers]` *(webhook server planned for M3)*
 
 Configure at most one webhook secret source (setting both returns
 `CONFIG_INVALID`):

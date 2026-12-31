@@ -77,7 +77,7 @@ func (e *Engine) openReceipt(req RunRequest, id receipt.Identity) (*receipt.Atte
 	}
 	if e.usesStopRule(req) {
 		probe := stoprule.Input{
-			Lane: e.lane(req), Head: id.Head, FindingsStatus: receipt.FindingsUnavailable,
+			Lane: e.lane(req, id.Reviewer), Head: id.Head, FindingsStatus: receipt.FindingsUnavailable,
 			Verdict: &contract.Verdict{Verdict: contract.VerdictIncomplete},
 		}
 		if _, err := stoprule.Decide(e.stopRule, e.stateDir, probe); err != nil {
@@ -103,7 +103,7 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 	var posted *contract.PostedReview
 	switch s.State {
 	case receipt.StatePublicationUncertain:
-		p, found, err := e.findPostedForHead(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Head)
+		p, found, err := e.findPostedForHead(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Head, reviewBody(id.Base, id.Head, s.Receipt.Result))
 		if err != nil {
 			return false, contract.WrapRefusal(contract.RefusalPublicationUncertain, "an earlier run may have posted this review, and the forge history cannot prove it", err)
 		}
@@ -116,11 +116,11 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 			}
 			break
 		}
-		if !recordsVerdict(p, s.Receipt.Result.Verdict) {
-			// Another run posted a review with a different decision.
+		if p == nil || !recordsVerdict(p, s.Receipt.Result.Verdict) {
+			// Another run posted this review; the stored one is not on the forge.
 			return false, reviewExists(id.Head, id.Reviewer)
 		}
-		if err := e.commitStreak(req, id.Head, s.Receipt.Result.Verdict); err != nil {
+		if err := e.commitStreak(req, id.Reviewer, id.Head, s.Receipt.Result.Verdict); err != nil {
 			return false, err
 		}
 		if err := attempt.ReconcilePosted(p); err != nil {
@@ -165,17 +165,22 @@ func recordsVerdict(p *contract.PostedReview, v *contract.Verdict) bool {
 	return strings.EqualFold(p.Event, want)
 }
 
-// failReceipt records the failure of a started attempt and returns err. A second
+// failReceipt records the failure of a started attempt and returns err. A
+// failure with the proof that no model was called uses up no attempt. A second
 // error is added when the record cannot be written; the receipt then stays live
 // and counts as interrupted.
-func failReceipt(attempt *receipt.Attempt, err error) error {
+func failReceipt(attempt *receipt.Attempt, err error, uncalled bool) error {
 	code := contract.RefusalReviewerError
 	if ref, ok := errors.AsType[*contract.RefusalError](err); ok && contract.IsValidRefusalCode(ref.Code) {
 		code = ref.Code
 	}
 	// The same configuration fails in the same way, so a retry cannot help.
 	retryable := code != contract.RefusalConfigInvalid && code != contract.RefusalArgumentInvalid
-	if ferr := attempt.Fail(code, retryable); ferr != nil {
+	record := func() error { return attempt.Fail(code, retryable) }
+	if uncalled {
+		record = func() error { return attempt.FailUncalled(code) }
+	}
+	if ferr := record(); ferr != nil {
 		return errors.Join(err, ferr)
 	}
 	return err
@@ -187,7 +192,7 @@ func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *r
 	if e.usesStopRule(req) {
 		policy := e.effectivePolicy()
 		d, err := stoprule.Decide(e.stopRule, e.stateDir, stoprule.Input{
-			Lane:           e.lane(req),
+			Lane:           e.lane(req, id.Reviewer),
 			Head:           id.Head,
 			Tier:           result.Tier,
 			ChangedPaths:   result.ChangedPaths,
@@ -208,7 +213,7 @@ func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *r
 // publish runs post inside the receipt. The new streak is committed after the
 // forge confirmed the review and before the receipt says published, so a crash
 // between the two steps leaves an uncertain receipt that the next run settles.
-func (e *Engine) publish(req RunRequest, head string, attempt *receipt.Attempt, v *contract.Verdict, post func() (*contract.PostedReview, error)) (*contract.PostedReview, error) {
+func (e *Engine) publish(req RunRequest, identity, head string, attempt *receipt.Attempt, v *contract.Verdict, post func() (*contract.PostedReview, error)) (*contract.PostedReview, error) {
 	if attempt == nil {
 		return post()
 	}
@@ -219,18 +224,20 @@ func (e *Engine) publish(req RunRequest, head string, attempt *receipt.Attempt, 
 			return nil, err
 		}
 		posted = p
-		return p, e.commitStreak(req, head, v)
+		return p, e.commitStreak(req, identity, head, v)
 	})
 	return posted, err
 }
 
-func (e *Engine) lane(req RunRequest) string {
-	return e.forgeURL + " " + stoprule.LaneKey(strings.ToLower(req.Repository), req.PullRequest)
+// lane names the streak of one reviewer identity on one pull request, because a
+// rejection counts only against later reviews of the same reviewer.
+func (e *Engine) lane(req RunRequest, identity string) string {
+	return e.forgeURL + " " + strings.ToLower(identity) + " " + stoprule.LaneKey(strings.ToLower(req.Repository), req.PullRequest)
 }
 
 // commitStreak records a published verdict. It decides again on the current
 // streak without a Protected function, which can demote nothing.
-func (e *Engine) commitStreak(req RunRequest, head string, v *contract.Verdict) error {
+func (e *Engine) commitStreak(req RunRequest, identity, head string, v *contract.Verdict) error {
 	if !e.usesStopRule(req) {
 		return nil
 	}
@@ -238,7 +245,7 @@ func (e *Engine) commitStreak(req RunRequest, head string, v *contract.Verdict) 
 	for range streakTries {
 		var d stoprule.Decision
 		d, err = stoprule.Decide(e.stopRule, e.stateDir, stoprule.Input{
-			Lane: e.lane(req), Head: head, Verdict: v, FindingsStatus: receipt.FindingsOverflow,
+			Lane: e.lane(req, identity), Head: head, Verdict: v, FindingsStatus: receipt.FindingsOverflow,
 		})
 		if err != nil {
 			return err

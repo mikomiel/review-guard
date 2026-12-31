@@ -258,6 +258,10 @@ func runHelperProcess(mode string, args []string) {
 		_, _ = os.Stdout.Write(append(ev, '\n'))
 		os.Exit(0)
 
+	case "fenced-verdict":
+		_, _ = fmt.Fprintf(os.Stdout, "```json\n{\"verdict\":%q}\n```", args[0])
+		os.Exit(0)
+
 	case "invalid-verdict-short-secret":
 		key := os.Getenv("MY_CLI_KEY")
 		rawVerdict, _ := json.Marshal(map[string]any{"verdict": key})
@@ -1035,6 +1039,65 @@ func TestAdaptersArgvVibeHomeAndNoShell(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(snap, "should-not-exist")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("shell metacharacter executed!")
+	}
+}
+
+// A process that ran can have called a model, whatever it reports.
+func TestNoModelCallNeedsProof(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	notExecutable := filepath.Join(t.TempDir(), "reviewer")
+	if err := os.WriteFile(notExecutable, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		binary, mode, tempDir string
+		want                  bool
+	}{
+		"no temp dir":     {exe, "empty", filepath.Join(t.TempDir(), "missing"), true},
+		"start failed":    {notExecutable, "empty", t.TempDir(), true},
+		"empty output":    {exe, "empty", t.TempDir(), false},
+		"zero usage only": {exe, "zero-usage", t.TempDir(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kind := "command"
+			if tc.mode == "zero-usage" {
+				kind = "vibe"
+			}
+			a, err := New(config.ReviewerConfig{Kind: kind, Binary: tc.binary, Args: helperArgs(tc.mode)},
+				Options{TempBaseDir: tc.tempDir, LookPath: func(name string) (string, error) { return name, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			assertRefusal(t, err, contract.RefusalReviewerNotStarted)
+			if res.NoModelCall != tc.want {
+				t.Fatalf("NoModelCall = %v, want %v", res.NoModelCall, tc.want)
+			}
+		})
+	}
+}
+
+// The answer text is dropped after a failed validation, so the flag is the only
+// sign that the reviewer wanted changes.
+func TestRefusedAnswerNamesRejection(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for verdict, want := range map[string]bool{"REQUEST_CHANGES": true, "APPROVE": false} {
+		a, err := New(config.ReviewerConfig{Kind: "command", Binary: exe, Args: append(helperArgs("fenced-verdict"), verdict)},
+			Options{TempBaseDir: t.TempDir(), LookPath: func(name string) (string, error) { return name, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+		assertRefusal(t, err, contract.RefusalVerdictFenced)
+		if res.NamesRejection != want || res.RawOutput != "" {
+			t.Fatalf("%s: NamesRejection = %v, raw output %q", verdict, res.NamesRejection, res.RawOutput)
+		}
 	}
 }
 
