@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter and the classifier are **planned** and not yet implemented.
+- Status: the GitHub CLI, the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. The Forgejo adapter exists as a package, but no command uses it yet. The classifier is **planned**.
 
 ## Global Options and Commands
 

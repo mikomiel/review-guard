@@ -16,9 +16,10 @@
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
 | Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
 | Composite GitHub Action (`action.yml`), poller and webhook server (`internal/daemon`) | Implemented (M3) | The action needs a released version. `review-guard poll` handles review labels and clean refreshes; `review-guard serve` receives the same events as webhooks. |
-| GHCR OCI image | **Planned (M3)** | Not yet implemented. |
+| GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
-| Forgejo adapter, classifier | **Planned (M4)** | Not yet implemented. |
+| Forgejo adapter (`internal/forge/forgejo`) | Package implemented (M4.1) | No command uses it yet. |
+| Classifier | **Planned (M4)** | Not yet implemented. |
 
 ## 10-Step Exact-Head Review Lifecycle
 

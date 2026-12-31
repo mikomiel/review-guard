@@ -130,12 +130,27 @@ jobs:
           "$RUNNER_TEMP/venv/bin/review-guard" --version | tee /dev/stderr |
             jq --exit-status --arg version "$VERSION" '.name == "review-guard" and .version == $version'
 
+  image:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: mikomiel/merge-guard/actions/release-image@e685646230da4f122c491697693776f49ae44a9a # v0.26.2
+        with:
+          image: ghcr.io/mikomiel/review-guard
+          file: Containerfile
+
   # PyPI trusts this file name, so this job cannot move to a shared workflow or
   # action. It runs no code of the repository. An upload cannot be taken back, so
   # the pull request of the release starts the program from every supported wheel in
   # release-wheels.yml.
   pypi:
-    needs: [verify, binaries, windows, wheels]
+    needs: [verify, binaries, windows, wheels, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: pypi
@@ -152,7 +167,7 @@ jobs:
           skip-existing: true
 
   finalize:
-    needs: [verify, binaries, windows, wheels, pypi]
+    needs: [verify, binaries, windows, wheels, image, pypi]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
