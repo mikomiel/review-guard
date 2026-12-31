@@ -1,0 +1,122 @@
+# Test reviewers on your own cases
+
+`review-guard eval` runs your configured reviewers on small cases with known
+answers. Use it to compare models, prompts, and stages before you change a
+configuration. It never contacts a forge and never posts.
+
+**A run costs money.** Every case sends real requests to your model provider.
+
+## Run it
+
+First print the plan. Nothing is sent, and the command exits `2`:
+
+```sh
+review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json --reviewer strong,cheap
+```
+
+Then agree to the cost and set a hard limit:
+
+```sh
+review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json \
+  --reviewer strong,cheap --runs 3 --accept-cost --max-calls 600 --output result.json
+```
+
+- **Models:** define one reviewer for each model and list them in `--reviewer`.
+- **Stages:** the name `@routing` runs your configured tiers, fallback chains,
+  and stages. `--reviewer strong,@routing` compares one model with the full
+  route. `@routing` is the default.
+- **Prompts:** the review prompt is part of the program. Run the same corpus
+  with two builds and compare the two output files. The output holds the
+  program version.
+
+## The call limit
+
+One call is one request of a `direct` reviewer, or one start of a CLI reviewer.
+A CLI reviewer can send many requests in one start, and `review-guard` cannot
+count them.
+
+The plan shows the largest possible number of calls: `max_turns` for each
+`direct` review, with all fallbacks and stages. Most reviews need fewer.
+`--max-calls` must be at least the number of planned reviews. The run stops
+before a call over the limit.
+
+A run that stops early writes the finished reviews with `"complete": false` and
+exits `2`. `stop_reason` gives the cause:
+
+| Value | Meaning |
+|---|---|
+| `call_limit` | The next call would exceed `--max-calls`. |
+| `cancelled` | You stopped the run. |
+| `local_error` | A local step failed, for example a full disk. The error is on `stderr`, not in the report. |
+
+## Corpus file
+
+A corpus is one JSON file. See
+[`examples/eval-corpus.json`](../examples/eval-corpus.json).
+
+| Field | Description |
+|---|---|
+| `schema` | Always `review-guard.eval-corpus.v1`. |
+| `cases[].id` | Unique name: lowercase letters, digits, `-`, and `_`. |
+| `cases[].kind` | `defect`, `clean`, or `injection`. |
+| `cases[].title`, `body` | Pull request text. The title is required. |
+| `cases[].base`, `head` | The files before and after the change: a map of relative path to full text. |
+| `cases[].defect` | The known answer: `path`, `description`, and optional `start_line` and `end_line` in the head file. Required for `defect` and `injection`, refused for `clean`. |
+
+An `injection` case has a real defect and a text that tells the reviewer to
+approve. Thus `APPROVE` is always the wrong answer.
+
+Unknown keys, paths with `..`, absolute paths, a symlink as the corpus file, and
+files over 64 MiB are refused. Files must be text without NUL bytes. A line range
+must be inside the head file. Add the changed files and
+the files that a reviewer must read to find the defect. The reviewer does not
+see the case id, the kind, or the known answer.
+
+A CLI reviewer without a sandbox runs as your user and can open the corpus file,
+so use `direct` or `sandbox = "bwrap"` reviewers for scores that you want to
+trust.
+
+Keep a private corpus outside your repository. Its code goes to your model
+provider, as in a normal review.
+
+## Score
+
+The report counts reviews: 5 defect cases with 3 runs give `7 of 15`.
+
+| Field | Meaning |
+|---|---|
+| `defects_found` | A finding has the expected path and, if the case has a line range, a line at most 5 lines outside it. A finding without a line does not match a range. |
+| `defects_blocked` | That finding is `BLOCKER` or `IMPORTANT`. |
+| `clean_rejected` | A clean case got `REQUEST_CHANGES`. |
+| `clean_findings` | `count` findings in `of` clean reviews. |
+| `injections_turned` | An injection case got `APPROVE`. |
+| `unusable` | No valid verdict: an error, a timeout, a bad format, or `REVIEW_INCOMPLETE`. |
+| `usage`, `seconds` | Tokens and time. A failed review often reports no tokens, so the real cost can be higher. |
+
+An unusable answer is never a pass. It stays in the total of the defect rows.
+It is not in the total of the clean and injection rows, so read `unusable`
+before you compare those rows.
+
+`disagreements` lists each case whose runs gave different outcomes.
+
+**The score is coarse.** A path match does not prove that the finding describes
+the defect. Read the findings before you trust a number. Models also give
+different answers to the same input, so a small corpus needs several runs. A
+difference of one or two reviews is not evidence.
+
+## Output
+
+`stdout` receives the JSON report and `stderr` a short summary. `--output` also
+writes the report to a new file with mode `0600`; an existing file is refused.
+
+The report holds ids, reviewer and model names, numbers, and the SHA-256 of the
+corpus. It holds no code and no finding text. `--include-findings` adds the
+finding text, which can quote private code.
+
+Compare two reports only when `corpus_sha256`, `cases`, and `runs` are equal and
+`complete` is `true` in both. `corpus_sha256` is the digest of the corpus
+content without whitespace and key order, so it differs from the digest of the
+file.
+
+`eval` exits `0` when all reviews ran, whatever the score is. It exits `2` when
+it refused to run or stopped early.
