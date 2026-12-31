@@ -125,16 +125,24 @@ func ParseAndValidate(raw []byte) (*contract.Verdict, error) {
 
 	switch v.Verdict {
 	case contract.VerdictApprove:
+		// First, because an incomplete answer can be replaced by the next reviewer.
+		if hasBlocking {
+			return nil, contract.NewRefusal(
+				contract.RefusalVerdictInconsistent,
+				"APPROVE verdict includes blocking or still_present findings",
+			)
+		}
 		if len(v.FilesNotReviewed) > 0 {
 			return nil, contract.NewRefusal(
 				contract.RefusalVerdictIncomplete,
 				"APPROVE verdict includes unreviewed files",
 			)
 		}
+	case contract.VerdictIncomplete:
 		if hasBlocking {
 			return nil, contract.NewRefusal(
 				contract.RefusalVerdictInconsistent,
-				"APPROVE verdict includes blocking or still_present findings",
+				"REVIEW_INCOMPLETE verdict includes blocking or still_present findings",
 			)
 		}
 	case contract.VerdictRequestChanges:
