@@ -54,6 +54,11 @@ on:
         type: string
         required: false
         default: "false"
+      allow-existing-review:
+        description: Set to true to exit 0 (while keeping exit-code=2 and refusal-code=REVIEW_EXISTS outputs) on REVIEW_EXISTS.
+        type: boolean
+        required: false
+        default: false
       reviewer-api-key-env:
         description: Optional env var name matching api_key_env in review-guard.toml.
         type: string
@@ -133,6 +138,7 @@ jobs:
           since-head: ${{ inputs.since-head }}
           focus: ${{ inputs.focus }}
           no-clean-refresh: ${{ inputs.no-clean-refresh }}
+          allow-existing-review: ${{ inputs.allow-existing-review }}
           github-app-private-key: ${{ secrets.github-app-private-key }}
           reviewer-api-key: ${{ secrets.reviewer-api-key }}
           reviewer-api-key-env: ${{ inputs.reviewer-api-key-env }}

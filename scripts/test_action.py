@@ -35,7 +35,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
         inputs = action["inputs"]
         for req in ("version", "config", "repository", "pull-request"):
             self.assertTrue(inputs[req]["required"], req)
-        for opt in ("post", "reviewer", "expected-base", "expected-head", "since-head", "focus", "no-clean-refresh"):
+        for opt in ("post", "reviewer", "expected-base", "expected-head", "since-head", "focus", "no-clean-refresh", "allow-existing-review"):
             self.assertIn(opt, inputs)
 
         steps = action["runs"]["steps"]
@@ -55,6 +55,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertIn("trap cleanup_stage EXIT", joined_run)
         self.assertIn("--proto '=https' --tlsv1.2", joined_run)
         self.assertIn('exit "$rc"', joined_run)
+        self.assertIn('if [[ "$suppress" == "true" ]]; then', joined_run)
 
     def test_workflows_pinned_and_safe_triggers(self) -> None:
         for path in (REUSABLE_PATH, EXAMPLE_PATH):
@@ -101,8 +102,16 @@ class ActionAndWorkflowTest(unittest.TestCase):
         repo = "example-org/example-repo"
         head = "a" * 40
         other_head = "b" * 40
+        head_repo = "fork-org/example-repo"
+        head_branch = "feat/example"
 
-        def run_resolver(event_prs: object, gh_responses: dict[str, object]) -> tuple[int, str, str]:
+        def run_resolver(
+            event_prs: object,
+            gh_responses: dict[str, object],
+            *,
+            relay_head_repo: str = head_repo,
+            relay_head_branch: str = head_branch,
+        ) -> tuple[int, str, str]:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 bin_dir = root / "bin"
@@ -129,6 +138,8 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     "FAKE_GH_RESP": str(resp_file),
                     "REPO": repo,
                     "HEAD_SHA": head,
+                    "HEAD_REPO": relay_head_repo,
+                    "HEAD_BRANCH": relay_head_branch,
                     "EVENT_PRS": json.dumps(event_prs),
                     "GITHUB_OUTPUT": str(out_file),
                 }
@@ -139,18 +150,35 @@ class ActionAndWorkflowTest(unittest.TestCase):
         # (a1) Single matching PR from EVENT_PRS verified via pulls/<n>.
         rc, out, err = run_resolver(
             [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
-            {f"repos/{repo}/pulls/42": {"number": 42, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}}},
+            {
+                f"repos/{repo}/pulls/42": {
+                    "number": 42,
+                    "state": "open",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                }
+            },
         )
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, f"pr=42\nhead={head}\n")
 
-        # (a2) Empty/null EVENT_PRS falls back to commits/<sha>/pulls.
+        # (a2) Empty/null EVENT_PRS falls back to commits/<sha>/pulls matching head_repo + head_branch.
         rc, out, err = run_resolver(
             None,
             {
                 f"repos/{repo}/commits/{head}/pulls": [
-                    {"number": 7, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
-                    {"number": 8, "state": "closed", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                    {
+                        "number": 7,
+                        "state": "open",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
+                    {
+                        "number": 8,
+                        "state": "closed",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
                 ]
             },
         )
@@ -160,7 +188,14 @@ class ActionAndWorkflowTest(unittest.TestCase):
         # (b1) EVENT_PRS PR closed/moved on verification -> clean skip (exit 0, empty output).
         rc, out, err = run_resolver(
             [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
-            {f"repos/{repo}/pulls/42": {"number": 42, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": other_head}}},
+            {
+                f"repos/{repo}/pulls/42": {
+                    "number": 42,
+                    "state": "open",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": other_head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                }
+            },
         )
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
@@ -170,26 +205,140 @@ class ActionAndWorkflowTest(unittest.TestCase):
             [],
             {
                 f"repos/{repo}/commits/{head}/pulls": [
-                    {"number": 9, "state": "open", "base": {"repo": {"full_name": "other-org/other-repo"}}, "head": {"sha": head}}
+                    {
+                        "number": 9,
+                        "state": "open",
+                        "base": {"repo": {"full_name": "other-org/other-repo"}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    }
                 ]
             },
         )
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
 
-        # (c) Two ambiguous open PRs sharing head -> fail closed (exit 1, empty output).
+        # (b3) Closed originating PR + unrelated open PR on different head branch/repo sharing SHA -> skip.
         rc, out, err = run_resolver(
             [],
             {
                 f"repos/{repo}/commits/{head}/pulls": [
-                    {"number": 11, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
-                    {"number": 12, "state": "open", "base": {"repo": {"full_name": repo}}, "head": {"sha": head}},
+                    {
+                        "number": 21,
+                        "state": "closed",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
+                    {
+                        "number": 22,
+                        "state": "open",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": "other-fork/example-repo"}, "ref": "other-branch"},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+
+        # (b4) Missing HEAD_REPO/HEAD_BRANCH on fallback -> clean skip (exit 0, empty output).
+        rc, out, err = run_resolver([], {}, relay_head_repo="", relay_head_branch="")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+
+        # (c) Two ambiguous open PRs sharing exact repo/branch/head -> fail closed (exit 1, empty output).
+        rc, out, err = run_resolver(
+            [],
+            {
+                f"repos/{repo}/commits/{head}/pulls": [
+                    {
+                        "number": 11,
+                        "state": "open",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
+                    {
+                        "number": 12,
+                        "state": "open",
+                        "base": {"repo": {"full_name": repo}},
+                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
+                    },
                 ]
             },
         )
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
         self.assertIn("ambiguous", err)
+
+    @unittest.skipIf(os.name == "nt", "runs bash action run step")
+    def test_action_run_step_allow_existing_review(self) -> None:
+        action = load_yaml(ACTION_PATH)
+        run_step = next(s for s in action["runs"]["steps"] if s.get("id") == "run")
+        script = run_step["run"]
+
+        def run_action(allow_existing: str, fake_rc: int, payload: str) -> tuple[int, dict[str, str]]:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = root / "review-guard.toml"
+                cfg.write_text("", encoding="utf-8")
+                fake_bin = root / "review-guard"
+                fake_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "sys.stdout.write(os.environ['FAKE_RG_OUT'])\n"
+                    "raise SystemExit(int(os.environ['FAKE_RG_RC']))\n",
+                    encoding="utf-8",
+                )
+                fake_bin.chmod(0o755)
+                out_file = root / "github_output"
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "RUNNER_TEMP": str(root),
+                    "GITHUB_OUTPUT": str(out_file),
+                    "FAKE_RG_OUT": payload,
+                    "FAKE_RG_RC": str(fake_rc),
+                    "RG_BIN": str(fake_bin),
+                    "RG_CONFIG": str(cfg),
+                    "RG_REPOSITORY": "example-org/example-repo",
+                    "RG_PULL_REQUEST": "42",
+                    "RG_POST": "review",
+                    "RG_REVIEWER": "",
+                    "RG_EXPECTED_BASE": "",
+                    "RG_EXPECTED_HEAD": "a" * 40,
+                    "RG_SINCE_HEAD": "",
+                    "RG_FOCUS": "",
+                    "RG_NO_CLEAN_REFRESH": "false",
+                    "RG_ALLOW_EXISTING_REVIEW": allow_existing,
+                    "RG_APP_KEY": "",
+                    "RG_API_KEY": "",
+                    "RG_API_KEY_ENV": "",
+                }
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+                kv: dict[str, str] = {}
+                for line in out_file.read_text(encoding="utf-8").splitlines():
+                    k, v = line.split("=", 1)
+                    kv[k] = v
+                return res.returncode, kv
+
+        review_exists_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "REVIEW_EXISTS"})
+        head_moved_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "HEAD_MOVED"})
+
+        rc, kv = run_action("true", 2, review_exists_json)
+        self.assertEqual(rc, 0)
+        self.assertEqual(kv["exit-code"], "2")
+        self.assertEqual(kv["ok"], "false")
+        self.assertEqual(kv["refusal-code"], "REVIEW_EXISTS")
+
+        rc, kv = run_action("false", 2, review_exists_json)
+        self.assertEqual(rc, 2)
+        self.assertEqual(kv["refusal-code"], "REVIEW_EXISTS")
+
+        rc, kv = run_action("true", 2, head_moved_json)
+        self.assertEqual(rc, 2)
+        self.assertEqual(kv["refusal-code"], "HEAD_MOVED")
+
+        rc, kv = run_action("true", 1, review_exists_json)
+        self.assertEqual(rc, 1)
+        self.assertEqual(kv["exit-code"], "1")
 
     @unittest.skipIf(os.name == "nt", "runs bash validation script")
     def test_validate_step_accepts_good_and_rejects_bad_inputs(self) -> None:
@@ -210,6 +359,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
             "RG_SINCE_HEAD": "",
             "RG_FOCUS": "check boundaries",
             "RG_NO_CLEAN_REFRESH": "false",
+            "RG_ALLOW_EXISTING_REVIEW": "false",
             "RG_API_KEY_ENV": "OPENAI_API_KEY",
             "RG_RUNNER_OS": "Linux",
             "RG_RUNNER_ARCH": "X64",
@@ -236,6 +386,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
                 ("expected-head-short", {"RG_EXPECTED_HEAD": "deadbeef"}),
                 ("focus-too-long", {"RG_FOCUS": "x" * 2001}),
                 ("no-clean-refresh-bad", {"RG_NO_CLEAN_REFRESH": "yes"}),
+                ("allow-existing-bad", {"RG_ALLOW_EXISTING_REVIEW": "yes"}),
                 ("reserved-env-ld", {"RG_API_KEY_ENV": "LD_PRELOAD"}),
                 ("reserved-env-path", {"RG_API_KEY_ENV": "PATH"}),
                 ("reserved-env-gh", {"RG_API_KEY_ENV": "GITHUB_ENV"}),

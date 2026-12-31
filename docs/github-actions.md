@@ -71,6 +71,7 @@ M2.2).
 | `since-head` | no | `""` | Optional prior reviewed 40-character hex head SHA. |
 | `focus` | no | `""` | Optional narrow focus note (at most 2,000 bytes). |
 | `no-clean-refresh` | no | `"false"` | `"true"` disables zero-LLM clean-refresh approval. |
+| `allow-existing-review` | no | `"false"` | Opt-in idempotency for same-head relays: when `"true"` and `review-guard` exits `2` with `ok: false` and `refusal_code: "REVIEW_EXISTS"`, the step exits `0` while keeping `exit-code=2`, `ok=false`, and `refusal-code=REVIEW_EXISTS` in outputs. Every other refusal or exit `1` still fails. |
 | `reviewer-api-key-env` | no | `""` | Env var name matching `api_key_env` in config (default `REVIEWER_API_KEY`). |
 
 Secrets (passed via `secrets:` to `reusable-review.yml` or masked `with:` inputs
@@ -90,7 +91,11 @@ to `action.yml`):
 | `verdict` | Verdict decision (`APPROVE`, `REQUEST_CHANGES`, `REVIEW_INCOMPLETE`) when present. |
 
 The action preserves the exact exit code returned by `review-guard review`
-(`0` success, `1` unexpected error, `2` structured refusal or invalid input).
+(`0` success, `1` unexpected error, `2` structured refusal or invalid input),
+except when `allow-existing-review` is enabled and `review-guard` returned
+`REVIEW_EXISTS` (exit `2`, `ok: false`, `refusal_code: "REVIEW_EXISTS"`), in
+which case the action step exits `0` while still exposing `exit-code=2`,
+`ok=false`, and `refusal-code=REVIEW_EXISTS`.
 
 ## Supported runner platforms
 

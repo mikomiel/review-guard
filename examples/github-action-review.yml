@@ -39,6 +39,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           EVENT_PRS: ${{ toJson(github.event.workflow_run.pull_requests) }}
         run: |
           set -euo pipefail
@@ -54,9 +56,20 @@ jobs:
           from_event=1
           if [[ -z "$prs" ]]; then
             from_event=0
-            prs=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" | jq -r --arg repo "$REPO" --arg head "$HEAD_SHA" '
+            if [[ -z "${HEAD_REPO:-}" || -z "${HEAD_BRANCH:-}" ]]; then
+              exit 0
+            fi
+            prs=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" | jq -r \
+              --arg repo "$REPO" \
+              --arg head "$HEAD_SHA" \
+              --arg head_repo "$HEAD_REPO" \
+              --arg head_branch "$HEAD_BRANCH" '
               (map(select(
-                .state == "open" and .base.repo.full_name == $repo and .head.sha == $head
+                .state == "open"
+                and .base.repo.full_name == $repo
+                and .head.sha == $head
+                and .head.repo.full_name == $head_repo
+                and .head.ref == $head_branch
               ) | .number) | unique) | .[]
             ')
           fi
@@ -70,8 +83,17 @@ jobs:
           fi
           pr=$(printf '%s\n' "$prs" | awk 'NF { print; exit }')
           if (( from_event == 1 )); then
-            valid=$(gh api "repos/${REPO}/pulls/${pr}" | jq -r --arg repo "$REPO" --arg head "$HEAD_SHA" '
-              if .state == "open" and .base.repo.full_name == $repo and .head.sha == $head then "yes" else "no" end
+            valid=$(gh api "repos/${REPO}/pulls/${pr}" | jq -r \
+              --arg repo "$REPO" \
+              --arg head "$HEAD_SHA" \
+              --arg head_repo "${HEAD_REPO:-}" \
+              --arg head_branch "${HEAD_BRANCH:-}" '
+              if .state == "open"
+                and .base.repo.full_name == $repo
+                and .head.sha == $head
+                and ($head_repo == "" or .head.repo.full_name == $head_repo)
+                and ($head_branch == "" or .head.ref == $head_branch)
+              then "yes" else "no" end
             ')
             if [[ "$valid" != "yes" ]]; then
               exit 0
@@ -93,6 +115,7 @@ jobs:
       pull-request: ${{ needs.target.outputs.pr }}
       expected-head: ${{ needs.target.outputs.head }}
       post: "review"
+      allow-existing-review: true
       reviewer-api-key-env: "OPENAI_API_KEY"
     secrets:
       github-app-private-key: ${{ secrets.REVIEW_GUARD_APP_KEY }}

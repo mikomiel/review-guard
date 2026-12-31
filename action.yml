@@ -45,6 +45,10 @@ inputs:
     description: Set to "true" to disable the zero-LLM clean-refresh approval shortcut.
     required: false
     default: "false"
+  allow-existing-review:
+    description: Set to "true" to exit 0 (keeping exit-code=2 and refusal-code=REVIEW_EXISTS outputs) when the exact head already has a review.
+    required: false
+    default: "false"
   github-app-private-key:
     description: Optional GitHub App PEM private key passed via masked GITHUB_APP_PRIVATE_KEY env var.
     required: false
@@ -93,6 +97,7 @@ runs:
         RG_SINCE_HEAD: ${{ inputs.since-head }}
         RG_FOCUS: ${{ inputs.focus }}
         RG_NO_CLEAN_REFRESH: ${{ inputs.no-clean-refresh }}
+        RG_ALLOW_EXISTING_REVIEW: ${{ inputs.allow-existing-review }}
         RG_API_KEY_ENV: ${{ inputs.reviewer-api-key-env }}
         RG_RUNNER_OS: ${{ runner.os }}
         RG_RUNNER_ARCH: ${{ runner.arch }}
@@ -141,6 +146,10 @@ runs:
         case "$RG_NO_CLEAN_REFRESH" in
           true|false) ;;
           *) fail "no-clean-refresh must be true or false" ;;
+        esac
+        case "$RG_ALLOW_EXISTING_REVIEW" in
+          true|false) ;;
+          *) fail "allow-existing-review must be true or false" ;;
         esac
         if [[ -n "$RG_API_KEY_ENV" ]]; then
           if [[ ! "$RG_API_KEY_ENV" =~ ^[A-Z][A-Z0-9_]{0,127}$ ]]; then
@@ -258,6 +267,7 @@ runs:
         RG_SINCE_HEAD: ${{ inputs.since-head }}
         RG_FOCUS: ${{ inputs.focus }}
         RG_NO_CLEAN_REFRESH: ${{ inputs.no-clean-refresh }}
+        RG_ALLOW_EXISTING_REVIEW: ${{ inputs.allow-existing-review }}
         RG_APP_KEY: ${{ inputs.github-app-private-key }}
         RG_API_KEY: ${{ inputs.reviewer-api-key }}
         RG_API_KEY_ENV: ${{ inputs.reviewer-api-key-env }}
@@ -301,9 +311,9 @@ runs:
 
         py="python3"
         command -v python3 >/dev/null 2>&1 || py="python"
-        "$py" -I - "$out_file" "$rc" "$GITHUB_OUTPUT" <<'PY'
+        suppress=$("$py" -I - "$out_file" "$rc" "$GITHUB_OUTPUT" "$RG_ALLOW_EXISTING_REVIEW" <<'PY'
         import json, sys
-        out_path, rc_str, gh_out = sys.argv[1:4]
+        out_path, rc_str, gh_out, allow_existing = sys.argv[1:5]
         raw = open(out_path, "r", encoding="utf-8", errors="replace").read().strip()
         ok = "false"
         refusal = ""
@@ -328,7 +338,15 @@ runs:
             write_kv(f, "refusal-code", refusal)
             write_kv(f, "verdict", verdict)
             write_kv(f, "result", raw)
+        if allow_existing == "true" and rc_str == "2" and ok == "false" and refusal == "REVIEW_EXISTS":
+            print("true")
+        else:
+            print("false")
         PY
+        )
 
         cat "$out_file"
+        if [[ "$suppress" == "true" ]]; then
+          exit 0
+        fi
         exit "$rc"
