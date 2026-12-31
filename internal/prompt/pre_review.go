@@ -5,11 +5,12 @@ import (
 	"strings"
 )
 
-// PreReviewPromptOptions configures BuildPreReviewPrompt. All fields except
-// Profile, UnbornHead, and HasRepositoryDir are untrusted text.
+// PreReviewPromptOptions configures BuildPreReviewPrompt. The values of the
+// change are untrusted and go into fences.
 type PreReviewPromptOptions struct {
 	// Profile supplies the changeable texts; the zero value is the default.
 	Profile Profile
+	Addons  []Addon // the matching addons of Profile
 
 	BaseRef    string // empty compares with the head commit
 	HeadSHA    string
@@ -22,7 +23,8 @@ type PreReviewPromptOptions struct {
 	Focus          string
 
 	// HasRepositoryDir tells the reviewer that it can read the files in
-	// RepositoryDir (default "repository").
+	// RepositoryDir (default "repository"). That name is outside the fences, so
+	// it must be a fixed name of the caller, never a name from the repository.
 	HasRepositoryDir bool
 	RepositoryDir    string
 }
@@ -84,6 +86,6 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 		b.WriteString("\n\n")
 	}
 
-	writeRules(&b, profile, profile.Phases.PreReview)
+	writeRules(&b, profile, profile.Phases.PreReview, opts.Addons)
 	return b.String(), nil
 }
