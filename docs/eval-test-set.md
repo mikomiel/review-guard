@@ -105,8 +105,9 @@ and report the score with and without it.
 - `final.json`: newer changes. Do not read it while you change a prompt. Use it once for
   each decision, and write down the date and the question. After you change something
   because of its result, it is a tuning set, and you need new cases.
-- Put cases with the same repair or the same chain of pull requests in the same file, and
-  count them as one.
+- Keep one case of each repair and of each chain of pull requests, and choose it before
+  the first run. `eval compare` counts each case as independent, so related cases make the
+  interval too narrow. Use the other ones only for tuning.
 
 Before the first paid run, save the output of `eval` without `--accept-cost`: it holds
 the digests of the corpus, the prompts and the configuration. Add the question, the
@@ -138,8 +139,9 @@ times these differences, so read them as a guide. More cases help more than more
 
 ## 7. Run and decide
 
-1. Run 5 cases of different size first. Multiply their calls and tokens by
-   cases x settings x runs, and set `--max-calls` to about 1.5 times that number.
+1. Run 5 cases of different size first. Multiply their average calls and tokens for one
+   review by cases x settings x runs. `--max-calls` limits one `eval` run, so set it to
+   about 1.5 times the calls of one setting.
 2. Start both settings at the same time, one process for each. A provider can change a
    model behind the same name.
 3. Compare them with [`eval compare`](evals.md#compare-two-reports).
