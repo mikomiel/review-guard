@@ -418,3 +418,38 @@ func TestPollerMergeConflictsAndBaseChange(t *testing.T) {
 		t.Fatalf("retries = %+v, want empty", p.retries)
 	}
 }
+
+func TestPollerSkipLabels(t *testing.T) {
+	t.Parallel()
+	cfg := baseTriggers()
+	cfg.SkipLabels = []string{"pr-guard:hold"}
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	src := &fakeSource{prs: []github.PolledPullRequest{
+		{Repository: "example-org/example-repo", Number: 1, State: "OPEN", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 2, State: "OPEN", BaseSHA: base, HeadSHA: head, Labels: []string{"pr-guard:hold"}, OwnReviewState: "APPROVED"},
+	}}
+	var reviewCalls, refreshCalls int
+	p, err := NewPoller(Options{
+		Triggers: cfg, Source: src,
+		ReviewPR: func(context.Context, github.PolledPullRequest) (*contract.ReviewResult, error) {
+			reviewCalls++
+			return nil, nil
+		},
+		RefreshPR: func(context.Context, github.PolledPullRequest) (*contract.ReviewResult, error) {
+			refreshCalls++
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+	rep, err := p.PollOnce(context.Background())
+	if err != nil || len(rep.Decisions) != 2 || reviewCalls != 0 || refreshCalls != 0 {
+		t.Fatalf("rep=%+v err=%v rev=%d ref=%d", rep, err, reviewCalls, refreshCalls)
+	}
+	for i, d := range rep.Decisions {
+		if d.Action != ActionSkipped || !strings.Contains(d.Reason, "pr-guard:hold") {
+			t.Fatalf("decision[%d] = %+v, want skipped for pr-guard:hold", i, d)
+		}
+	}
+}

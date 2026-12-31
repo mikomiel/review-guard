@@ -243,6 +243,11 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 		base.Reason = "pull request mergeability unknown"
 		return base
 	}
+	if skip := p.matchingSkipLabel(pr.Labels); skip != "" {
+		base.Action = ActionSkipped
+		base.Reason = fmt.Sprintf("skip label %q present", skip)
+		return base
+	}
 
 	alreadyReviewedHead := pr.OwnReviewState != "" && matchesOwnReviewChange(pr.OwnReviewBody, pr.BaseSHA, pr.HeadSHA, p.legacyPrefixes)
 
@@ -433,6 +438,15 @@ func matchesOwnReviewChange(body, baseSHA, headSHA string, legacyPrefixes []stri
 		}
 	}
 	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
+}
+
+func (p *Poller) matchingSkipLabel(labels []string) string {
+	for _, lbl := range labels {
+		if slices.Contains(p.cfg.SkipLabels, lbl) {
+			return lbl
+		}
+	}
+	return ""
 }
 
 func (p *Poller) isAuthorizedRequester(actor string) bool {
