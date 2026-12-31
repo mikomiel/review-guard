@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -128,7 +129,7 @@ func TestEvalLoopback(t *testing.T) {
 		t.Errorf("output file: %v, %v", info, err)
 	}
 	if plan.ConfigSHA256 == "" || plan.ConfigSHA256 != report.ConfigSHA256 || plan.CorpusSHA256 != report.CorpusSHA256 ||
-		plan.Prompt == nil || *plan.Prompt != *report.Prompt || report.Reviewers[0].MaxTurns != 4 {
+		plan.Prompt == nil || !reflect.DeepEqual(plan.Prompt, report.Prompt) || report.Reviewers[0].MaxTurns != 4 {
 		t.Errorf("plan = %+v, report = %+v", plan, report)
 	}
 
