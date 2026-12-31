@@ -708,12 +708,9 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status})
 			return
 		case "labeled", "synchronize", "reopened", "ready_for_review":
-			if (&LivePRState{Mergeable: p.PullRequest.Mergeable, MergeableState: p.PullRequest.MergeableState}).HasMergeConflict() {
+			conflict := (&LivePRState{Mergeable: p.PullRequest.Mergeable, MergeableState: p.PullRequest.MergeableState}).HasMergeConflict()
+			if conflict {
 				s.cancelAllForPR(key, errPRMergeConflict)
-				s.recordDelivery(deliveryID)
-				s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
-				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
-				return
 			}
 			switch p.Action {
 			case "reopened":
@@ -721,7 +718,15 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			case "ready_for_review":
 				s.setPRLifecycleAndCancelStale(key, false, false, false, baseSHA, headSHA, errPRHeadMoved)
 			default:
-				s.cancelStaleRefForPR(key, baseSHA, headSHA, errPRHeadMoved)
+				if !conflict {
+					s.cancelStaleRefForPR(key, baseSHA, headSHA, errPRHeadMoved)
+				}
+			}
+			if conflict {
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
+				return
 			}
 		}
 	}
