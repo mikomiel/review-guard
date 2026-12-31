@@ -726,4 +726,45 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 	if err := rBothOK.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""); err != nil {
 		t.Fatalf("allowed protected stage1+stage2 failed: %v", err)
 	}
+
+	// Unconfined CLI reviewers in fork_allowed_reviewers are refused fail-closed,
+	// while bwrap-confined CLI reviewers are permitted.
+	cliCfg := baseTestConfig()
+	cliCfg.Reviewers["cli_unconfined"] = config.ReviewerConfig{Kind: "pi", Sandbox: "none"}
+	cliCfg.Reviewers["cli_bwrap"] = config.ReviewerConfig{Kind: "pi", Sandbox: "bwrap"}
+	cliCfg.Routing.TierOrdinaryChain = []string{"cli_unconfined", "cli_bwrap"}
+	cliCfg.Policy.ForkAllowedReviewers = []string{"cli_unconfined"}
+	rUnconfined, _ := NewRouter(cliCfg, func(string) (reviewer.Reviewer, error) {
+		t.Fatal("unconfined CLI reviewer must never run for fork PRs")
+		return nil, nil
+	})
+	assertRefusal(t, rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+	_, err = rUnconfined.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true})
+	assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+	// Non-fork PRs still accept unconfined CLI reviewers.
+	if err := rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, false, "cli_unconfined"); err != nil {
+		t.Fatalf("non-fork should allow unconfined CLI: %v", err)
+	}
+
+	cliCfg.Policy.ForkAllowedReviewers = []string{"cli_unconfined", "cli_bwrap"}
+	var called []string
+	rMixed, _ := NewRouter(cliCfg, func(name string) (reviewer.Reviewer, error) {
+		called = append(called, name)
+		return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {
+			return approveVerdict("m-bwrap", 5), nil
+		}), nil
+	})
+	if err := rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, ""); err != nil {
+		t.Fatalf("mixed chain with bwrap should pass ValidateForkRoute: %v", err)
+	}
+	res, err := rMixed.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true})
+	if err != nil {
+		t.Fatalf("mixed chain fork Run: %v", err)
+	}
+	if res.ReviewerUsed != "cli_bwrap" || !slices.Equal(called, []string{"cli_bwrap"}) {
+		t.Fatalf("fork Run used %q (called=%v), want [cli_bwrap]", res.ReviewerUsed, called)
+	}
+	assertRefusal(t, rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, "cli_unconfined"), contract.RefusalForkReviewerRefused)
+	_, err = rMixed.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true, OverrideReviewer: "cli_unconfined"})
+	assertRefusal(t, err, contract.RefusalForkReviewerRefused)
 }
