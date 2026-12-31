@@ -244,9 +244,12 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		t = time.Now()
 		resume := false
 		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
-			if attempt, err = e.openReceipt(req, receiptID); err == nil {
+			if attempt, err = e.openReceipt(receiptID); err == nil {
 				defer attempt.Close()
 				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
+				if err == nil && result.Posted == nil {
+					err = e.probeStreak(req, receiptID)
+				}
 			}
 		}
 		status, code = stepStatus(err)

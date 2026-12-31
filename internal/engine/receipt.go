@@ -64,27 +64,25 @@ func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.Pull
 	}, nil
 }
 
-// openReceipt locks the receipt of this review and proves that the streak is
-// readable, both before any paid call.
-func (e *Engine) openReceipt(req RunRequest, id receipt.Identity) (*receipt.Attempt, error) {
+// openReceipt locks the receipt of this review.
+func (e *Engine) openReceipt(id receipt.Identity) (*receipt.Attempt, error) {
 	attempt, err := receipt.Acquire(e.stateDir, id)
 	if errors.Is(err, receipt.ErrBusy) {
 		return nil, contract.WrapRefusal(contract.RefusalReceiptBusy, "another run of this exact review is in progress; wait for it and run again", err)
 	}
-	if err != nil {
-		return nil, err
+	return attempt, err
+}
+
+// probeStreak proves that the streak is readable before a paid call or a post.
+func (e *Engine) probeStreak(req RunRequest, id receipt.Identity) error {
+	if !e.usesStopRule(req) {
+		return nil
 	}
-	if e.usesStopRule(req) {
-		probe := stoprule.Input{
-			Lane: e.lane(req, id.Reviewer), Head: id.Head, FindingsStatus: receipt.FindingsUnavailable,
-			Verdict: &contract.Verdict{Verdict: contract.VerdictIncomplete},
-		}
-		if _, err := stoprule.Decide(e.stopRule, e.stateDir, probe); err != nil {
-			attempt.Close()
-			return nil, err
-		}
-	}
-	return attempt, nil
+	_, err := stoprule.Decide(e.stopRule, e.stateDir, stoprule.Input{
+		Lane: e.lane(req, id.Reviewer), Head: id.Head, FindingsStatus: receipt.FindingsUnavailable,
+		Verdict: &contract.Verdict{Verdict: contract.VerdictIncomplete},
+	})
+	return err
 }
 
 // recoverReceipt dispatches on the stored state. It returns true when result now
@@ -99,7 +97,10 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 	blocked := func(why string) error {
 		return contract.NewRefusal(contract.RefusalReceiptBlocked, fmt.Sprintf("%s; inspect %s in state.dir, and remove it to permit a new review", why, id.FileName()))
 	}
-	var posted *contract.PostedReview
+	recovered := func(posted *contract.PostedReview) {
+		*result = *s.Receipt.Result
+		result.Repository, result.Posted = req.Repository, posted
+	}
 	switch s.State {
 	case receipt.StatePublicationUncertain:
 		p, found, err := e.findPostedForChange(ctx, req.Post, req.Repository, req.PullRequest, id.Reviewer, id.Base, id.Head, reviewBody(id.Base, id.Head, s.Receipt.Result))
@@ -119,13 +120,15 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 			// Another run posted this review; the stored one is not on the forge.
 			return false, reviewExists(id.Head, id.Reviewer)
 		}
+		// Before the local writes, so that a failure of them still shows the post.
+		recovered(p)
 		if err := e.commitStreak(req, id.Reviewer, id.Head, s.Receipt.Result.Verdict); err != nil {
 			return false, err
 		}
 		if err := attempt.ReconcilePosted(p); err != nil {
 			return false, err
 		}
-		posted = p
+		return true, nil
 	default:
 		if duplicate {
 			return false, reviewExists(id.Head, id.Reviewer)
@@ -141,8 +144,7 @@ func (e *Engine) recoverReceipt(ctx context.Context, req RunRequest, id receipt.
 			return false, blocked(fmt.Sprintf("the review was interrupted in attempt %d", s.Receipt.Attempts))
 		}
 	}
-	*result = *s.Receipt.Result
-	result.Repository, result.Posted = req.Repository, posted
+	recovered(nil)
 	return true, nil
 }
 

@@ -90,7 +90,7 @@ func churn(t *testing.T, root string) {
 		return errors.Join(inner, err)
 	}
 	read := func() error {
-		data, _, err := privfile.Peek(dir, key, 1024)
+		data, _, _, err := privfile.Peek(dir, key, 1024)
 		if err == nil && data != nil && len(data) < len("0/0/0") {
 			err = fmt.Errorf("reader sees %q", data)
 		}

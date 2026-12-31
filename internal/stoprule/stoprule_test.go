@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/receipt"
@@ -81,6 +82,25 @@ func rejectedTimes(t *testing.T, n int) string {
 		}
 	}
 	return dir
+}
+
+// The file is still there, as on a system that removes nothing or while another
+// run has the lock.
+func TestOldStreakCountsNothing(t *testing.T) {
+	dir := rejectedTimes(t, 3)
+	names, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	must(t, err)
+	old := time.Now().Add(-receipt.Retention - time.Hour)
+	for _, name := range names {
+		must(t, os.Chtimes(name, old, old))
+	}
+	d := decideAndCommit(t, dir, rejection(4))
+	if d.Verdict.Verdict != contract.VerdictRequestChanges || len(d.Demoted) != 0 {
+		t.Fatalf("an old streak demoted %d findings", len(d.Demoted))
+	}
+	if got := storedHeads(t, dir); got != 1 {
+		t.Fatalf("stored heads = %d, want 1", got)
+	}
 }
 
 func storedHeads(t *testing.T, dir string) int {

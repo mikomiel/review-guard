@@ -193,7 +193,7 @@ func ReadStatus(dir string, id Identity) (Status, error) {
 	if err := id.validate(); err != nil {
 		return Status{}, err
 	}
-	data, held, err := privfile.Peek(dir, id.key(), MaxBytes)
+	data, _, held, err := privfile.Peek(dir, id.key(), MaxBytes)
 	if err != nil {
 		return Status{}, err
 	}

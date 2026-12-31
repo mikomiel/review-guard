@@ -855,8 +855,11 @@ func TestStreakFailureAfterPostIsSettledLater(t *testing.T) {
 	}
 	h.wantState(receipt.StatePublicationUncertain)
 
-	_, err, _ = h.run()
+	res, err, _ = h.run()
 	assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+	if res.OK || res.Posted == nil || res.Verdict == nil {
+		t.Fatalf("second result = %+v, want a refusal with the posted review", res)
+	}
 	if err := os.WriteFile(streakFile, good, 0o600); err != nil {
 		t.Fatal(err)
 	}

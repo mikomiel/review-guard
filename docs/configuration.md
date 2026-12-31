@@ -227,7 +227,8 @@ not posted twice. A receipt holds the review result, findings included.
   demotes later, never earlier.
 - On Windows and other non-Unix systems the lock covers one process only. Do not
   share a state directory between processes there. Nothing is removed there,
-  because a run cannot see the lock of another process.
+  because a run cannot see the lock of another process. A streak that is older
+  than 30 days counts as empty on every system, also while its file still exists.
 
 ## `[stop_rule]`
 

@@ -91,6 +91,8 @@ type Doc struct {
 	key  string
 	max  int
 	last []byte // content last read or written; nil when absent
+	// written is the time of the last write before Open.
+	written time.Time
 }
 
 // Open creates dir when needed, takes the exclusive lock of key, and reads the
@@ -111,7 +113,7 @@ func Open(dir, key string, maxBytes int, wait time.Duration) (*Doc, error) {
 		time.Sleep(lockRetryInterval)
 	}
 	if err == nil {
-		doc.last, err = d.read(key+".json", maxBytes)
+		doc.last, doc.written, err = d.read(key+".json", maxBytes)
 	}
 	if err != nil {
 		doc.Close()
@@ -120,15 +122,16 @@ func Open(dir, key string, maxBytes int, wait time.Duration) (*Doc, error) {
 	return doc, nil
 }
 
-// Peek reads a document without creating any file. held reports whether a live
-// handle has the exclusive lock. data is nil when the document is absent.
-func Peek(dir, key string, maxBytes int) (data []byte, held bool, err error) {
+// Peek reads a document without creating any file. written is the time of its
+// last write. held reports whether a live handle has the exclusive lock. data is
+// nil when the document is absent.
+func Peek(dir, key string, maxBytes int) (data []byte, written time.Time, held bool, err error) {
 	d, err := openDir(dir, false)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
+		return nil, time.Time{}, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
 	defer d.close()
 
@@ -140,11 +143,11 @@ func Peek(dir, key string, maxBytes int) (data []byte, held bool, err error) {
 		held = errors.Is(lockErr, ErrBusy)
 		absent := errors.Is(lockErr, fs.ErrNotExist)
 		if lockErr != nil && !held && !absent {
-			return nil, false, lockErr
+			return nil, time.Time{}, false, lockErr
 		}
 		// The shared lock stays held during the read, so that a free lock and
 		// the content belong to the same moment.
-		data, err = d.read(key+".json", maxBytes)
+		data, written, err = d.read(key+".json", maxBytes)
 		if lock != nil {
 			lock.release()
 		}
@@ -152,7 +155,7 @@ func Peek(dir, key string, maxBytes int) (data []byte, held bool, err error) {
 			break
 		}
 	}
-	return data, held, err
+	return data, written, held, err
 }
 
 // Data returns a copy of the current content, or nil when it is absent.
@@ -161,6 +164,10 @@ func (d *Doc) Data() []byte {
 	defer d.mu.Unlock()
 	return bytes.Clone(d.last)
 }
+
+// Written returns the time of the last write before Open, or the zero time when
+// the document was absent.
+func (d *Doc) Written() time.Time { return d.written }
 
 // Write atomically replaces the document. It fails when the handle is closed,
 // when its lock file or directory was replaced, or when the stored content is
@@ -197,7 +204,7 @@ func (d *Doc) verifyUnchanged() error {
 	if err := d.lock.verify(); err != nil {
 		return errors.Join(Conflict("handle lock was replaced"), err)
 	}
-	cur, err := d.dir.read(d.key+".json", d.max)
+	cur, _, err := d.dir.read(d.key+".json", d.max)
 	if err != nil {
 		return err
 	}
@@ -269,7 +276,7 @@ func (d *directory) prune(key string, maxBytes int, cutoff time.Time, keep func(
 		return err
 	}
 	defer lock.release()
-	data, err := d.read(key+".json", maxBytes)
+	data, _, err := d.read(key+".json", maxBytes)
 	if err != nil {
 		return err
 	}
@@ -418,23 +425,27 @@ func (d *directory) open(name string, flag int) (*os.File, error) {
 	return nil, unsafeErr("state file changed while it was opened", nil)
 }
 
-func (d *directory) read(name string, maxBytes int) ([]byte, error) {
+func (d *directory) read(name string, maxBytes int) ([]byte, time.Time, error) {
 	f, err := d.open(name, os.O_RDONLY)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, time.Time{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, unsafeErr("inspect open state file", err)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
 	if err != nil {
-		return nil, errors.Join(Invalid("read stored document"), err)
+		return nil, time.Time{}, errors.Join(Invalid("read stored document"), err)
 	}
 	if len(data) > maxBytes {
-		return nil, Invalid(fmt.Sprintf("stored document exceeds %d bytes", maxBytes))
+		return nil, time.Time{}, Invalid(fmt.Sprintf("stored document exceeds %d bytes", maxBytes))
 	}
-	return data, nil
+	return data, info.ModTime(), nil
 }
 
 // write runs only under the exclusive lock, so the temporary name is fixed and
