@@ -13,8 +13,11 @@ pull request reviews in CI without granting merge authority.
 - **Safe triggers only:** run `review-guard` from a `workflow_run` job triggered
   by a zero-permission `pull_request` relay workflow (see
   [`examples/github-action-review.yml`](../examples/github-action-review.yml)).
-  **Never** use `pull_request_target` to check out untrusted fork code under
-  App or LLM secrets.
+  When `workflow_run.pull_requests` is empty (such as some fork PR relays), the
+  example skips cleanly rather than guessing from commit history; operators
+  reviewing forks should use `review-guard poll` or pass a verified originating
+  PR number via a trusted relay artifact. **Never** use `pull_request_target`
+  to check out untrusted fork code under App or LLM secrets.
 - **Trusted config checkout:** `.github/workflows/reusable-review.yml` checks
   out only the caller repository's default branch to read `config`. Pull request
   code is never checked out into the runner workspace; `review-guard` downloads

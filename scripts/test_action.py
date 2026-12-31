@@ -93,6 +93,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertNotIn("pull_request_review", target_if)
         find_step = next(s for s in example["jobs"]["target"]["steps"] if s.get("id") == "find")
         self.assertNotIn("[0].number", find_step["run"])
+        self.assertNotIn("/commits/", find_step["run"])
 
     @unittest.skipIf(os.name == "nt" or shutil.which("jq") is None, "runs bash + jq resolver script")
     def test_example_pr_resolver(self) -> None:
@@ -162,78 +163,14 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, f"pr=42\nhead={head}\n")
 
-        # (a2) Empty/null EVENT_PRS with single matching open fork PR resolves cleanly.
-        rc, out, err = run_resolver(
-            None,
-            {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 7,
-                        "state": "open",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                ],
-                f"repos/{repo}/pulls/7": {
-                    "number": 7,
-                    "state": "open",
-                    "base": {"repo": {"full_name": repo}},
-                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                },
-            },
-        )
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out, f"pr=7\nhead={head}\n")
+        # (a2) Empty and null EVENT_PRS skip cleanly with zero gh calls.
+        for empty_prs in ([], None):
+            with self.subTest(empty_prs=empty_prs):
+                rc, out, err = run_resolver(empty_prs, {})
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(out, "")
 
-        # (a3) Single closed fork PR matching head coordinates skips cleanly (exit 0, empty output).
-        rc, out, err = run_resolver(
-            [],
-            {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 8,
-                        "state": "closed",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                ],
-                f"repos/{repo}/pulls/8": {
-                    "number": 8,
-                    "state": "closed",
-                    "base": {"repo": {"full_name": repo}},
-                    "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                },
-            },
-        )
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "")
-
-        # (a4) Closed originating PR (base: main) + open PR (base: release) sharing identical
-        # head coordinates -> fails closed (exit 1, empty output).
-        rc, out, err = run_resolver(
-            None,
-            {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 31,
-                        "state": "closed",
-                        "base": {"ref": "main", "repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                    {
-                        "number": 32,
-                        "state": "open",
-                        "base": {"ref": "release", "repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                ]
-            },
-        )
-        self.assertEqual(rc, 1)
-        self.assertEqual(out, "")
-        self.assertIn("ambiguous pull requests sharing head coordinates", err)
-
-        # (b1) EVENT_PRS PR closed/moved on verification -> clean skip (exit 0, empty output).
+        # (b1) EVENT_PRS PR moved on verification -> clean skip (exit 0, empty output).
         rc, out, err = run_resolver(
             [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
             {
@@ -248,80 +185,47 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
 
-        # (b2) Wrong-repo fallback PR -> clean skip (exit 0, empty output).
+        # (b2) EVENT_PRS PR closed on verification -> clean skip (exit 0, empty output).
         rc, out, err = run_resolver(
-            [],
+            [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
             {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 9,
-                        "state": "open",
-                        "base": {"repo": {"full_name": "other-org/other-repo"}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    }
-                ]
-            },
-        )
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "")
-
-        # (b3) Closed originating PR + unrelated open PR on different head branch/repo sharing SHA -> skip.
-        rc, out, err = run_resolver(
-            [],
-            {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 21,
-                        "state": "closed",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                    {
-                        "number": 22,
-                        "state": "open",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": "other-fork/example-repo"}, "ref": "other-branch"},
-                    },
-                ],
-                f"repos/{repo}/pulls/21": {
-                    "number": 21,
+                f"repos/{repo}/pulls/42": {
+                    "number": 42,
                     "state": "closed",
                     "base": {"repo": {"full_name": repo}},
                     "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                },
+                }
             },
         )
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
 
-        # (b4) Missing HEAD_REPO/HEAD_BRANCH on fallback -> clean skip (exit 0, empty output).
-        rc, out, err = run_resolver([], {}, relay_head_repo="", relay_head_branch="")
+        # (b3) EVENT_PRS PR mismatched head repo/branch on verification -> clean skip.
+        rc, out, err = run_resolver(
+            [{"number": 42, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}}],
+            {
+                f"repos/{repo}/pulls/42": {
+                    "number": 42,
+                    "state": "open",
+                    "base": {"repo": {"full_name": repo}},
+                    "head": {"sha": head, "repo": {"full_name": "other-fork/example-repo"}, "ref": "other-branch"},
+                }
+            },
+        )
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
 
-        # (c) Two ambiguous open PRs sharing exact repo/branch/head -> fail closed (exit 1, empty output).
+        # (c) Ambiguous (>1) matching PRs in EVENT_PRS -> fail closed (exit 1, empty output).
         rc, out, err = run_resolver(
-            [],
-            {
-                f"repos/{repo}/commits/{head}/pulls": [
-                    {
-                        "number": 11,
-                        "state": "open",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                    {
-                        "number": 12,
-                        "state": "open",
-                        "base": {"repo": {"full_name": repo}},
-                        "head": {"sha": head, "repo": {"full_name": head_repo}, "ref": head_branch},
-                    },
-                ]
-            },
+            [
+                {"number": 11, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}},
+                {"number": 12, "head": {"sha": head}, "base": {"repo": {"full_name": repo}}},
+            ],
+            {},
         )
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
-        self.assertIn("ambiguous", err)
+        self.assertIn("ambiguous pull requests in workflow_run.pull_requests", err)
 
     @unittest.skipIf(os.name == "nt", "runs bash action run step")
     def test_action_run_step_allow_existing_review(self) -> None:

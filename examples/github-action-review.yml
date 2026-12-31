@@ -53,28 +53,9 @@ jobs:
               (.head.sha == $head) and ((.base.repo.full_name // $repo) == $repo)
             ) | .number) | unique) | .[]
           ')
-          if [[ -z "$prs" ]]; then
-            if [[ -z "${HEAD_REPO:-}" || -z "${HEAD_BRANCH:-}" ]]; then
-              exit 0
-            fi
-            # Check uniqueness across ALL states so a closed originating PR plus
-            # an open PR sharing identical head coordinates fails closed.
-            prs=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" | jq -r \
-              --arg repo "$REPO" \
-              --arg head "$HEAD_SHA" \
-              --arg head_repo "$HEAD_REPO" \
-              --arg head_branch "$HEAD_BRANCH" '
-              (map(select(
-                .base.repo.full_name == $repo
-                and .head.sha == $head
-                and .head.repo.full_name == $head_repo
-                and .head.ref == $head_branch
-              ) | .number) | unique) | .[]
-            ')
-          fi
           count=$(printf '%s\n' "$prs" | awk 'NF { c++ } END { print c+0 }')
           if (( count > 1 )); then
-            printf 'ambiguous pull requests sharing head coordinates for %s\n' "$HEAD_SHA" >&2
+            printf 'ambiguous pull requests in workflow_run.pull_requests for %s\n' "$HEAD_SHA" >&2
             exit 1
           fi
           if (( count == 0 )); then
