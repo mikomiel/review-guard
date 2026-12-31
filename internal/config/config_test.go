@@ -831,3 +831,98 @@ poll_interval_seconds = 120
 		t.Fatalf("unexpected trigger caps/interval: %+v", cfg.Triggers)
 	}
 }
+
+func TestReviewerSandboxValidation(t *testing.T) {
+	t.Parallel()
+
+	base := `
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = "GITHUB_APP_PRIVATE_KEY"
+
+[routing]
+default_reviewer = "r"
+`
+	cases := []struct {
+		name      string
+		reviewer  string
+		wantError bool
+	}{
+		{
+			name:     "pi with bwrap valid",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"bwrap\"\n",
+		},
+		{
+			name:     "pi with none valid",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"none\"\n",
+		},
+		{
+			name:      "direct rejects bwrap",
+			reviewer:  "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\nsandbox = \"bwrap\"\n",
+			wantError: true,
+		},
+		{
+			name:      "direct rejects none",
+			reviewer:  "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\nsandbox = \"none\"\n",
+			wantError: true,
+		},
+		{
+			name:      "invalid sandbox value rejected",
+			reviewer:  "[reviewers.r]\nkind = \"pi\"\nsandbox = \"docker\"\n",
+			wantError: true,
+		},
+		{
+			name:      "fork_allowed_reviewers rejects unconfined cli",
+			reviewer:  "[reviewers.r]\nkind = \"pi\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+			wantError: true,
+		},
+		{
+			name:      "fork_allowed_reviewers rejects sandbox none cli",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nsandbox = \"none\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+			wantError: true,
+		},
+		{
+			name:     "fork_allowed_reviewers accepts bwrap cli",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"bwrap\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+		},
+		{
+			name:     "fork_allowed_reviewers accepts direct reviewer",
+			reviewer: "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\n\n[policy]\nfork_allowed_reviewers = [\"r\"]\n",
+		},
+		{
+			name:     "cli max_turns zero accepted",
+			reviewer: "[reviewers.r]\nkind = \"claude\"\nmax_turns = 0\n",
+		},
+		{
+			name:     "cli max_turns upper bound accepted",
+			reviewer: "[reviewers.r]\nkind = \"claude\"\nmax_turns = 100\n",
+		},
+		{
+			name:      "cli negative max_turns rejected",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nmax_turns = -1\n",
+			wantError: true,
+		},
+		{
+			name:      "cli max_turns above cap rejected",
+			reviewer:  "[reviewers.r]\nkind = \"claude\"\nmax_turns = 101\n",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(base + "\n" + tc.reviewer))
+			if tc.wantError {
+				assertRefusal(t, err, contract.RefusalConfigInvalid)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse unexpected error: %v", err)
+			}
+		})
+	}
+}

@@ -85,6 +85,7 @@ type fakeForge struct {
 	tarballCalls  int
 
 	postReviewErrs   []error
+	postReviewEvent  string
 	postReviewCalls  int
 	lastReviewReq    forge.PostReviewRequest
 	postCommentErrs  []error
@@ -210,9 +211,12 @@ func (f *fakeForge) PostReview(_ context.Context, req forge.PostReviewRequest) (
 	if idx < len(f.postReviewErrs) && f.postReviewErrs[idx] != nil {
 		return nil, f.postReviewErrs[idx]
 	}
-	state := "APPROVED"
-	if req.Event == "REQUEST_CHANGES" {
-		state = "CHANGES_REQUESTED"
+	state := f.postReviewEvent
+	if state == "" {
+		state = "APPROVED"
+		if req.Event == "REQUEST_CHANGES" {
+			state = "CHANGES_REQUESTED"
+		}
 	}
 	return &contract.PostedReview{Kind: "review", ID: "901", URL: "https://example.test/review/901", Event: state}, nil
 }
@@ -599,6 +603,50 @@ func TestEngineCleanRefreshAndFallbacks(t *testing.T) {
 				t.Fatalf("expected CleanRefresh declined with reason: %+v", res.CleanRefresh)
 			}
 		})
+	}
+}
+
+func TestEngineCleanRefreshNonApprovedEventReturnsForgeError(t *testing.T) {
+	t.Parallel()
+
+	standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
+		Base:    testOldBaseSHA,
+		Head:    testOldHeadSHA,
+		Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+	})
+	ff := newFakeForge(t)
+	ff.reviews = []forge.ReviewRecord{{
+		ID:          10,
+		NodeID:      "PRR_10",
+		Author:      testIdentity,
+		State:       "APPROVED",
+		SubmittedAt: "2026-05-01T10:00:00Z",
+		Body:        standingBody,
+	}}
+	ff.postReviewEvent = "COMMENTED"
+
+	rev := &fakeReviewer{result: approveResult()}
+	eng, err := New(Options{
+		Forge:    ff,
+		Reviewer: rev,
+		LockRoot: t.TempDir(),
+		ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+			return contract.CleanRefreshResult{Approved: true, ReviewedBase: testOldBaseSHA, ReviewedHead: testOldHeadSHA}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+	assertRefusal(t, err, contract.RefusalForgeError)
+	if res.OK || res.RefusalCode != contract.RefusalForgeError {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.CleanRefresh == nil || res.CleanRefresh.Approved {
+		t.Fatalf("expected CleanRefresh.Approved == false, got %+v", res.CleanRefresh)
+	}
+	if rev.calls != 0 {
+		t.Fatalf("expected zero LLM calls, got %d", rev.calls)
 	}
 }
 

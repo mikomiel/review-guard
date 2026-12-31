@@ -135,6 +135,7 @@ type ReviewerConfig struct {
 	MaxTurns  int      `toml:"max_turns"`
 	Effort    string   `toml:"effort"`
 	MaxTokens int      `toml:"max_tokens"`
+	Sandbox   string   `toml:"sandbox"`
 	Binary    string   `toml:"binary"`
 	Args      []string `toml:"args"`
 }
@@ -521,8 +522,16 @@ func (r *ReviewerConfig) validate(name string) error {
 	if r.MaxTokens < 0 || r.MaxTokens > maxReviewerTokens {
 		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.max_tokens must be between 0 and %d", prefix, maxReviewerTokens))
 	}
+	switch r.Sandbox {
+	case "", "none", "bwrap":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.sandbox %q must be \"none\" or \"bwrap\"", prefix, r.Sandbox))
+	}
 	switch r.Kind {
 	case "direct":
+		if r.Sandbox != "" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.sandbox is not valid for kind \"direct\"", prefix))
+		}
 		if r.APIFamily != "openai" && r.APIFamily != "anthropic" {
 			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.api_family must be \"openai\" or \"anthropic\"", prefix))
 		}
@@ -546,6 +555,9 @@ func (r *ReviewerConfig) validate(name string) error {
 		}
 		return nil
 	case "pi", "vibe", "claude", "codex", "command":
+		if r.MaxTurns < 0 || r.MaxTurns > maxDirectTurns {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.max_turns must be between 0 and %d", prefix, maxDirectTurns))
+		}
 		if r.Kind == "command" && r.Binary == "" {
 			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.binary is required for kind \"command\"", prefix))
 		}
@@ -707,8 +719,12 @@ func (c *Config) validateRoutingAndPolicyRefs() error {
 	}
 
 	for i, name := range c.Policy.ForkAllowedReviewers {
-		if _, ok := c.Reviewers[name]; !ok {
+		rev, ok := c.Reviewers[name]
+		if !ok {
 			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("policy.fork_allowed_reviewers[%d] references unknown reviewer %q", i, name))
+		}
+		if rev.Kind != "direct" && rev.Sandbox != "bwrap" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("policy.fork_allowed_reviewers[%d] reviewer %q must use kind \"direct\" or sandbox \"bwrap\"", i, name))
 		}
 	}
 	for i, name := range c.Policy.DocsForbidden {

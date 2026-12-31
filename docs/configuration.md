@@ -40,7 +40,7 @@
 | `[forge.github]` | **Implemented (M1)** |
 | `[forge.forgejo]` | Schema validated now; Forgejo adapter **planned for M4** |
 | `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
-| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | Schema validated now; CLI adapters **planned for M2.2** |
+| `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
 | `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
 | `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
@@ -97,14 +97,25 @@ and be unique case-insensitively.
 
 `binary` is rejected for `kind = "direct"`.
 
-### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(planned for M2.2)*
+### `kind = "pi" | "vibe" | "claude" | "codex" | "command"` *(implemented in M2.2)*
 
-Validated statically now; rejected by `review-guard review` (skipped as `REVIEWER_UNAVAILABLE` during fallback chains) until M2.2:
+External CLI adapters run outside `os.Root` with a minimal allowlisted
+environment, read-only tool flags, discarded stderr, bounded output, and Unix
+`Setpgid` process-group reaping (plus optional Linux Bubblewrap confinement
+when `sandbox = "bwrap"`). `policy.fork_allowed_reviewers` enforces
+`kind = "direct"` or `sandbox = "bwrap"`, refusing unconfined CLI reviewers
+fail-closed at config load and routing time.
 
-| Key | Rules |
-| --- | --- |
-| `binary` | Required for `command`; optional for others. Absolute path without `..` or bare binary name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`); no whitespace, NUL, or shell metacharacters. |
-| `args` | Optional string slice; no NUL bytes. |
+| Key | Default | Rules |
+| --- | --- | --- |
+| `binary` | — | Required for `command`; optional for others. Absolute path without `..` or bare binary name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`); no whitespace, NUL, or shell metacharacters. Missing binaries fail closed with `REVIEWER_UNAVAILABLE`. |
+| `args` | `[]` | Optional string slice; no NUL bytes. |
+| `model` | `""` | Optional model identifier forwarded via `--model` (`pi`, `vibe`, `claude`) or `-m` (`codex`). |
+| `effort` | `""` | Optional lowercase token matching `^[a-z0-9_-]{1,32}$`; forwarded via `--thinking` (`pi`) or `--effort` (`claude`). |
+| `api_key_env` | `""` | Optional env var name passed through the minimal allowlisted environment and scrubbed from outputs and error details. |
+| `sandbox` | `""` (`"none"`) | Optional: `""`, `"none"`, or `"bwrap"` (rejected on `kind = "direct"`). `"bwrap"` requires Linux Bubblewrap on `PATH` and fails closed with `REVIEWER_UNAVAILABLE` otherwise. |
+| `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded to `claude`; ignored by other CLI adapters. |
+| `max_tokens` | `0` | Applies to `kind = "direct"` only. |
 
 ## `[routing]`
 
@@ -137,7 +148,7 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 | `idle_timeout_seconds` | `min(120, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if silent past deadline after first progress. |
 | `allow_fork_reviews` | `false` | When `false`, fork PRs fail closed with `FORK_HEAD`. Deleted/unavailable fork source repos also fail closed with `FORK_HEAD`. |
 | `fork_review_repositories` | `[]` | Optional list of allowed `owner/name` repositories for fork PRs (no spaces, control chars, or `..`). When non-empty, unlisted repos fail closed with `FORK_HEAD`. |
-| `fork_allowed_reviewers` | `[]` | Every entry must exist in `[reviewers]`. Even when `allow_fork_reviews = true`, fork PRs fail closed with `FORK_REVIEWER_REFUSED` if this list is empty or leaves no allowed reviewer in the active chain. |
+| `fork_allowed_reviewers` | `[]` | Every entry must exist in `[reviewers]` and use `kind = "direct"` or `sandbox = "bwrap"` (unconfined CLI reviewers fail closed with `CONFIG_INVALID` at config load and `FORK_REVIEWER_REFUSED` at routing time). Even when `allow_fork_reviews = true`, fork PRs fail closed with `FORK_REVIEWER_REFUSED` if this list is empty or leaves no allowed reviewer in the active chain. |
 | `stage1_rejection` | `"final"` | `""`, `"final"`, `"confirm"`, or `"confirm_single_important"`. Controls whether a Stage 1 `REQUEST_CHANGES` verdict short-circuits or escalates to Stage 2 with fenced `stage1-findings`. When pairing a faster Stage 1 model with a stronger Stage 2 model, `"confirm"` is recommended to catch false-positive rejections; `"final"` and single-stage setups remain supported. |
 | `docs_paths` | `[]` | Pure-Go slash-path globs (`*`, `?`, `**`). When all changed paths match and no protected/size/file-count rule triggers, classifies as `tier_docs` (`docs_only`). |
 | `protected_paths` | `[]` | Pure-Go slash-path globs (`*`, `?`, `**`). Any match classifies as `tier_protected` (`protected_path`). |
