@@ -87,6 +87,10 @@ not substitute for the App approval, and a historical green status cannot
 authorize a merge. If `main` moves, update your branch and obtain a fresh
 approval.
 
+After each merge, `merge-guard-advance.yml` updates one approved pull request of
+this repository that is behind `main`, so that its checks run again. It never
+merges.
+
 Only paths explicitly listed in `.github/merge-guard.toml` (`ordinary`) are
 eligible for automatic merge:
 
