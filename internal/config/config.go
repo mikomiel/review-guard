@@ -131,6 +131,7 @@ type ReviewerConfig struct {
 	MaxTurns  int      `toml:"max_turns"`
 	Effort    string   `toml:"effort"`
 	MaxTokens int      `toml:"max_tokens"`
+	Sandbox   string   `toml:"sandbox"`
 	Binary    string   `toml:"binary"`
 	Args      []string `toml:"args"`
 }
@@ -508,8 +509,16 @@ func (r *ReviewerConfig) validate(name string) error {
 	if r.MaxTokens < 0 || r.MaxTokens > maxReviewerTokens {
 		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.max_tokens must be between 0 and %d", prefix, maxReviewerTokens))
 	}
+	switch r.Sandbox {
+	case "", "none", "bwrap":
+	default:
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.sandbox %q must be \"none\" or \"bwrap\"", prefix, r.Sandbox))
+	}
 	switch r.Kind {
 	case "direct":
+		if r.Sandbox != "" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.sandbox is not valid for kind \"direct\"", prefix))
+		}
 		if r.APIFamily != "openai" && r.APIFamily != "anthropic" {
 			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s.api_family must be \"openai\" or \"anthropic\"", prefix))
 		}

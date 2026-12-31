@@ -755,3 +755,62 @@ func TestStarterAndExampleConfigs(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewerSandboxValidation(t *testing.T) {
+	t.Parallel()
+
+	base := `
+[forge.github]
+enabled = true
+app_id = 123
+installation_id = 456
+identity = "my-reviewer[bot]"
+private_key_env = "GITHUB_APP_PRIVATE_KEY"
+
+[routing]
+default_reviewer = "r"
+`
+	cases := []struct {
+		name      string
+		reviewer  string
+		wantError bool
+	}{
+		{
+			name:     "pi with bwrap valid",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"bwrap\"\n",
+		},
+		{
+			name:     "pi with none valid",
+			reviewer: "[reviewers.r]\nkind = \"pi\"\nsandbox = \"none\"\n",
+		},
+		{
+			name:      "direct rejects bwrap",
+			reviewer:  "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\nsandbox = \"bwrap\"\n",
+			wantError: true,
+		},
+		{
+			name:      "direct rejects none",
+			reviewer:  "[reviewers.r]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\napi_key_env = \"OPENAI_API_KEY\"\nsandbox = \"none\"\n",
+			wantError: true,
+		},
+		{
+			name:      "invalid sandbox value rejected",
+			reviewer:  "[reviewers.r]\nkind = \"pi\"\nsandbox = \"docker\"\n",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(base + "\n" + tc.reviewer))
+			if tc.wantError {
+				assertRefusal(t, err, contract.RefusalConfigInvalid)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse unexpected error: %v", err)
+			}
+		})
+	}
+}

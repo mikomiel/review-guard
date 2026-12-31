@@ -14,6 +14,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/reviewer/cli"
 	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 	"github.com/mikomiel/review-guard/internal/routing"
 )
@@ -139,10 +140,14 @@ func executeReview(ctx context.Context, cfgPath, requestedReviewer string, req e
 		if !ok {
 			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q is not configured", name))
 		}
-		if revCfg.Kind != "direct" {
-			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not yet supported", name, revCfg.Kind))
+		switch revCfg.Kind {
+		case "direct":
+			return direct.New(revCfg, direct.Options{})
+		case "pi", "vibe", "claude", "codex", "command":
+			return cli.New(revCfg, cli.Options{})
+		default:
+			return nil, contract.NewRefusal(contract.RefusalReviewerUnavailable, fmt.Sprintf("reviewer %q kind %q is not supported", name, revCfg.Kind))
 		}
-		return direct.New(revCfg, direct.Options{})
 	}
 	router, err := routing.NewRouter(cfg, factory)
 	if err != nil {
