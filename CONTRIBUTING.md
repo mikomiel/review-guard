@@ -4,8 +4,8 @@ We welcome reproducible bug reports, documentation fixes, and focused changes
 for confined, exact-head code review evidence. Start a
 [discussion in an issue](https://github.com/mikomiel/review-guard/issues/new/choose)
 before adding a new dependency or expanding the runtime trust boundary. Read
-[why we do it](docs/WHY-WE-DO-IT.md) and
-[why we do not do it](docs/WHY-WE-DO-NOT-DO-IT.md) first, and add an entry when
+[why we do it](docs/decisions/WHY-WE-DO-IT.md) and
+[why we won't do it](docs/decisions/WHY-WE-WONT-DO-IT.md) first, and add an entry when
 a change makes or reverses a design decision. This is
 a volunteer project; review may take time and there is no guaranteed deadline.
 

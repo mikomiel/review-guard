@@ -105,6 +105,7 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalBaseMismatch,
 		RefusalHeadMismatch,
 		RefusalHeadMoved,
+		RefusalMergeConflict,
 		RefusalIdentityIsAuthor,
 		RefusalForkHead,
 		RefusalForkReviewerRefused,
@@ -135,8 +136,8 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalCancelled,
 	}
 
-	if len(allCodes) != 46 {
-		t.Fatalf("len(allCodes) = %d, want 46", len(allCodes))
+	if len(allCodes) != 47 {
+		t.Fatalf("len(allCodes) = %d, want 47", len(allCodes))
 	}
 
 	seen := make(map[RefusalCode]bool, len(allCodes))
@@ -174,6 +175,7 @@ func TestIsRetryableReviewerRefusal(t *testing.T) {
 		{code: RefusalReviewerMalformed, want: false},
 		{code: RefusalReviewerOutputOverflow, want: false},
 		{code: RefusalForgeError, want: false},
+		{code: RefusalMergeConflict, want: false},
 		{code: RefusalConfigInvalid, want: false},
 		{code: RefusalCancelled, want: false},
 		{code: RefusalCode("UNKNOWN"), want: false},
