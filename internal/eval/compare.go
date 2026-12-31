@@ -222,6 +222,9 @@ func Compare(specA, specB string) (*Comparison, error) {
 	if ra.CorpusSHA256 != rb.CorpusSHA256 || !slices.Equal(ra.Cases, rb.Cases) || ra.Runs != rb.Runs {
 		return nil, invalid("the reports differ in corpus_sha256, cases, or runs")
 	}
+	if ra.PrivateGlobsSHA256 != rb.PrivateGlobsSHA256 {
+		return nil, invalid("the reports differ in private_globs_sha256, so the reviewers did not see the same files")
+	}
 	c := &Comparison{
 		Schema: ComparisonSchema, CorpusSHA256: ra.CorpusSHA256, Runs: ra.Runs,
 		Weights:    Weights{DefectsBlocked: WeightBlocked, CleanRejected: WeightRejected},
