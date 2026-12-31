@@ -490,6 +490,9 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 	if author == "" {
 		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo pull request missing author login")
 	}
+	if c.redactor.containsSecretFold(author) {
+		return nil, contract.NewRefusal(contract.RefusalForgeError, "Forgejo pull request author contains unsafe value")
+	}
 	baseRepo := ""
 	if raw.Base.Repo != nil {
 		baseRepo = strings.TrimSpace(raw.Base.Repo.FullName)
@@ -536,23 +539,23 @@ type forgejoReview struct {
 	Dismissed   bool        `json:"dismissed"`
 }
 
-func normalizeReviewState(state string, dismissed bool) string {
+func normalizeReviewState(state string, dismissed bool) (string, bool) {
 	if dismissed {
-		return "DISMISSED"
+		return "DISMISSED", true
 	}
 	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case "APPROVED":
-		return "APPROVED"
+		return "APPROVED", true
 	case "REQUEST_CHANGES", "CHANGES_REQUESTED":
-		return "CHANGES_REQUESTED"
+		return "CHANGES_REQUESTED", true
 	case "COMMENT", "COMMENTED":
-		return "COMMENTED"
+		return "COMMENTED", true
 	case "PENDING":
-		return "PENDING"
+		return "PENDING", true
 	case "DISMISSED":
-		return "DISMISSED"
+		return "DISMISSED", true
 	default:
-		return strings.ToUpper(strings.TrimSpace(state))
+		return "", false
 	}
 }
 
@@ -611,10 +614,17 @@ func (c *Client) ListReviews(ctx context.Context, repo string, number int) ([]fo
 			if r.ID <= 0 {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review record has invalid id %d", r.ID))
 			}
+			state, ok := normalizeReviewState(r.State, r.Dismissed)
+			if !ok {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review id=%d has unsupported state", r.ID))
+			}
+			if c.redactor.containsSecretFold(r.User.Login) {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo review id=%d has unsafe author value", r.ID))
+			}
 			rec := forge.ReviewRecord{
 				ID:          r.ID,
 				Author:      r.User.Login,
-				State:       normalizeReviewState(r.State, r.Dismissed),
+				State:       state,
 				Body:        r.Body,
 				CommitID:    strings.ToLower(r.CommitID),
 				SubmittedAt: r.SubmittedAt,
@@ -710,6 +720,9 @@ func (c *Client) listComments(ctx context.Context, apiPath, label string) ([]for
 		for _, cm := range batch {
 			if cm.ID <= 0 {
 				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s record has invalid id %d", label, cm.ID))
+			}
+			if c.redactor.containsSecretFold(cm.User.Login) {
+				return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("Forgejo %s id=%d has unsafe author value", label, cm.ID))
 			}
 			rec := forge.CommentRecord{
 				ID:        cm.ID,
@@ -1046,7 +1059,7 @@ func (c *Client) PostReview(ctx context.Context, req forge.PostReviewRequest) (*
 		return nil, contract.NewRefusal(contract.RefusalHeadMismatch, fmt.Sprintf("Forgejo review read-back commit_id mismatch for id=%d", created.ID))
 	}
 	if matched.State != wantState {
-		return nil, contract.NewRefusal(contract.RefusalVerdictInconsistent, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", c.redactor.sanitize(matched.State), wantState, created.ID))
+		return nil, contract.NewRefusal(contract.RefusalVerdictInconsistent, fmt.Sprintf("Forgejo review read-back state %q does not match %q for id=%d", matched.State, wantState, created.ID))
 	}
 
 	return &contract.PostedReview{

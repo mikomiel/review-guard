@@ -160,7 +160,7 @@ func (r *redactor) sanitize(s string) string {
 	r.mu.RUnlock()
 
 	for _, sec := range secrets {
-		out = strings.ReplaceAll(out, sec, redactedPlaceholder)
+		out = replaceAllFold(out, sec, redactedPlaceholder)
 	}
 	out = pemBlockRegex.ReplaceAllString(out, redactedPlaceholder)
 	out = pemOpenRegex.ReplaceAllString(out, redactedPlaceholder)
@@ -173,6 +173,88 @@ func (r *redactor) sanitize(s string) string {
 		out = out[:maxErrorSnippetBytes] + "..."
 	}
 	return strings.TrimSpace(out)
+}
+
+func (r *redactor) containsSecretFold(s string) bool {
+	if s == "" {
+		return false
+	}
+	r.mu.RLock()
+	secrets := r.secrets
+	r.mu.RUnlock()
+
+	for _, sec := range secrets {
+		if containsFold(s, sec) {
+			return true
+		}
+	}
+	return pemBlockRegex.MatchString(s) ||
+		pemOpenRegex.MatchString(s) ||
+		jwtRegex.MatchString(s) ||
+		ghTokenRegex.MatchString(s) ||
+		authTokenRegex.MatchString(s)
+}
+
+func containsFold(s, needle string) bool {
+	if s == "" || needle == "" {
+		return false
+	}
+	sr := []rune(s)
+	nr := []rune(needle)
+	nLen := len(nr)
+	for i := 0; i <= len(sr)-nLen; i++ {
+		eq := true
+		for j := range nLen {
+			if !strings.EqualFold(string(sr[i+j]), string(nr[j])) {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceAllFold(s, needle, repl string) string {
+	if s == "" || needle == "" {
+		return s
+	}
+	sr := []rune(s)
+	nr := []rune(needle)
+	nLen := len(nr)
+	if len(sr) < nLen {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	matched := false
+	i := 0
+	for i <= len(sr)-nLen {
+		eq := true
+		for j := range nLen {
+			if !strings.EqualFold(string(sr[i+j]), string(nr[j])) {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			b.WriteString(repl)
+			i += nLen
+			matched = true
+			continue
+		}
+		b.WriteRune(sr[i])
+		i++
+	}
+	if !matched {
+		return s
+	}
+	for ; i < len(sr); i++ {
+		b.WriteRune(sr[i])
+	}
+	return b.String()
 }
 
 func stripControlChars(s string) string {

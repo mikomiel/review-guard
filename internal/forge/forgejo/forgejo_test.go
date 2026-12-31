@@ -1603,11 +1603,19 @@ func TestPullRequestValidationHistoryIDsHeaderErrorsAndBodyReadErrors(t *testing
 }
 
 func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
-	dynTok := "tok" + "-" + strings.Repeat("z", 16)
+	// Lowercase hex dynamic token so case-folding bypasses (e.g. strings.ToUpper) are tested.
+	dynTok := strings.Repeat("a1b2c3d4", 3)
+	dynTokUpper := strings.ToUpper(dynTok)
 	t.Setenv("TEST_REFLECT_TOK", dynTok)
 	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	assertNoToken := func(t *testing.T, label, s string) {
+		t.Helper()
+		if strings.Contains(s, dynTok) || strings.Contains(s, dynTokUpper) {
+			t.Fatalf("%s leaked token (lower or upper): %q", label, s)
+		}
+	}
 
-	// 1. Reflected credential redaction in X-Total-Count and PostReview read-back state.
+	// 1. Reflected credential redaction and case-insensitive rejection across client & redactor.
 	t.Run("reflected_token_redacted", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews") {
@@ -1615,13 +1623,33 @@ func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
 				_, _ = w.Write([]byte(`{"id":77,"user":{"login":"my-reviewer"},"state":"APPROVED","commit_id":"` + headSHA + `"}`))
 				return
 			}
-			if r.URL.Query().Get("mode") == "state" || strings.HasSuffix(r.URL.Path, "/pulls/9/reviews") {
+			switch r.URL.Path {
+			case "/api/v1/repos/example-org/example-repo/pulls/9/reviews":
 				w.Header().Set("X-Total-Count", "1")
 				_, _ = w.Write([]byte(`[{"id":77,"user":{"login":"my-reviewer"},"state":"` + dynTok + `","commit_id":"` + headSHA + `"}]`))
-				return
+			case "/api/v1/repos/example-org/example-repo/pulls/10/reviews":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":10,"user":{"login":"` + r.URL.Query().Get("login") + `"},"state":"APPROVED"}]`))
+			case "/api/v1/repos/example-org/example-repo/pulls/11/reviews":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":11,"user":{"login":"` + dynTokUpper + `"},"state":"APPROVED"}]`))
+			case "/api/v1/repos/example-org/example-repo/pulls/12/reviews":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":12,"user":{"login":"` + dynTok + `"},"state":"APPROVED"}]`))
+			case "/api/v1/repos/example-org/example-repo/issues/11/comments":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":11,"user":{"login":"` + dynTokUpper + `"},"body":"hi"}]`))
+			case "/api/v1/repos/example-org/example-repo/issues/12/comments":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte(`[{"id":12,"user":{"login":"` + dynTok + `"},"body":"hi"}]`))
+			case "/api/v1/repos/example-org/example-repo/pulls/11":
+				_, _ = w.Write([]byte(`{"number":11,"user":{"login":"` + dynTokUpper + `"},"base":{"ref":"main","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"f","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`))
+			case "/api/v1/repos/example-org/example-repo/pulls/12":
+				_, _ = w.Write([]byte(`{"number":12,"user":{"login":"` + dynTok + `"},"base":{"ref":"main","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"f","sha":"` + headSHA + `","repo":{"full_name":"example-org/example-repo"}},"state":"open"}`))
+			default:
+				w.Header().Set("X-Total-Count", dynTok)
+				_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","body":"ok"}]`))
 			}
-			w.Header().Set("X-Total-Count", dynTok)
-			_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","body":"ok"}]`))
 		}))
 		t.Cleanup(srv.Close)
 
@@ -1629,16 +1657,15 @@ func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
+		if got := c.redactor.sanitize("prefix " + dynTokUpper + " suffix"); got != "prefix [REDACTED] suffix" {
+			t.Fatalf("sanitize(upper) = %q, want %q", got, "prefix [REDACTED] suffix")
+		}
 		_, err = c.ListReviews(context.Background(), "example-org/example-repo", 1)
 		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
-		if strings.Contains(err.Error(), dynTok) {
-			t.Fatalf("ListReviews error leaked reflected token: %q", err.Error())
-		}
+		assertNoToken(t, "ListReviews X-Total-Count", err.Error())
 		_, err = c.listComments(context.Background(), "/repos/example-org/example-repo/issues/1/comments", "issue comment history")
 		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
-		if strings.Contains(err.Error(), dynTok) {
-			t.Fatalf("listComments error leaked reflected token: %q", err.Error())
-		}
+		assertNoToken(t, "listComments X-Total-Count", err.Error())
 		_, err = c.PostReview(context.Background(), forge.PostReviewRequest{
 			Repository:  "example-org/example-repo",
 			PullRequest: 9,
@@ -1646,9 +1673,54 @@ func TestReflectedSecretRedactionReadBackErrorsNullAndLinkNext(t *testing.T) {
 			Event:       "APPROVE",
 			Body:        "LGTM",
 		})
-		assertRefusal(t, err, contract.RefusalVerdictInconsistent)
-		if strings.Contains(err.Error(), dynTok) {
-			t.Fatalf("PostReview state mismatch error leaked reflected token: %q", err.Error())
+		assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+		assertNoToken(t, "PostReview unknown state", err.Error())
+
+		for _, prNum := range []int{11, 12} {
+			_, err = c.ListReviews(context.Background(), "example-org/example-repo", prNum)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			assertNoToken(t, "ListReviews author", err.Error())
+			_, err = c.ListIssueComments(context.Background(), "example-org/example-repo", prNum)
+			assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+			assertNoToken(t, "ListIssueComments author", err.Error())
+			_, err = c.GetPullRequest(context.Background(), "example-org/example-repo", prNum)
+			assertRefusal(t, err, contract.RefusalForgeError)
+			assertNoToken(t, "GetPullRequest author", err.Error())
+		}
+
+		// CheckCleanRefresh declines cleanly when Author or State contains lower/upper token.
+		bareRoot := t.TempDir()
+		crClient, err := New(config.ForgejoConfig{
+			BaseURL:           srv.URL,
+			Identity:          "my-reviewer",
+			TokenEnv:          "TEST_REFLECT_TOK",
+			LocalBareRepoRoot: bareRoot,
+		})
+		if err != nil {
+			t.Fatalf("New(crClient): %v", err)
+		}
+		for _, bad := range []forge.ReviewRecord{
+			{ID: 1, Author: dynTok, State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-30T10:00:00Z"},
+			{ID: 2, Author: dynTokUpper, State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-30T10:00:00Z"},
+			{ID: 3, Author: "alice", State: dynTok, SubmittedAt: "2026-12-30T10:00:00Z"},
+			{ID: 4, Author: "alice", State: dynTokUpper, SubmittedAt: "2026-12-30T10:00:00Z"},
+		} {
+			res, err := crClient.CheckCleanRefresh(context.Background(), CleanRefreshRequest{
+				Repository:       "example-org/example-repo",
+				ReviewedBase:     headSHA,
+				ReviewedHead:     headSHA,
+				BaseSHA:          headSHA,
+				HeadSHA:          headSHA,
+				EvidenceVerified: true,
+				Reviews:          []forge.ReviewRecord{bad},
+			})
+			if err != nil {
+				t.Fatalf("CheckCleanRefresh error = %v", err)
+			}
+			if res.Approved {
+				t.Fatalf("expected CheckCleanRefresh decline for unsafe field %+v", bad)
+			}
+			assertNoToken(t, "CheckCleanRefresh reason", res.Reason)
 		}
 	})
 

@@ -130,12 +130,22 @@ func (c *Client) CheckCleanRefresh(ctx context.Context, req CleanRefreshRequest)
 			ReviewedHead: strings.ToLower(req.ReviewedHead),
 		}, nil
 	}
+	reviewedBase := strings.ToLower(req.ReviewedBase)
+	reviewedHead := strings.ToLower(req.ReviewedHead)
+	for _, r := range req.Reviews {
+		if c.redactor.containsSecretFold(r.Author) || c.redactor.containsSecretFold(r.State) {
+			return contract.CleanRefreshResult{
+				Approved:     false,
+				Reason:       "review history contains unsafe field value",
+				ReviewedBase: reviewedBase,
+				ReviewedHead: reviewedHead,
+			}, nil
+		}
+	}
 	bareDir, err := c.resolveBareRepo(ctx, req.Repository)
 	if err != nil {
 		return contract.CleanRefreshResult{}, err
 	}
-	reviewedBase := strings.ToLower(req.ReviewedBase)
-	reviewedHead := strings.ToLower(req.ReviewedHead)
 	elig := gitproof.CheckRefreshEligibility(gitproof.EligibilityRequest{
 		Reviews:           toGitProofReviews(req.Reviews, req.EditedReviewIDs),
 		ReviewerIdentity:  c.identity,
@@ -144,6 +154,9 @@ func (c *Client) CheckCleanRefresh(ctx context.Context, req CleanRefreshRequest)
 		BaseBranchChanged: req.BaseBranchChanged,
 	})
 	if !elig.Approved {
+		if elig.Reason != "" {
+			elig.Reason = c.redactor.sanitize(elig.Reason)
+		}
 		return elig, nil
 	}
 	var matched *forge.ReviewRecord
@@ -191,6 +204,9 @@ func (c *Client) CheckCleanRefresh(ctx context.Context, req CleanRefreshRequest)
 	)
 	if proof.ReviewID == "" {
 		proof.ReviewID = elig.ReviewID
+	}
+	if proof.Reason != "" {
+		proof.Reason = c.redactor.sanitize(proof.Reason)
 	}
 	return proof, nil
 }
