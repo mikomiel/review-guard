@@ -528,6 +528,41 @@ binary = "./bin/reviewer"
 			want: contract.RefusalConfigInvalid,
 		},
 		{
+			name: "triggers invalid repo slug",
+			toml: minimalValidTOML + "\n[triggers]\nrepositories = [\"not-a-slug\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers duplicate repo slug",
+			toml: minimalValidTOML + "\n[triggers]\nrepositories = [\"example-org/repo\", \"EXAMPLE-ORG/REPO\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers label surrounding whitespace",
+			toml: minimalValidTOML + "\n[triggers]\nlabel = \" review-guard \"\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers duplicate allowed requester",
+			toml: minimalValidTOML + "\n[triggers]\nallowed_requesters = [\"alice\", \"ALICE\"]\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers zero max_reviews_per_pass",
+			toml: minimalValidTOML + "\n[triggers]\nmax_reviews_per_pass = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers zero max_retries_per_head",
+			toml: minimalValidTOML + "\n[triggers]\nmax_retries_per_head = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
+			name: "triggers zero poll_interval_seconds",
+			toml: minimalValidTOML + "\n[triggers]\npoll_interval_seconds = 0\n",
+			want: contract.RefusalConfigInvalid,
+		},
+		{
 			name: "forgejo missing token source",
 			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\n",
 			want: contract.RefusalAppConfigMissing,
@@ -753,6 +788,47 @@ func TestStarterAndExampleConfigs(t *testing.T) {
 				t.Fatalf("%s differs from StarterTOML(%v)", tc.examplePath, tc.tiered)
 			}
 		})
+	}
+}
+
+func TestTriggersConfigDefaultsAndValues(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Parse([]byte(minimalValidTOML))
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if cfg.Triggers.MaxReviewsPerPass == nil || *cfg.Triggers.MaxReviewsPerPass != defaultMaxReviewsPerPass {
+		t.Fatalf("MaxReviewsPerPass = %v, want %d", cfg.Triggers.MaxReviewsPerPass, defaultMaxReviewsPerPass)
+	}
+	if cfg.Triggers.MaxRetriesPerHead == nil || *cfg.Triggers.MaxRetriesPerHead != defaultMaxRetriesPerHead {
+		t.Fatalf("MaxRetriesPerHead = %v, want %d", cfg.Triggers.MaxRetriesPerHead, defaultMaxRetriesPerHead)
+	}
+	if cfg.Triggers.PollIntervalSeconds == nil || *cfg.Triggers.PollIntervalSeconds != defaultPollIntervalSec {
+		t.Fatalf("PollIntervalSeconds = %v, want %d", cfg.Triggers.PollIntervalSeconds, defaultPollIntervalSec)
+	}
+
+	fullTOML := minimalValidTOML + `
+[triggers]
+repositories = ["example-org/example-repo"]
+label = "review-guard"
+allowed_requesters = ["maintainer", "release-bot[bot]"]
+allow_drafts = false
+max_reviews_per_pass = 3
+max_retries_per_head = 4
+auto_refresh_approved = true
+remove_label_on_post = true
+poll_interval_seconds = 120
+`
+	cfg, err = Parse([]byte(fullTOML))
+	if err != nil {
+		t.Fatalf("Parse full triggers: %v", err)
+	}
+	if len(cfg.Triggers.Repositories) != 1 || cfg.Triggers.Label != "review-guard" || !cfg.Triggers.AutoRefreshApproved || !cfg.Triggers.RemoveLabelOnPost {
+		t.Fatalf("unexpected triggers: %+v", cfg.Triggers)
+	}
+	if *cfg.Triggers.MaxReviewsPerPass != 3 || *cfg.Triggers.MaxRetriesPerHead != 4 || *cfg.Triggers.PollIntervalSeconds != 120 {
+		t.Fatalf("unexpected trigger caps/interval: %+v", cfg.Triggers)
 	}
 }
 
