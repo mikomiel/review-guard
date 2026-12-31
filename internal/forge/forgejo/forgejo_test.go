@@ -1,0 +1,772 @@
+package forgejo
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/config"
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/forge"
+)
+
+func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want refusal %s", want)
+	}
+	ref, ok := errors.AsType[*contract.RefusalError](err)
+	if !ok {
+		t.Fatalf("err = %T (%v), want *contract.RefusalError(%s)", err, err, want)
+	}
+	if ref.Code != want {
+		t.Fatalf("refusal code = %s, want %s (detail: %s)", ref.Code, want, ref.Detail)
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{
+		"-C", dir,
+		"-c", "user.name=Test Author",
+		"-c", "user.email=author@example.test",
+		"-c", "commit.gpgsign=false",
+	}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Env = buildIsolatedGitEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", full, err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", full, err)
+	}
+}
+
+type fixtureRepo struct {
+	bareRoot     string
+	bareDir      string
+	workDir      string
+	baseSHA      string
+	reviewedBase string
+	reviewedHead string
+	headSHA      string
+}
+
+func setupFixtureBareRepo(t *testing.T) fixtureRepo {
+	t.Helper()
+	tmp := t.TempDir()
+	bareRoot := filepath.Join(tmp, "bare-root")
+	bareDir := filepath.Join(bareRoot, "example-org", "example-repo.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	runTestGit(t, bareRoot, "init", "--quiet", "--bare", "--initial-branch=main", bareDir)
+	runTestGit(t, workDir, "init", "--quiet", "--initial-branch=main")
+	runTestGit(t, workDir, "remote", "add", "origin", bareDir)
+
+	// Base commit 1 (reviewedBase).
+	writeTestFile(t, workDir, "app.go", "package app\nfunc One() int { return 1 }\n")
+	writeTestFile(t, workDir, "private/secret.env", "SYNTHETIC_VAL=base\n")
+	runTestGit(t, workDir, "add", "-A")
+	runTestGit(t, workDir, "commit", "-q", "-m", "base 1")
+	reviewedBase := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Feature branch commit (reviewedHead) modifying public and private files.
+	runTestGit(t, workDir, "checkout", "-q", "-b", "feature")
+	writeTestFile(t, workDir, "app.go", "package app\nfunc One() int { return 2 }\n")
+	writeTestFile(t, workDir, "private/secret.env", "SYNTHETIC_VAL=feature\n")
+	writeTestFile(t, workDir, "notes.txt", "public change\n")
+	runTestGit(t, workDir, "add", "-A")
+	runTestGit(t, workDir, "commit", "-q", "-m", "feature commit")
+	reviewedHead := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Advance main cleanly (baseSHA).
+	runTestGit(t, workDir, "checkout", "-q", "main")
+	writeTestFile(t, workDir, "docs.md", "main advance\n")
+	runTestGit(t, workDir, "add", "-A")
+	runTestGit(t, workDir, "commit", "-q", "-m", "base 2")
+	baseSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Clean merge commit on feature (headSHA).
+	runTestGit(t, workDir, "checkout", "-q", "feature")
+	runTestGit(t, workDir, "merge", "-q", "--no-ff", "main", "-m", "merge main")
+	headSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Push to bare repo (avoiding file:// restrictions in isolated env by setting local push).
+	pushCmd := exec.Command("git", "-C", workDir, "push", "-q", "origin", "main", "feature")
+	if out, err := pushCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git push failed: %v\n%s", err, out)
+	}
+
+	return fixtureRepo{
+		bareRoot:     bareRoot,
+		bareDir:      bareDir,
+		workDir:      workDir,
+		baseSHA:      baseSHA,
+		reviewedBase: reviewedBase,
+		reviewedHead: reviewedHead,
+		headSHA:      headSHA,
+	}
+}
+
+func snapshotDirState(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	state := make(map[string]string)
+	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		state[rel] = info.Mode().String() + ":" + strconv.FormatInt(info.Size(), 10)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir(%s): %v", dir, err)
+	}
+	return state
+}
+
+func TestNewAndTokenLoading(t *testing.T) {
+	t.Setenv("TEST_FORGEJO_TOKEN", "val-"+strings.Repeat("a", 12))
+	c, err := New(config.ForgejoConfig{
+		BaseURL:  "http://127.0.0.1:8080",
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_FORGEJO_TOKEN",
+	})
+	if err != nil {
+		t.Fatalf("New(token_env) error = %v", err)
+	}
+	if c.identity != "my-reviewer" {
+		t.Fatalf("identity = %q, want my-reviewer", c.identity)
+	}
+
+	// Token file tests (0600 private file check on Unix).
+	if runtime.GOOS != "windows" {
+		tokFile := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(tokFile, []byte("file-tok-abcdef123\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := New(config.ForgejoConfig{
+			BaseURL:   "https://forge.example.test",
+			Identity:  "my-reviewer",
+			TokenFile: tokFile,
+		}); err != nil {
+			t.Fatalf("New(token_file 0600) error = %v", err)
+		}
+		if err := os.Chmod(tokFile, 0o644); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		if _, err := New(config.ForgejoConfig{
+			BaseURL:   "https://forge.example.test",
+			Identity:  "my-reviewer",
+			TokenFile: tokFile,
+		}); err == nil {
+			t.Fatalf("expected 0644 token_file to be rejected")
+		}
+	}
+
+	_, err = New(config.ForgejoConfig{
+		BaseURL:  "http://forge.example.test",
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_FORGEJO_TOKEN",
+	})
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+
+	_, err = New(config.ForgejoConfig{
+		BaseURL:  "https://forge.example.test",
+		Identity: "my-reviewer",
+		TokenEnv: "UNSET_FORGEJO_TOKEN_XYZ",
+	})
+	assertRefusal(t, err, contract.RefusalAppTokenUnavailable)
+}
+
+func TestClientAPIOperationsAndReadBack(t *testing.T) {
+	const (
+		headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		baseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	token := "val-" + strings.Repeat("b", 12)
+
+	var (
+		mu             sync.Mutex
+		postedReviews  []forgejoReview
+		readBackMutate func([]forgejoReview) []forgejoReview
+		redirectNext   bool
+		oversizedNext  bool
+		rateLimitNext  bool
+		nextID         int64 = 10
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "token "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("bad token: \x1b[31m" + token + "\x1b[0m"))
+			return
+		}
+		mu.Lock()
+		redir := redirectNext
+		over := oversizedNext
+		rate := rateLimitNext
+		redirectNext = false
+		oversizedNext = false
+		rateLimitNext = false
+		mu.Unlock()
+
+		if redir {
+			http.Redirect(w, r, "https://other.example.test/evil", http.StatusFound)
+			return
+		}
+		if rate {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if over {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":"` + strings.Repeat("a", 128) + `"}`))
+			return
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/user":
+			_, _ = w.Write([]byte(`{"login":"my-reviewer"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7":
+			_, _ = w.Write([]byte(`{"number":7,"user":{"login":"alice"},"base":{"ref":"main","sha":"` + baseSHA + `","repo":{"full_name":"example-org/example-repo"}},"head":{"ref":"feat","sha":"` + headSHA + `","repo":{"full_name":"fork-user/example-repo"}},"state":"open","draft":false,"title":"Test PR","body":"Body","html_url":"https://forge.example.test/pr/7"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+			var req forgejoPostReviewRequest
+			if err := json.UnmarshalRead(r.Body, &req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			id := nextID
+			nextID++
+			created := forgejoReview{
+				ID:          id,
+				User:        forgejoUser{Login: "my-reviewer"},
+				State:       req.Event,
+				Body:        req.Body,
+				CommitID:    req.CommitID,
+				SubmittedAt: "2026-12-30T12:00:00Z",
+				HTMLURL:     "https://forge.example.test/pr/7#review-" + strconv.FormatInt(id, 10),
+			}
+			postedReviews = append(postedReviews, created)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.MarshalWrite(w, created)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/pulls/7/reviews":
+			mu.Lock()
+			snapshot := slices.Clone(postedReviews)
+			mut := readBackMutate
+			mu.Unlock()
+			if mut != nil {
+				snapshot = mut(snapshot)
+			}
+			w.Header().Set("X-Total-Count", strconv.Itoa(len(snapshot)))
+			_ = json.MarshalWrite(w, snapshot)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/example-org/example-repo/issues/7/comments":
+			_, _ = w.Write([]byte(`{"id":99,"html_url":"https://forge.example.test/pr/7#comment-99"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/example-org/example-repo/issues/7/comments":
+			w.Header().Set("X-Total-Count", "0")
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("TEST_FORGEJO_API_TOK", token)
+	client, err := New(config.ForgejoConfig{
+		BaseURL:  srv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_FORGEJO_API_TOK",
+	}, WithMaxAPIBodyBytes(64), WithMaxPages(2))
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+
+	// Oversized JSON response check.
+	mu.Lock()
+	oversizedNext = true
+	mu.Unlock()
+	_, err = client.GetIdentity(context.Background())
+	assertRefusal(t, err, contract.RefusalForgeError)
+
+	// Raise cap for normal calls.
+	client.maxAPIBodyBytes = defaultMaxAPIBodyBytes
+
+	// Identity verification.
+	id, err := client.GetIdentity(context.Background())
+	if err != nil || id != "my-reviewer" {
+		t.Fatalf("GetIdentity = (%q, %v), want (my-reviewer, nil)", id, err)
+	}
+
+	// Redirect refusal.
+	mu.Lock()
+	redirectNext = true
+	mu.Unlock()
+	_, err = client.GetIdentity(context.Background())
+	assertRefusal(t, err, contract.RefusalForgeError)
+
+	// Rate-limit refusal.
+	mu.Lock()
+	rateLimitNext = true
+	mu.Unlock()
+	_, err = client.GetIdentity(context.Background())
+	assertRefusal(t, err, contract.RefusalForgeRateLimited)
+
+	// Pull request metadata incl. fork detection.
+	pr, err := client.GetPullRequest(context.Background(), "example-org/example-repo", 7)
+	if err != nil {
+		t.Fatalf("GetPullRequest error = %v", err)
+	}
+	if !pr.IsFork || pr.Author != "alice" || pr.HeadSHA != headSHA {
+		t.Fatalf("unexpected PR: %+v", pr)
+	}
+
+	// Native APPROVE submission with read-back verification.
+	posted, err := client.PostReview(context.Background(), forge.PostReviewRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		CommitID:    headSHA,
+		Event:       "APPROVE",
+		Body:        "LGTM",
+	})
+	if err != nil {
+		t.Fatalf("PostReview(APPROVE) error = %v", err)
+	}
+	if posted.Kind != "review" || posted.Event != "APPROVE" || posted.ID != "10" {
+		t.Fatalf("unexpected posted review: %+v", posted)
+	}
+
+	// Read-back mismatch refusal: commit_id altered.
+	mu.Lock()
+	readBackMutate = func(in []forgejoReview) []forgejoReview {
+		out := slices.Clone(in)
+		out[len(out)-1].CommitID = baseSHA
+		return out
+	}
+	mu.Unlock()
+	_, err = client.PostReview(context.Background(), forge.PostReviewRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		CommitID:    headSHA,
+		Event:       "REQUEST_CHANGES",
+		Body:        "Fix bug",
+	})
+	assertRefusal(t, err, contract.RefusalForgeError)
+
+	// Read-back mismatch refusal: review missing from list.
+	mu.Lock()
+	readBackMutate = func([]forgejoReview) []forgejoReview {
+		return nil
+	}
+	mu.Unlock()
+	_, err = client.PostReview(context.Background(), forge.PostReviewRequest{
+		Repository:  "example-org/example-repo",
+		PullRequest: 7,
+		CommitID:    headSHA,
+		Event:       "COMMENT",
+		Body:        "Note",
+	})
+	assertRefusal(t, err, contract.RefusalForgeError)
+
+	// Read-back clear.
+	mu.Lock()
+	readBackMutate = nil
+	mu.Unlock()
+
+	// Redaction check on 401 containing token + ANSI escapes.
+	badClient, err := New(config.ForgejoConfig{
+		BaseURL:  srv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_FORGEJO_API_TOK",
+	})
+	if err != nil {
+		t.Fatalf("New(badClient) error = %v", err)
+	}
+	badClient.token = "wrong-token-value"
+	badClient.redactor.add(token)
+	_, err = badClient.GetIdentity(context.Background())
+	assertRefusal(t, err, contract.RefusalForgeError)
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "\x1b") {
+		t.Fatalf("error leaked token or ANSI escape: %q", err.Error())
+	}
+
+	// GetReviewEvidence fails closed on Forgejo REST.
+	_, err = client.GetReviewEvidence(context.Background(), "node-1")
+	assertRefusal(t, err, contract.RefusalForgeError)
+
+	// CompareDiff without local_bare_repo_root fails closed.
+	_, err = client.CompareDiff(context.Background(), "example-org/example-repo", baseSHA, headSHA, 0)
+	assertRefusal(t, err, contract.RefusalForgeError)
+}
+
+func TestListReviewsPaginationCapAndStateNormalization(t *testing.T) {
+	token := "val-" + strings.Repeat("c", 12)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		switch page {
+		case "1":
+			_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"REQUEST_CHANGES","commit_id":"` + strings.Repeat("a", 40) + `","submitted_at":"2026-12-30T10:00:00Z"},{"id":2,"user":{"login":"bob"},"state":"APPROVED","dismissed":true,"commit_id":"` + strings.Repeat("a", 40) + `","submitted_at":"2026-12-30T11:00:00Z"}]`))
+		default:
+			_, _ = w.Write([]byte(`[{"id":99,"user":{"login":"carol"},"state":"COMMENT","commit_id":"` + strings.Repeat("a", 40) + `","submitted_at":"2026-12-30T12:00:00Z"}]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("TEST_PAGE_TOK", token)
+	// Truncated at maxPages=1 with full page (pageSize=2) fails closed.
+	capped, err := New(config.ForgejoConfig{
+		BaseURL:  srv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_PAGE_TOK",
+	}, WithMaxPages(1), WithPageSize(2))
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	_, err = capped.ListReviews(context.Background(), "example-org/example-repo", 1)
+	assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+
+	// Contradictory X-Total-Count on short final page fails closed.
+	mismatchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Total-Count", "5")
+		_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"APPROVED","submitted_at":"2026-12-30T10:00:00Z"}]`))
+	}))
+	t.Cleanup(mismatchSrv.Close)
+	mismatchClient, err := New(config.ForgejoConfig{
+		BaseURL:  mismatchSrv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_PAGE_TOK",
+	}, WithPageSize(5))
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	_, err = mismatchClient.ListReviews(context.Background(), "example-org/example-repo", 1)
+	assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+
+	// Duplicate page stall detection fails closed.
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"alice"},"state":"REQUEST_CHANGES","commit_id":"` + strings.Repeat("a", 40) + `","submitted_at":"2026-12-30T10:00:00Z"}]`))
+	}))
+	t.Cleanup(stallSrv.Close)
+	stallClient, err := New(config.ForgejoConfig{
+		BaseURL:  stallSrv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_PAGE_TOK",
+	}, WithMaxPages(3), WithPageSize(1))
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	_, err = stallClient.ListReviews(context.Background(), "example-org/example-repo", 1)
+	assertRefusal(t, err, contract.RefusalHistoryUnreadable)
+
+	// State normalization check (REQUEST_CHANGES -> CHANGES_REQUESTED, dismissed -> DISMISSED, COMMENT -> COMMENTED).
+	normSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("X-Total-Count", "3")
+			_, _ = w.Write([]byte(`[
+				{"id":1,"user":{"login":"alice"},"state":"REQUEST_CHANGES","submitted_at":"2026-12-30T10:00:00Z"},
+				{"id":2,"user":{"login":"bob"},"state":"APPROVED","dismissed":true,"submitted_at":"2026-12-30T11:00:00Z"},
+				{"id":3,"user":{"login":"carol"},"state":"COMMENT","submitted_at":"2026-12-30T12:00:00Z"}
+			]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(normSrv.Close)
+	normClient, err := New(config.ForgejoConfig{
+		BaseURL:  normSrv.URL,
+		Identity: "my-reviewer",
+		TokenEnv: "TEST_PAGE_TOK",
+	})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	reviews, err := normClient.ListReviews(context.Background(), "example-org/example-repo", 1)
+	if err != nil {
+		t.Fatalf("ListReviews error = %v", err)
+	}
+	wantStates := []string{"CHANGES_REQUESTED", "DISMISSED", "COMMENTED"}
+	gotStates := []string{reviews[0].State, reviews[1].State, reviews[2].State}
+	if !slices.Equal(gotStates, wantStates) {
+		t.Fatalf("normalized states = %v, want %v", gotStates, wantStates)
+	}
+}
+
+func TestLocalBareRepoSnapshotPrivacyZeroMutationAndCleanRefresh(t *testing.T) {
+	fix := setupFixtureBareRepo(t)
+	beforeState := snapshotDirState(t, fix.bareDir)
+
+	t.Setenv("TEST_LOCAL_FORGEJO_TOK", "local-forgejo-tok-123456")
+	client, err := New(config.ForgejoConfig{
+		BaseURL:           "https://forge.example.test",
+		Identity:          "my-reviewer",
+		TokenEnv:          "TEST_LOCAL_FORGEJO_TOK",
+		LocalBareRepoRoot: fix.bareRoot,
+		PrivatePathGlobs:  []string{"private/**", "*.env"},
+	})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+
+	// Materialize snapshot and verify private files are excluded BEFORE diffing,
+	// classifying, or exposing the repository tree.
+	snap, err := client.MaterializeSnapshot(context.Background(), SnapshotOptions{
+		Repository:  "example-org/example-repo",
+		BaseSHA:     fix.baseSHA,
+		HeadSHA:     fix.headSHA,
+		TempBaseDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("MaterializeSnapshot error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := snap.Cleanup(); err != nil {
+			t.Errorf("Cleanup: %v", err)
+		}
+	})
+
+	if slices.Contains(snap.FilteredChangedPaths, "private/secret.env") {
+		t.Fatalf("private file leaked into FilteredChangedPaths: %v", snap.FilteredChangedPaths)
+	}
+	if !slices.Equal(snap.FilteredChangedPaths, []string{"app.go", "notes.txt"}) {
+		t.Fatalf("FilteredChangedPaths = %v, want [app.go notes.txt]", snap.FilteredChangedPaths)
+	}
+	diffStr := string(snap.Compare.Diff)
+	if strings.Contains(diffStr, "SYNTHETIC_VAL") || strings.Contains(diffStr, "private/secret.env") {
+		t.Fatalf("private content leaked into filtered diff:\n%s", diffStr)
+	}
+	if !strings.Contains(diffStr, "app.go") || !strings.Contains(diffStr, "notes.txt") {
+		t.Fatalf("expected public files in diff:\n%s", diffStr)
+	}
+	if _, err := os.Stat(filepath.Join(snap.RepositoryDir, "private", "secret.env")); !os.IsNotExist(err) {
+		t.Fatalf("private file materialized into snapshot tree, err = %v", err)
+	}
+	appBytes, err := os.ReadFile(filepath.Join(snap.RepositoryDir, "app.go"))
+	if err != nil || !strings.Contains(string(appBytes), "return 2") {
+		t.Fatalf("app.go unexpected: data=%q err=%v", appBytes, err)
+	}
+
+	// Subtree ref syntax must be refused so private_path_globs cannot be bypassed.
+	var subtreeBuf bytes.Buffer
+	_, err = client.DownloadTarball(context.Background(), "example-org/example-repo", fix.headSHA+":private", 1<<20, &subtreeBuf)
+	assertRefusal(t, err, contract.RefusalRefInvalid)
+
+	// DownloadTarball from local bare repo also excludes private paths.
+	var gzBuf bytes.Buffer
+	n, err := client.DownloadTarball(context.Background(), "example-org/example-repo", fix.headSHA, 1<<20, &gzBuf)
+	if err != nil || n == 0 {
+		t.Fatalf("DownloadTarball = (%d, %v)", n, err)
+	}
+	gzr, err := gzip.NewReader(&gzBuf)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	tr := tar.NewReader(gzr)
+	var tarNames []string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tr.Next: %v", err)
+		}
+		tarNames = append(tarNames, hdr.Name)
+	}
+	if err := gzr.Close(); err != nil {
+		t.Fatalf("gzr.Close: %v", err)
+	}
+	if slices.Contains(tarNames, "private/secret.env") {
+		t.Fatalf("private file leaked into local tarball: %v", tarNames)
+	}
+
+	// Clean refresh proof succeeds for clean merge with own prior approval.
+	cleanRes, err := client.CheckCleanRefresh(context.Background(), CleanRefreshRequest{
+		Repository:   "example-org/example-repo",
+		ReviewedBase: fix.reviewedBase,
+		ReviewedHead: fix.reviewedHead,
+		BaseSHA:      fix.baseSHA,
+		HeadSHA:      fix.headSHA,
+		Reviews: []forge.ReviewRecord{
+			{
+				ID:          5,
+				Author:      "my-reviewer",
+				State:       "APPROVED",
+				SubmittedAt: "2026-12-30T10:00:00Z",
+				CommitID:    fix.reviewedHead,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CheckCleanRefresh error = %v", err)
+	}
+	if !cleanRes.Approved {
+		t.Fatalf("expected clean refresh Approved=true, got false: %s", cleanRes.Reason)
+	}
+
+	// Non-delegated change-request veto blocks clean refresh.
+	vetoReviews := []forge.ReviewRecord{
+		{
+			ID:          5,
+			Author:      "my-reviewer",
+			State:       "APPROVED",
+			SubmittedAt: "2026-12-30T10:00:00Z",
+		},
+		{
+			ID:          6,
+			Author:      "human-reviewer",
+			State:       "CHANGES_REQUESTED",
+			SubmittedAt: "2026-12-30T11:00:00Z",
+		},
+	}
+	vetoed, reason := HasExternalChangeRequest(vetoReviews, "my-reviewer")
+	if !vetoed || reason == "" {
+		t.Fatalf("HasExternalChangeRequest = (%v, %q), want (true, non-empty)", vetoed, reason)
+	}
+	vetoRes, err := client.CheckCleanRefresh(context.Background(), CleanRefreshRequest{
+		Repository:   "example-org/example-repo",
+		ReviewedBase: fix.reviewedBase,
+		ReviewedHead: fix.reviewedHead,
+		BaseSHA:      fix.baseSHA,
+		HeadSHA:      fix.headSHA,
+		Reviews:      vetoReviews,
+	})
+	if err != nil {
+		t.Fatalf("CheckCleanRefresh(veto) error = %v", err)
+	}
+	if vetoRes.Approved {
+		t.Fatalf("expected clean refresh to be vetoed by external CHANGES_REQUESTED")
+	}
+
+	// Verify ZERO mutation of the source bare repository.
+	afterState := snapshotDirState(t, fix.bareDir)
+	if len(beforeState) != len(afterState) {
+		t.Fatalf("bare repo file count changed: before=%d after=%d", len(beforeState), len(afterState))
+	}
+	for k, v := range beforeState {
+		if afterState[k] != v {
+			t.Fatalf("bare repo entry %q changed: before=%q after=%q", k, v, afterState[k])
+		}
+	}
+
+	// Non-bare checkout must be refused.
+	nonBareRoot := filepath.Join(t.TempDir(), "nonbare")
+	nonBareDest := filepath.Join(nonBareRoot, "example-org", "example-repo.git")
+	if err := os.MkdirAll(nonBareDest, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	runTestGit(t, nonBareDest, "init", "--quiet")
+	nonBareClient, err := New(config.ForgejoConfig{
+		BaseURL:           "https://forge.example.test",
+		Identity:          "my-reviewer",
+		TokenEnv:          "TEST_LOCAL_FORGEJO_TOK",
+		LocalBareRepoRoot: nonBareRoot,
+	})
+	if err != nil {
+		t.Fatalf("New(nonBare) error = %v", err)
+	}
+	_, err = nonBareClient.CompareDiff(context.Background(), "example-org/example-repo", fix.baseSHA, fix.headSHA, 0)
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
+func TestDownloadTarballWithPrivateGlobsWithoutLocalRepoRefused(t *testing.T) {
+	t.Setenv("TEST_TAR_REFUSE_TOK", "tok-abcdef123456")
+	c, err := New(config.ForgejoConfig{
+		BaseURL:          "https://forge.example.test",
+		Identity:         "my-reviewer",
+		TokenEnv:         "TEST_TAR_REFUSE_TOK",
+		PrivatePathGlobs: []string{"private/**"},
+	})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	var buf bytes.Buffer
+	_, err = c.DownloadTarball(context.Background(), "example-org/example-repo", strings.Repeat("a", 40), 1024, &buf)
+	assertRefusal(t, err, contract.RefusalConfigInvalid)
+}
+
+func TestRedactorStripsSecretsAndANSI(t *testing.T) {
+	t.Parallel()
+
+	r := newRedactor()
+	shortSecret := "s3cr"
+	r.add(shortSecret)
+	r.add("perm-" + strings.Repeat("p", 12))
+	for i := range maxEphemeralSecrets + 5 {
+		r.addEphemeral("ephem-" + strconv.Itoa(i) + "-" + strings.Repeat("e", 6))
+	}
+	raw := "\x1b[31merr\x1b[0m " + shortSecret + " perm-" + strings.Repeat("p", 12) + " token custom" + strings.Repeat("x", 9)
+	got := r.sanitize(raw)
+	if strings.Contains(got, shortSecret) || strings.Contains(got, "perm-"+strings.Repeat("p", 12)) || strings.Contains(got, "custom"+strings.Repeat("x", 9)) || strings.Contains(got, "\x1b") {
+		t.Fatalf("sanitize leaked sensitive data: %q", got)
+	}
+}
+
+func TestIsValidRepoSegmentAllowsEmbeddedDoubleDots(t *testing.T) {
+	t.Parallel()
+
+	owner, name, err := splitRepo("example-org/foo..bar")
+	if err != nil || owner != "example-org" || name != "foo..bar" {
+		t.Fatalf("splitRepo(foo..bar) = (%q, %q, %v)", owner, name, err)
+	}
+	if _, _, err := splitRepo("example-org/.."); err == nil {
+		t.Fatalf("expected exact '..' segment to be rejected")
+	}
+	if _, _, err := splitRepo("./repo"); err == nil {
+		t.Fatalf("expected exact '.' segment to be rejected")
+	}
+}
+
+func TestConfigureGitCmd(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.CommandContext(context.Background(), "git", "version")
+	configureGitCmd(cmd)
+	if cmd.WaitDelay != 3*time.Second {
+		t.Fatalf("WaitDelay = %v, want 3s", cmd.WaitDelay)
+	}
+	if cmd.Cancel == nil {
+		t.Fatalf("Cancel = nil, want process killer func")
+	}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel before Start error = %v, want nil", err)
+	}
+}
