@@ -1919,3 +1919,102 @@ func TestEngineClassifierWiring(t *testing.T) {
 		})
 	})
 }
+
+func TestEngineForkEscalation(t *testing.T) {
+	t.Parallel()
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+	newForkEng := func(t *testing.T, handler http.HandlerFunc) (*Engine, *fakeForge, *[]string) {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		clf, err := classifier.NewClient(config.ClassifierConfig{
+			Primary: config.ClassifierBackendConfig{URL: srv.URL},
+			Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		cfg := &config.Config{
+			Policy: config.PolicyConfig{
+				OrdinaryMaxDiffBytes: int64Ptr(10000), OrdinaryMaxFiles: intPtr(10),
+				BudgetSeconds: intPtr(300), StepTimeoutSeconds: intPtr(120),
+				FallbackMarginSeconds: intPtr(30), FirstProgressTimeoutSeconds: intPtr(60), IdleTimeoutSeconds: intPtr(60),
+				AllowForkReviews: true, ForkReviewRepositories: []string{testRepo},
+				ForkAllowedReviewers: []string{"prot1", "prot2"},
+			},
+			Reviewers: map[string]config.ReviewerConfig{
+				"ord":   {Kind: "direct", BaseURL: "https://ord.example.test/v1", Model: "m-ord"},
+				"prot1": {Kind: "direct", BaseURL: "https://p1.example.test/v1", Model: "m-p1"},
+				"prot2": {Kind: "direct", BaseURL: "https://p2.example.test/v1", Model: "m-p2"},
+			},
+			Routing: config.RoutingConfig{
+				DefaultReviewer: "ord", TierOrdinaryChain: []string{"ord"},
+				TierProtectedStage1Chain: []string{"prot1"}, TierProtectedStage2Chain: []string{"prot2"},
+			},
+		}
+		var called []string
+		router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+			called = append(called, name)
+			return &fakeReviewer{result: approveResult()}, nil
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ff := newFakeForge(t)
+		ff.pr.IsFork = true
+		ff.pr.HeadRepoFullName = "fork-user/example-repo"
+		eng, err := New(Options{Forge: ff, Router: router, Classifier: clf, Policy: &cfg.Policy, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng, ff, &called
+	}
+
+	t.Run("escalated_fork_completes_and_posts", func(t *testing.T) {
+		t.Parallel()
+		eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(*called, ",") != "prot1,prot2" || ff.postReviewCalls != 1 {
+			t.Fatalf("res=%+v err=%v called=%v posts=%d", res, err, *called, ff.postReviewCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+	}{
+		{"below_threshold", http.StatusOK, `{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.1}}}`},
+		{"http_500", http.StatusInternalServerError, ""},
+	} {
+		t.Run(tc.name+"_refuses_step5", func(t *testing.T) {
+			t.Parallel()
+			eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+			if len(*called) != 0 || ff.postReviewCalls != 0 {
+				t.Fatalf("called=%v posts=%d, want none", *called, ff.postReviewCalls)
+			}
+		})
+	}
+
+	t.Run("refresh_only_refuses_without_classifier_call", func(t *testing.T) {
+		t.Parallel()
+		var clfCalls atomic.Int32
+		eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+			clfCalls.Add(1)
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		})
+		_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview, RefreshOnly: true})
+		assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+		if clfCalls.Load() != 0 || len(*called) != 0 || ff.postReviewCalls != 0 {
+			t.Fatalf("clfCalls=%d called=%v posts=%d, want all 0", clfCalls.Load(), *called, ff.postReviewCalls)
+		}
+	})
+}

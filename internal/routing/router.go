@@ -122,8 +122,9 @@ func (r *Router) Fingerprint() (string, error) {
 
 // ValidateForkRoute verifies before clean-refresh or model execution that a
 // fork pull request has at least one allowed reviewer in its effective route
-// (and in protected stage 2 when configured).
-func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string) error {
+// (and in protected stage 2 when configured). When forceProtected is true,
+// validation checks the protected tier chains regardless of deterministic tier.
+func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string, forceProtected bool) error {
 	if !isFork {
 		return nil
 	}
@@ -132,6 +133,9 @@ func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFor
 		return err
 	}
 	decision := Classify(changedPaths, diffBytes, r.cfg.Policy)
+	if forceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+	}
 	var rawChain []string
 	switch decision.Tier {
 	case TierDocs:

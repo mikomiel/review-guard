@@ -704,26 +704,26 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 
 	cfg.Policy.ForkAllowedReviewers = []string{"primary"}
 	rFork, _ := NewRouter(cfg, noopFactory)
-	if err := rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, false, "secondary"); err != nil {
+	if err := rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, false, "secondary", false); err != nil {
 		t.Fatalf("non-fork should bypass fork route validation: %v", err)
 	}
-	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "primary"); err != nil {
+	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "primary", false); err != nil {
 		t.Fatalf("allowed override failed: %v", err)
 	}
-	assertRefusal(t, rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "secondary"), contract.RefusalForkReviewerRefused)
-	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, ""); err != nil {
+	assertRefusal(t, rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "secondary", false), contract.RefusalForkReviewerRefused)
+	if err := rFork.ValidateForkRoute([]string{"main.go"}, 10, true, "", false); err != nil {
 		t.Fatalf("allowed ordinary chain failed: %v", err)
 	}
 	// Stage 1 ("primary") is allowed, Stage 2 ("stage2") is not.
-	assertRefusal(t, rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+	assertRefusal(t, rFork.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, "", false), contract.RefusalForkReviewerRefused)
 
 	cfg.Policy.ForkAllowedReviewers = []string{"stage2"}
 	rStage1Blocked, _ := NewRouter(cfg, noopFactory)
-	assertRefusal(t, rStage1Blocked.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+	assertRefusal(t, rStage1Blocked.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, "", false), contract.RefusalForkReviewerRefused)
 
 	cfg.Policy.ForkAllowedReviewers = []string{"primary", "stage2"}
 	rBothOK, _ := NewRouter(cfg, noopFactory)
-	if err := rBothOK.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, ""); err != nil {
+	if err := rBothOK.ValidateForkRoute([]string{"internal/auth/a.go"}, 10, true, "", false); err != nil {
 		t.Fatalf("allowed protected stage1+stage2 failed: %v", err)
 	}
 
@@ -738,11 +738,11 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 		t.Fatal("unconfined CLI reviewer must never run for fork PRs")
 		return nil, nil
 	})
-	assertRefusal(t, rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, true, ""), contract.RefusalForkReviewerRefused)
+	assertRefusal(t, rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, true, "", false), contract.RefusalForkReviewerRefused)
 	_, err = rUnconfined.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true})
 	assertRefusal(t, err, contract.RefusalForkReviewerRefused)
 	// Non-fork PRs still accept unconfined CLI reviewers.
-	if err := rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, false, "cli_unconfined"); err != nil {
+	if err := rUnconfined.ValidateForkRoute([]string{"main.go"}, 10, false, "cli_unconfined", false); err != nil {
 		t.Fatalf("non-fork should allow unconfined CLI: %v", err)
 	}
 
@@ -754,7 +754,7 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 			return approveVerdict("m-bwrap", 5), nil
 		}), nil
 	})
-	if err := rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, ""); err != nil {
+	if err := rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, "", false); err != nil {
 		t.Fatalf("mixed chain with bwrap should pass ValidateForkRoute: %v", err)
 	}
 	res, err := rMixed.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true})
@@ -764,9 +764,23 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 	if res.ReviewerUsed != "cli_bwrap" || !slices.Equal(called, []string{"cli_bwrap"}) {
 		t.Fatalf("fork Run used %q (called=%v), want [cli_bwrap]", res.ReviewerUsed, called)
 	}
-	assertRefusal(t, rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, "cli_unconfined"), contract.RefusalForkReviewerRefused)
+	assertRefusal(t, rMixed.ValidateForkRoute([]string{"main.go"}, 10, true, "cli_unconfined", false), contract.RefusalForkReviewerRefused)
 	_, err = rMixed.Run(context.Background(), RunRequest{ChangedPaths: []string{"main.go"}, DiffBytes: 10, IsFork: true, OverrideReviewer: "cli_unconfined"})
 	assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+
+	// forceProtected checks protected stage 1 + stage 2 even when ordinary is disallowed.
+	escCfg := baseTestConfig()
+	escCfg.Reviewers["ord_only"] = config.ReviewerConfig{Kind: "direct", BaseURL: "https://ord.example.test/v1", Model: "m-ord"}
+	escCfg.Routing.TierOrdinaryChain = []string{"ord_only"}
+	escCfg.Policy.ForkAllowedReviewers = []string{"primary", "stage2"}
+	rEsc, _ := NewRouter(escCfg, noopFactory)
+	assertRefusal(t, rEsc.ValidateForkRoute([]string{"main.go"}, 10, true, "", false), contract.RefusalForkReviewerRefused)
+	if err := rEsc.ValidateForkRoute([]string{"main.go"}, 10, true, "", true); err != nil {
+		t.Fatalf("forceProtected with allowed stage1+stage2 failed: %v", err)
+	}
+	escCfg.Policy.ForkAllowedReviewers = []string{"primary"}
+	rEscS2Blocked, _ := NewRouter(escCfg, noopFactory)
+	assertRefusal(t, rEscS2Blocked.ValidateForkRoute([]string{"main.go"}, 10, true, "", true), contract.RefusalForkReviewerRefused)
 }
 
 func TestForceProtectedEscalation(t *testing.T) {

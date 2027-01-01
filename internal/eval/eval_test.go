@@ -312,3 +312,26 @@ func TestPrepareRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareRejectsRoutingWithEscalateOnly(t *testing.T) {
+	t.Parallel()
+	corpus := &Corpus{Cases: []Case{{ID: "a", Kind: KindClean, Title: "t", Base: map[string]string{"x.go": "1"}, Head: map[string]string{"x.go": "2"}}}}
+	factory := func(string) (reviewer.Reviewer, error) { return nil, errors.New("unused") }
+	cfg := func(mode string) *config.Config {
+		return &config.Config{
+			Reviewers:  map[string]config.ReviewerConfig{"r1": {Kind: "direct", MaxTurns: 1}},
+			Routing:    config.RoutingConfig{DefaultReviewer: "r1"},
+			Classifier: config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: "https://clf.example.test"}, Tier: config.ClassifierTaskConfig{Mode: mode}},
+		}
+	}
+	_, err := Prepare(t.Context(), Options{Config: cfg("escalate_only"), Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus})
+	if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalConfigInvalid {
+		t.Fatalf("@routing + escalate_only: err = %v, want CONFIG_INVALID", err)
+	}
+	if _, err := Prepare(t.Context(), Options{Config: cfg("escalate_only"), Reviewers: []string{"r1"}, Runs: 1, Factory: factory, Corpus: corpus}); err != nil {
+		t.Fatalf("explicit reviewer + escalate_only: %v", err)
+	}
+	if _, err := Prepare(t.Context(), Options{Config: cfg("shadow"), Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus}); err != nil {
+		t.Fatalf("@routing + shadow: %v", err)
+	}
+}
