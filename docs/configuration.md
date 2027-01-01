@@ -207,6 +207,23 @@ Set `api_key_env` (normally `MISTRAL_API_KEY`) and use a built-in model alias.
 [WHY-012](decisions/WHY-WE-DO-IT.md#why-012-vibe-gets-one-read-tool-and-a-private-configuration)
 gives the reasons.
 
+An `APPROVE` counts only with the proof that the model got every line of
+`candidate.diff` from its read tool before it started the answer:
+
+| Kind | `APPROVE` |
+| --- | --- |
+| `claude`, `pi`, `vibe` | Counts when the text that the read tool returned covers the whole diff. |
+| `codex`, `command` | Never counts, because these kinds cannot prove what the model got. They can only request changes. |
+
+An `APPROVE` without the proof ends with `VERDICT_INCOMPLETE`, and the next reviewer
+in the chain runs, unless the model wrote a complete rejection earlier in the same run.
+Each chain needs a `direct`, `claude`, `pi` or `vibe` reviewer, or it can never approve;
+`doctor` warns about such a chain. Stage 1 and stage 2 of `tier_protected` are two
+chains, and stage 2 starts only after a valid answer from stage 1. So with only `codex` or `command` in stage 1, no protected change can be
+approved. A change with a diff line that is longer than the read tool can return needs
+the `direct` reviewer. See
+[WHY-018](decisions/WHY-WE-DO-IT.md#why-018-a-cli-reviewer-approves-only-with-proof-from-its-own-read-tool).
+
 ## `[routing]`
 
 Every non-empty reviewer name referenced in `[routing]` must exist in
@@ -328,8 +345,8 @@ be cut. When nothing else blocks, the review becomes `APPROVE`.
 These are never demoted: a `BLOCKER`, an earlier finding that is `still_present`,
 a finding without a path or on a path that is protected or not changed, and any
 finding in `tier_protected` or in a run with `--reviewer`. Nothing is demoted when
-the reviewer did not prove that it read the whole diff. Today only the `direct`
-reviewer gives this proof. Only `--post review` counts and demotes. A rejection
+the reviewer did not prove that it read the whole diff; `codex` and `command` never
+give this proof. Only `--post review` counts and demotes. A rejection
 counts after the forge confirms the posted review. A posted approval resets the
 count; a clean refresh does not change it. Each reviewer identity has its own count.
 

@@ -28,6 +28,9 @@ const (
 	testUnlisted = "test-unlisted-secret-value"
 )
 
+// The reader of a kind without a proof.
+var reduceNDJSONStream = (*diffProof)(nil).reduceStream
+
 func TestMain(m *testing.M) {
 	idx := slices.Index(os.Args, helperFlag)
 	if idx >= 0 && idx+1 < len(os.Args) {
@@ -39,6 +42,7 @@ func TestMain(m *testing.M) {
 
 func runHelperProcess(mode string, args []string) {
 	approveJSON := `{"verdict":"APPROVE","verdict_basis":"ok","files_read":[{"path":"hallucinated.go","start_line":1,"end_line":1}]}`
+	blocker := []contract.Finding{{Severity: contract.SeverityBlocker, Summary: "s"}}
 
 	switch mode {
 	case "grandchild":
@@ -67,7 +71,9 @@ func runHelperProcess(mode string, args []string) {
 			_, _ = fmt.Fprintln(os.Stderr, "MY_CLI_KEY missing")
 			os.Exit(12)
 		}
-		_, _ = os.Stdout.WriteString(approveJSON)
+		// A command reviewer cannot approve, so the verdict is a rejection.
+		vBytes, _ := contract.MarshalDeterministicJSON(contract.Verdict{Verdict: contract.VerdictRequestChanges, Findings: blocker})
+		_, _ = os.Stdout.Write(vBytes)
 		os.Exit(0)
 
 	case "stderr-leak":
@@ -123,7 +129,7 @@ func runHelperProcess(mode string, args []string) {
 			"user_prompt":   os.Getenv("REVIEW_GUARD_USER_PROMPT_FILE"),
 		}
 		data, _ := json.Marshal(rec)
-		v := contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: string(data)}
+		v := contract.Verdict{Verdict: contract.VerdictRequestChanges, VerdictBasis: string(data), Findings: blocker}
 		vBytes, _ := contract.MarshalDeterministicJSON(v)
 		_, _ = os.Stdout.Write(vBytes)
 		os.Exit(0)
@@ -286,7 +292,7 @@ func TestAllowlistedEnvAndStderrRedaction(t *testing.T) {
 		SnapshotDir: snap,
 		UserPrompt:  "review",
 	})
-	if err != nil || res.Verdict.Verdict != contract.VerdictApprove {
+	if err != nil || res.Verdict.Verdict != contract.VerdictRequestChanges {
 		t.Fatalf("check-env failed: res=%+v err=%v", res, err)
 	}
 
@@ -353,7 +359,7 @@ func TestNDJSONStreamReducerOverflowAndZeroUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	snap := t.TempDir()
+	snap := snapshotWithDiff(t, "") // an empty diff needs no read
 
 	// NDJSON reducer extracts files_read, usage, model, ignores init boilerplate,
 	// invokes OnTurnStart on turn.started, and overrides hallucinated files_read.
@@ -463,7 +469,7 @@ func TestSecretInSuccessfulOutputRefused(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	t.Setenv("MY_CLI_KEY", testAPIKey)
-	snap := t.TempDir()
+	snap := snapshotWithDiff(t, "") // an empty diff needs no read
 
 	for _, tc := range []struct {
 		name   string

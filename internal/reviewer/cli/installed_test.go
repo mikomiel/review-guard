@@ -193,28 +193,48 @@ func installedReviewer(t *testing.T, kind string, turns []scriptedTurn) (*Adapte
 //
 //	REVIEW_GUARD_TEST_PI=/usr/bin/pi go test -run Installed ./internal/reviewer/cli
 func TestInstalledProgramGivesAVerdict(t *testing.T) {
-	for kind, tc := range map[string]struct {
-		read      scriptedCall
-		answer    scriptedTurn
-		wantFiles int
+	rejection := strings.NewReplacer(`"APPROVE"`, `"REQUEST_CHANGES"`, `"findings":[]`,
+		`"findings":[{"severity":"BLOCKER","path":"a.txt","line":1,"summary":"s","detail":"","suggestion":""}]`).Replace(completeVerdict)
+	for name, tc := range map[string]struct {
+		kind       string
+		read       string // the read tool, and its arguments for a path
+		args       string
+		unread     bool // the model does not read candidate.diff
+		answer     scriptedTurn
+		want       contract.VerdictDecision // empty: the APPROVE is refused
+		wantDetail string
+		wantFiles  int
 	}{
 		"claude": {
-			read:      scriptedCall{"Read", `{"file_path":"$SNAPSHOT/repository/a.txt"}`},
-			answer:    scriptedTurn{calls: []scriptedCall{{"StructuredOutput", completeVerdict}}},
-			wantFiles: 1,
+			kind: "claude", read: "Read", args: `{"file_path":"$SNAPSHOT/$PATH"}`,
+			answer: scriptedTurn{calls: []scriptedCall{{"StructuredOutput", completeVerdict}}},
+			want:   contract.VerdictApprove, wantFiles: 2,
+		},
+		"claude, unread diff": {
+			kind: "claude", read: "Read", args: `{"file_path":"$SNAPSHOT/$PATH"}`, unread: true,
+			answer:     scriptedTurn{calls: []scriptedCall{{"StructuredOutput", completeVerdict}}},
+			wantDetail: "not read: 1-7",
 		},
 		"codex": {
-			read:   scriptedCall{"exec_command", `{"cmd":"cat repository/a.txt"}`},
-			answer: scriptedTurn{text: completeVerdict},
+			kind: "codex", read: "exec_command", args: `{"cmd":"cat $PATH"}`,
+			answer: scriptedTurn{text: completeVerdict}, wantDetail: `"codex" cannot prove`,
+		},
+		"codex, rejection": {
+			kind: "codex", read: "exec_command", args: `{"cmd":"cat $PATH"}`,
+			answer: scriptedTurn{text: rejection}, want: contract.VerdictRequestChanges,
 		},
 		"pi": {
-			read:      scriptedCall{"read", `{"path":"repository/a.txt"}`},
-			answer:    scriptedTurn{text: completeVerdict},
-			wantFiles: 1,
+			kind: "pi", read: "read", args: `{"path":"$PATH"}`,
+			answer: scriptedTurn{text: completeVerdict}, want: contract.VerdictApprove, wantFiles: 2,
+		},
+		"pi, unread diff": {
+			kind: "pi", read: "read", args: `{"path":"$PATH"}`, unread: true,
+			answer: scriptedTurn{text: completeVerdict}, wantDetail: "not read: 1-7",
 		},
 	} {
-		t.Run(kind, func(t *testing.T) {
-			snap := t.TempDir()
+		t.Run(name, func(t *testing.T) {
+			// The programs must return these line ends and the invalid byte as diffproof.go expects.
+			snap := snapshotWithDiff(t, strings.NewReplacer("-old", "-old\r\r", "+new", "+n\xffw\r").Replace(recordedDiff))
 			repo := filepath.Join(snap, "repository")
 			if err := os.Mkdir(repo, 0o700); err != nil {
 				t.Fatal(err)
@@ -228,26 +248,39 @@ func TestInstalledProgramGivesAVerdict(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			tc.read.args = strings.ReplaceAll(tc.read.args, "$SNAPSHOT", snap)
-			a, requests := installedReviewer(t, kind, []scriptedTurn{{calls: []scriptedCall{tc.read}}, tc.answer})
+			readTurn := func(path string) scriptedTurn {
+				args := strings.NewReplacer("$SNAPSHOT", snap, "$PATH", path).Replace(tc.args)
+				return scriptedTurn{calls: []scriptedCall{{tc.read, args}}}
+			}
+			turns := []scriptedTurn{readTurn("repository/a.txt")}
+			if !tc.unread {
+				turns = append(turns, readTurn(candidateDiffFile))
+			}
+			turns = append(turns, tc.answer)
+			a, requests := installedReviewer(t, tc.kind, turns)
 			res, err := a.Review(context.Background(), reviewer.Request{
 				SnapshotDir:  snap,
 				SystemPrompt: "synthetic system prompt",
 				UserPrompt:   "Review the change.",
 				Timeout:      time.Minute,
 			})
-			if err != nil {
+			if tc.want == "" {
+				if ref := assertRefusal(t, err, contract.RefusalVerdictIncomplete); !strings.Contains(ref.Detail, tc.wantDetail) {
+					t.Fatalf("detail = %q, want %q in it", ref.Detail, tc.wantDetail)
+				}
+			} else if err != nil {
 				t.Fatalf("Review: %v", err)
 			}
-			if res.Verdict.Verdict != contract.VerdictApprove || len(res.FilesRead) != tc.wantFiles {
-				t.Fatalf("verdict = %+v", res.Verdict)
+			if res.Verdict.Verdict != tc.want || len(res.FilesRead) != tc.wantFiles || res.DiffRead != (tc.want == contract.VerdictApprove) {
+				t.Fatalf("diff read = %v, verdict = %+v", res.DiffRead, res.Verdict)
 			}
-			if u := res.Usage; u.InputTokens != 200 || u.OutputTokens != 40 || u.ToolCalls != 1 {
+			n := int64(len(turns)) // the last turn has no call of a read tool
+			if u := res.Usage; u.InputTokens != 100*n || u.OutputTokens != 20*n || int64(u.ToolCalls) != n-1 {
 				t.Errorf("usage = %+v", u)
 			}
 			got := requests()
-			if len(got) != 2 {
-				t.Fatalf("got %d model requests, want 2", len(got))
+			if len(got) != len(turns) {
+				t.Fatalf("got %d model requests, want %d", len(got), len(turns))
 			}
 			if !strings.Contains(fmt.Sprint(got[0]), "synthetic system prompt") {
 				t.Error("the model did not get the system prompt")

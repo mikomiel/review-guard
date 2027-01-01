@@ -67,11 +67,12 @@ func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgr
 	return streamResult{finalText: string(trimmed), sawProgressEvnt: true, answered: true}, nil
 }
 
-// reduceNDJSONStream processes NDJSON events line-by-line in constant memory,
+// reduceStream processes NDJSON events line-by-line in constant memory,
 // bounding both single-line length and total stdout bytes, extracting tool
 // files_read entries, accumulating usage, signaling OnProgress only on real
-// tool/message events, and capturing the latest final verdict text.
-func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (out streamResult, err error) {
+// tool/message events, and capturing the latest final verdict text. A p that is
+// not nil also collects the proof of the read.
+func (p *diffProof) reduceStream(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (out streamResult, err error) {
 	seenFiles := make(map[contract.FileRead]struct{})
 	seenCalls := make(map[string]struct{})
 	pendingReads := make(map[string]contract.FileRead)
@@ -79,7 +80,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, onProgres
 	defer out.settleUsage() // a refused run was paid for too
 
 	totalBytes, err := eachNDJSONLine(ctx, r, limit, func(line []byte) error {
-		return applyNDJSONLine(line, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart)
+		return applyNDJSONLine(line, &out, p, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart)
 	})
 	if err != nil {
 		return out, err
@@ -205,11 +206,12 @@ func readBoundedLine(br *bufio.Reader, maxLen int64) (line []byte, eof bool, ove
 	}
 }
 
-func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead, onProgress, onTurnStart func()) error {
+func applyNDJSONLine(line []byte, out *streamResult, proof *diffProof, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead, onProgress, onTurnStart func()) error {
 	var ev map[string]any
 	if err := json.Unmarshal(line, &ev); err != nil {
 		return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer emitted invalid NDJSON event")
 	}
+	proof.observe(ev)
 
 	evType, _ := ev["type"].(string)
 	lowerType := strings.ToLower(evType)

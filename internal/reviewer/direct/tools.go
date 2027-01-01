@@ -17,12 +17,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/reviewer"
 )
 
 const (
@@ -244,29 +244,8 @@ func (t *Toolbox) unreadLines(rel string) (string, error) {
 	t.mu.Lock()
 	reads := slices.Clone(t.readRanges)
 	t.mu.Unlock()
-	slices.SortFunc(reads, func(a, b contract.FileRead) int {
-		return cmp.Compare(a.StartLine, b.StartLine)
-	})
-
-	var gaps []string
-	next := 1 // first line not yet covered
-	addGap := func(last int) {
-		switch {
-		case last == next:
-			gaps = append(gaps, strconv.Itoa(next))
-		case last > next:
-			gaps = append(gaps, fmt.Sprintf("%d-%d", next, last))
-		}
-	}
-	for _, fr := range reads {
-		if fr.Path != rel || fr.StartLine == 0 {
-			continue
-		}
-		addGap(fr.StartLine - 1)
-		next = max(next, fr.EndLine+1)
-	}
-	addGap(total)
-	return strings.Join(gaps, ", "), nil
+	reads = slices.DeleteFunc(reads, func(fr contract.FileRead) bool { return fr.Path != rel })
+	return reviewer.UnreadLines(reads, total), nil
 }
 
 // countLines counts the lines of rel the same way read numbers them.
