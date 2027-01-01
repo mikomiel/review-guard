@@ -320,10 +320,11 @@ be cut. When nothing else blocks, the review becomes `APPROVE`.
 
 These are never demoted: a `BLOCKER`, an earlier finding that is `still_present`,
 a finding without a path or on a path that is protected or not changed, and any
-finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
-counts and demotes. A rejection counts after the forge confirms the posted
-review. A posted approval resets the count; a clean refresh does not change it.
-Each reviewer identity has its own count.
+finding in `tier_protected` or in a run with `--reviewer`. Nothing is demoted when
+the reviewer did not prove that it read the whole diff. Today only the `direct`
+reviewer gives this proof. Only `--post review` counts and demotes. A rejection
+counts after the forge confirms the posted review. A posted approval resets the
+count; a clean refresh does not change it. Each reviewer identity has its own count.
 
 The stop rule does not run for pull requests from forks, because these write no
 receipt: their rejections are not counted, and no finding is demoted.
