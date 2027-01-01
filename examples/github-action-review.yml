@@ -6,8 +6,8 @@
 # config stays trusted and pull request contents are fetched only as an isolated
 # read-only snapshot tarball.
 #
-# Replace the pinned commit SHA below with the tagged release commit SHA once a
-# release is published.
+# Pinned to release v0.2.0. Update both the commit SHA and version together
+# when upgrading to a newer release tag.
 
 name: vethead example
 
@@ -85,9 +85,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: mikomiel/vethead/.github/workflows/reusable-review.yml@d337d1c32fd062c0464e8db8de21d97e1e2ae1cf
+    uses: mikomiel/vethead/.github/workflows/reusable-review.yml@8e60ec2407b1d7edbd2ff099e28aa1c3c53d8b63 # v0.2.0
     with:
-      version: "0.1.0"
+      version: "0.2.0"
       config: ".github/vethead.toml"
       repository: "example-org/example-repo"
       pull-request: ${{ needs.target.outputs.pr }}
