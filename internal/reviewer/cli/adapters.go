@@ -204,7 +204,14 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 
 	v := *parsed
 	var filesRead []contract.FileRead
-	if a.cfg.Kind != "command" {
+	switch a.cfg.Kind {
+	case "command":
+		filesRead = slices.Clone(v.FilesRead)
+	case "codex":
+		// It reads files with shell commands, so there is no record of the reads.
+		// An empty record would say that it read nothing.
+		v.FilesRead = nil
+	default:
 		if len(streamRes.filesRead) > 0 {
 			filesRead = slices.Clone(streamRes.filesRead)
 			v.FilesRead = slices.Clone(streamRes.filesRead)
@@ -212,8 +219,6 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 			filesRead = []contract.FileRead{}
 			v.FilesRead = []contract.FileRead{}
 		}
-	} else {
-		filesRead = slices.Clone(v.FilesRead)
 	}
 
 	model := streamRes.model

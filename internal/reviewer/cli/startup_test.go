@@ -104,7 +104,7 @@ func TestVerdictSchemaIsValidInStrictMode(t *testing.T) {
 }
 
 // The streams come from claude 2.1.358, codex-cli 0.180.0 and pi 1.12.0 with a
-// scripted model. Names, times and tool lists are replaced or shortened.
+// scripted model. Names, times, cache counts and tool lists are replaced or shortened.
 func TestRealStreamsGiveAVerdict(t *testing.T) {
 	for kind, want := range map[string]struct {
 		model string
@@ -112,9 +112,8 @@ func TestRealStreamsGiveAVerdict(t *testing.T) {
 		files []contract.FileRead
 	}{
 		"claude": {"claude-sonnet-4-5", contract.Usage{InputTokens: 200, OutputTokens: 40, ToolCalls: 1}, []contract.FileRead{{Path: "/snapshot/candidate.diff"}}},
-		"codex":  {"", contract.Usage{InputTokens: 200, OutputTokens: 40}, nil},
-		// pi names its token counts in another way, so they are not read yet.
-		"pi": {"scripted", contract.Usage{ToolCalls: 1}, []contract.FileRead{{Path: "candidate.diff"}}},
+		"codex":  {"", contract.Usage{InputTokens: 130, OutputTokens: 40, CacheReadTokens: 60, CacheWriteTokens: 10, ToolCalls: 1}, nil},
+		"pi":     {"scripted", contract.Usage{InputTokens: 130, OutputTokens: 40, CacheReadTokens: 60, CacheWriteTokens: 10, ToolCalls: 1}, []contract.FileRead{{Path: "candidate.diff"}}},
 	} {
 		t.Run(kind, func(t *testing.T) {
 			f, err := os.Open(filepath.Join("testdata", kind+".ndjson"))
@@ -134,5 +133,26 @@ func TestRealStreamsGiveAVerdict(t *testing.T) {
 				t.Fatalf("model=%q usage=%+v files=%+v answered=%v", got.model, got.usage, got.filesRead, got.answered)
 			}
 		})
+	}
+}
+
+// codex reads files with shell commands, so the adapter has no record of the
+// reads. The list that the model claims must not take its place.
+func TestCodexHasNoReadRecord(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := `{"verdict":"APPROVE","verdict_basis":"ok","files_read":[{"path":"candidate.diff"}]}`
+	stream := `{"type":"item.completed","item":{"id":"i","type":"agent_message","text":` + quoted(claim) + `}}
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+`
+	a, err := New(config.ReviewerConfig{Kind: "codex", Binary: exe, Args: helperArgs("replay", stream, "ok")}, Options{TempBaseDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "p"})
+	if err != nil || res.FilesRead != nil || res.Verdict.FilesRead != nil {
+		t.Fatalf("result = %+v, err = %v", res, err)
 	}
 }

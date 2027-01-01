@@ -242,6 +242,9 @@ func TestInstalledProgramGivesAVerdict(t *testing.T) {
 			if res.Verdict.Verdict != contract.VerdictApprove || len(res.FilesRead) != tc.wantFiles {
 				t.Fatalf("verdict = %+v", res.Verdict)
 			}
+			if u := res.Usage; u.InputTokens != 200 || u.OutputTokens != 40 || u.ToolCalls != 1 {
+				t.Errorf("usage = %+v", u)
+			}
 			got := requests()
 			if len(got) != 2 {
 				t.Fatalf("got %d model requests, want 2", len(got))
@@ -252,7 +255,7 @@ func TestInstalledProgramGivesAVerdict(t *testing.T) {
 			if !strings.Contains(fmt.Sprint(got[1]), "synthetic marker") {
 				t.Error("the model did not get the file from its read call")
 			}
-			if strings.Contains(fmt.Sprint(got[1]), "project instruction") {
+			if strings.Contains(fmt.Sprint(got), "project instruction") {
 				t.Error("the program gave the model an instruction file of the reviewed repository")
 			}
 			home := os.DirFS(os.Getenv("HOME"))
