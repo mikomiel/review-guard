@@ -26,7 +26,7 @@ If you have the result that "Revisit when" names, open an issue with the numbers
 - **Decision:** review-guard produces review verdicts and posts framed reviews. It never
   merges, pushes commits, changes branch rules or edits existing reviews.
 - **Why:** Merging and branch protection are left to the forge gate, such as
-  ExactMerge, and authorized maintainers.
+  merge-guard, and authorized maintainers.
 - **Rejected:** not recorded
 - **Evidence:** [architecture](../architecture.md),
   [SECURITY.md](../../SECURITY.md#trust-boundaries),
