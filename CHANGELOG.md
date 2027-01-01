@@ -1,0 +1,58 @@
+# Changelog
+
+## [0.2.0](https://github.com/mikomiel/review-guard/compare/v0.1.0...v0.2.0) (2027-01-01)
+
+
+### Features
+
+* **actions:** add composite GitHub Action and fork-safe reusable workflow ([#36](https://github.com/mikomiel/review-guard/issues/36)) ([29c83f1](https://github.com/mikomiel/review-guard/commit/29c83f17616967a91e078e0462963db54bd01876))
+* add durable review receipts and a rejection stop rule ([#32](https://github.com/mikomiel/review-guard/issues/32)) ([f26fdf6](https://github.com/mikomiel/review-guard/commit/f26fdf6b8be5450403b85283bf76d41ad8da9fbd))
+* add immutable snapshot builder, canonical prompt/rubric, structured verdict validator, and Reviewed-Head framer ([#26](https://github.com/mikomiel/review-guard/issues/26)) ([32b8b02](https://github.com/mikomiel/review-guard/commit/32b8b027d697fde31268a668908a41864be2f6eb))
+* add refusal contract, strict TOML configuration loader, and config init command ([#22](https://github.com/mikomiel/review-guard/issues/22)) ([afb876c](https://github.com/mikomiel/review-guard/commit/afb876c392511249478b94bf5e1caeb19946b3f1))
+* **classifier:** add fail-open primary/failover HTTP client with health gate and cooldown ([#71](https://github.com/mikomiel/review-guard/issues/71)) ([aa7a29a](https://github.com/mikomiel/review-guard/commit/aa7a29a8ff3e08dbefc615fd0e512b2230390636))
+* **classifier:** add S3_no_prose_stat_hunks and severity state builders ([#62](https://github.com/mikomiel/review-guard/issues/62)) ([acfc58e](https://github.com/mikomiel/review-guard/commit/acfc58e0f9e1a83b7d7751a3b76b8eb6bb1c50c1))
+* **cli:** wire forgejo adapter into review, verify, doctor, and mcp ([#75](https://github.com/mikomiel/review-guard/issues/75)) ([5f9b9a6](https://github.com/mikomiel/review-guard/commit/5f9b9a603fd3421de093e4268f89efce6a661aa7))
+* **config:** add primary/failover classifier backends and per-task config ([#61](https://github.com/mikomiel/review-guard/issues/61)) ([5d93b3c](https://github.com/mikomiel/review-guard/commit/5d93b3c5e936f7584804b6121fc2dd99799b7fa5))
+* **container/docs:** add non-root Containerfile, GHCR release job, and self-hosting guides ([#55](https://github.com/mikomiel/review-guard/issues/55)) ([3b851be](https://github.com/mikomiel/review-guard/commit/3b851be36b1a965f475a0ba27c60f2cf80893024))
+* **contract:** add shared outcome enum, blocking-first framing, and version --short ([#74](https://github.com/mikomiel/review-guard/issues/74)) ([629fb48](https://github.com/mikomiel/review-guard/commit/629fb481cd1a5182907892a796e9a8695ba8be8b))
+* **daemon/poll:** add label-triggered and clean-refresh GitHub poller ([#37](https://github.com/mikomiel/review-guard/issues/37)) ([d68fad3](https://github.com/mikomiel/review-guard/commit/d68fad35a9147db3853e0b73bb68f43049494c87)), refs [#13](https://github.com/mikomiel/review-guard/issues/13)
+* **daemon/serve:** add hardened HMAC-SHA256 webhook server and serve CLI ([#48](https://github.com/mikomiel/review-guard/issues/48)) ([96c783c](https://github.com/mikomiel/review-guard/commit/96c783c7b3acce525f8869e709f3fa1b6204fa06))
+* **daemon:** enforce provenance-checked skip_labels in webhook server ([#89](https://github.com/mikomiel/review-guard/issues/89)) ([13d3e83](https://github.com/mikomiel/review-guard/commit/13d3e83329e59e4fa706aae413422c737b62997d))
+* **engine:** implement review engine, init-app, doctor, and review CLI ([#29](https://github.com/mikomiel/review-guard/issues/29)) ([65032c3](https://github.com/mikomiel/review-guard/commit/65032c378888f9614770e4cb0ab5cc2597058020))
+* **engine:** keep review receipts and apply the stop rule ([#42](https://github.com/mikomiel/review-guard/issues/42)) ([18d5b01](https://github.com/mikomiel/review-guard/commit/18d5b011c3db7acbbfeb78f10a52cdb15a74bad1)), refs [#16](https://github.com/mikomiel/review-guard/issues/16)
+* **engine:** wire optional tier escalation and advisory severity classifier ([#77](https://github.com/mikomiel/review-guard/issues/77)) ([0edfa72](https://github.com/mikomiel/review-guard/commit/0edfa723771d888c917100eb7b1560d4172917e1))
+* **eval:** compare two reports with a paired difference ([#66](https://github.com/mikomiel/review-guard/issues/66)) ([2e3ba13](https://github.com/mikomiel/review-guard/commit/2e3ba130a8aeef4b9d768dc39447f4b2e9c81e11))
+* **eval:** read cases from commit pairs of a local repository ([#67](https://github.com/mikomiel/review-guard/issues/67)) ([aca767b](https://github.com/mikomiel/review-guard/commit/aca767b117db728579cda0dbf7712d737c1c0e7e))
+* **eval:** report if the reviewer read the file of the defect ([#87](https://github.com/mikomiel/review-guard/issues/87)) ([449e8ab](https://github.com/mikomiel/review-guard/commit/449e8abfc961395a2d21476567b4f5d3d368b1c9))
+* **eval:** score reviewers on a local corpus of known cases ([#43](https://github.com/mikomiel/review-guard/issues/43)) ([066f899](https://github.com/mikomiel/review-guard/commit/066f89976ea564dde59b102ba27a089b2f882bc4))
+* **forge/forgejo:** add Forgejo API and bare-repo snapshot adapter ([#38](https://github.com/mikomiel/review-guard/issues/38)) ([3f17551](https://github.com/mikomiel/review-guard/commit/3f175512723d62b17737b04d7f1a19a4d4b75e75))
+* **github:** implement pure-Go RS256 App JWT, downscoped tokens, REST/GraphQL client, and verify CLI ([#28](https://github.com/mikomiel/review-guard/issues/28)) ([5981226](https://github.com/mikomiel/review-guard/commit/5981226e0f88ce992e9e56322f39ea1d2481e782))
+* **gitproof:** port clean-refresh commit proof and non-delegated change-request veto to Go ([#24](https://github.com/mikomiel/review-guard/issues/24)) ([f3864b5](https://github.com/mikomiel/review-guard/commit/f3864b544dc0794a435563e991224ac84b7eaa66))
+* **mcp:** add outcome metadata, embedded skill resource, and workflow prompts ([#78](https://github.com/mikomiel/review-guard/issues/78)) ([cad8252](https://github.com/mikomiel/review-guard/commit/cad82524c54e271c85f4a4af0a800a37e21683ab))
+* **mcp:** add stdio MCP server, client guides, skill, and PyPI wheel workflow ([#33](https://github.com/mikomiel/review-guard/issues/33)) ([d337d1c](https://github.com/mikomiel/review-guard/commit/d337d1c32fd062c0464e8db8de21d97e1e2ae1cf))
+* **prereview:** add local pre-review runner and config ([#85](https://github.com/mikomiel/review-guard/issues/85)) ([1fee453](https://github.com/mikomiel/review-guard/commit/1fee453f171194b6a40417ae7dde60edb6927d12))
+* **prereview:** add read-only local worktree inspector and secret-scan runner ([#63](https://github.com/mikomiel/review-guard/issues/63)) ([7af2702](https://github.com/mikomiel/review-guard/commit/7af270254d3309566b29331464cce746fd91f9be))
+* **prereview:** wire pre-review CLI command and live MCP tool ([#94](https://github.com/mikomiel/review-guard/issues/94)) ([8dea10d](https://github.com/mikomiel/review-guard/commit/8dea10d4a5d51f4a66a26cc08e180549488ef9e1))
+* **prompt:** add texts for some paths or repositories ([#76](https://github.com/mikomiel/review-guard/issues/76)) ([3c3b648](https://github.com/mikomiel/review-guard/commit/3c3b648d19e19c1b7e45c97c9af33f981cd76c09))
+* **prompt:** build the prompt for a local pre-review ([#70](https://github.com/mikomiel/review-guard/issues/70)) ([438de94](https://github.com/mikomiel/review-guard/commit/438de94566a4bb80476d2a8bdb4b03e2c22bb3c3))
+* **prompt:** give each review phase its own procedure ([#60](https://github.com/mikomiel/review-guard/issues/60)) ([386edcd](https://github.com/mikomiel/review-guard/commit/386edcdff46abe1d9293c823b96304d64c9283bc)), refs [#50](https://github.com/mikomiel/review-guard/issues/50)
+* **prompt:** load an own prompt profile from a file ([#53](https://github.com/mikomiel/review-guard/issues/53)) ([19246db](https://github.com/mikomiel/review-guard/commit/19246db0892b8001cc36f5bc32ba3b37ce387fdf))
+* **prompt:** read the review texts from an embedded profile ([#51](https://github.com/mikomiel/review-guard/issues/51)) ([0460550](https://github.com/mikomiel/review-guard/commit/04605509ff58b737bb6a5f5332122f6fabcec563))
+* **reviewer/cli:** add pluggable CLI harness adapters with process-group reaping ([#34](https://github.com/mikomiel/review-guard/issues/34)) ([f4ab56f](https://github.com/mikomiel/review-guard/commit/f4ab56fe7f6c3ab5283803dfc4f10efac3c43b11))
+* **reviewer/direct:** build pure-Go os.Root confined read-only LLM reviewer for OpenAI and Anthropic APIs ([#27](https://github.com/mikomiel/review-guard/issues/27)) ([73d69e2](https://github.com/mikomiel/review-guard/commit/73d69e2be6c7df7c4a9f663391783845ec7bf443))
+* **routing:** add 3-tier routing, 2-stage escalation, stall watchdogs, and fork-PR confinement ([#31](https://github.com/mikomiel/review-guard/issues/31)) ([9b13e2b](https://github.com/mikomiel/review-guard/commit/9b13e2bc90f9d729f872bbfdf8ec81dbe08fb195))
+* **triggers:** add provenance-checked skip_labels to poller ([#73](https://github.com/mikomiel/review-guard/issues/73)) ([060f1aa](https://github.com/mikomiel/review-guard/commit/060f1aa6684472a81eaecf5a89fde0ce3763ffb0))
+
+
+### Bug Fixes
+
+* **classifier:** strip trailing hunk context in tier payload and test timeout ([#84](https://github.com/mikomiel/review-guard/issues/84)) ([e80f8eb](https://github.com/mikomiel/review-guard/commit/e80f8ebe14cc5a53f4c9ca74ef21fcb161581d9e))
+* **cli:** make the vibe reviewer work with Vibe 3.2.10 ([#54](https://github.com/mikomiel/review-guard/issues/54)) ([a0375bc](https://github.com/mikomiel/review-guard/commit/a0375bc9598707992a91019e32832f323b05d4d7))
+* **daemon/cli:** refuse conflicting PRs in poller, webhook, and verify CLI ([#57](https://github.com/mikomiel/review-guard/issues/57)) ([8ba9f41](https://github.com/mikomiel/review-guard/commit/8ba9f416411d50f582513e2faff55572accfce09))
+* **engine/forge:** refuse conflicting PRs with MERGE_CONFLICT and skip Forgejo REQUEST_REVIEW ([#52](https://github.com/mikomiel/review-guard/issues/52)) ([b9c391b](https://github.com/mikomiel/review-guard/commit/b9c391bb1572d82a67716f084f00ecb70c4935b5))
+* **reviewer:** never treat a complete rejection as a remark ([#56](https://github.com/mikomiel/review-guard/issues/56)) ([68c643d](https://github.com/mikomiel/review-guard/commit/68c643d1d5e07b996daa2ea5ab4a875c605566c8))
+* **reviewer:** refuse approval before the whole diff is read ([#35](https://github.com/mikomiel/review-guard/issues/35)) ([56a54e9](https://github.com/mikomiel/review-guard/commit/56a54e9e54acb01e926144e468f84a54870a9336))
+* **reviewer:** start claude, codex and pi with arguments they accept ([#86](https://github.com/mikomiel/review-guard/issues/86)) ([b45843c](https://github.com/mikomiel/review-guard/commit/b45843c8d2521545878dc4e0f95b3e3eb71a5dee))
+* **routing:** do not approve over an answer that was cut ([#49](https://github.com/mikomiel/review-guard/issues/49)) ([9798c05](https://github.com/mikomiel/review-guard/commit/9798c058d42d5394ea37d4acb8098ae06ad6fd32))
+* **routing:** let the next reviewer decide after an incomplete answer ([#46](https://github.com/mikomiel/review-guard/issues/46)) ([04bc624](https://github.com/mikomiel/review-guard/commit/04bc624a60926e6043de3924e835149bc1d2c81e))
+* **stoprule:** demote nothing without proof that the diff was read ([#83](https://github.com/mikomiel/review-guard/issues/83)) ([bb6bdc3](https://github.com/mikomiel/review-guard/commit/bb6bdc3d4456bc508f5427e0c258d19d6ce3351a))
