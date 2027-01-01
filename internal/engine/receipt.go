@@ -193,7 +193,8 @@ func failReceipt(attempt *receipt.Attempt, err error, uncalled bool) error {
 
 // completeReceipt applies the stop rule to the validated verdict in result and
 // stores what will be posted. After it, result has exactly the stored findings.
-func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *receipt.Attempt, result *contract.ReviewResult) error {
+// diffRead is the proof of the reviewer that it read the whole diff.
+func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *receipt.Attempt, result *contract.ReviewResult, diffRead bool) error {
 	if e.usesStopRule(req) {
 		policy := e.effectivePolicy()
 		d, err := stoprule.Decide(e.stopRule, e.stateDir, stoprule.Input{
@@ -203,6 +204,7 @@ func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *r
 			ChangedPaths:   result.ChangedPaths,
 			Verdict:        result.Verdict,
 			FindingsStatus: receipt.FindingsComplete,
+			DiffRead:       diffRead,
 			Protected:      func(path string) bool { return routing.IsProtected(path, policy) },
 		})
 		if err != nil {

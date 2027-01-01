@@ -432,6 +432,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	}
 
 	var parsed *contract.Verdict
+	diffRead := false // proven for the reviewer that gave the verdict
 	if e.router != nil {
 		t = time.Now()
 		runRes, rerr := e.router.Run(ctx, routing.RunRequest{
@@ -463,6 +464,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 			usage := runRes.Usage
 			result.Usage = &usage
 			parsed = runRes.Verdict
+			diffRead = runRes.DiffRead
 		}
 		if rerr != nil {
 			uncalled = runRes != nil && runRes.NoModelCall
@@ -512,6 +514,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		usage := revRes.Usage
 		result.Usage = &usage
 		result.ReviewerModel = revRes.Model
+		diffRead = revRes.DiffRead
 
 		t = time.Now()
 		parsed, err = validateReviewerVerdict(revRes)
@@ -530,7 +533,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 	if attempt != nil {
 		t = time.Now()
-		err := e.completeReceipt(req, receiptID, attempt, result)
+		err := e.completeReceipt(req, receiptID, attempt, result, diffRead)
 		status, code = stepStatus(err)
 		tel.step("complete_receipt", status, time.Since(t), code)
 		if err != nil {

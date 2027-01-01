@@ -169,11 +169,12 @@ func (h *harness) wantState(s receipt.State) {
 	}
 }
 
+// rejecting returns a rejection with the proof that the whole diff was read.
 func rejecting(sev contract.Severity, path string) reviewer.Result {
 	v := contract.Verdict{Verdict: contract.VerdictRequestChanges, VerdictBasis: "synthetic",
 		Findings: []contract.Finding{{Severity: sev, Path: path, Line: 1, Summary: testFinding}}}
 	raw, _ := contract.MarshalDeterministicJSON(v)
-	return reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "test-model"}
+	return reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "test-model", DiffRead: true}
 }
 
 func TestReceiptCrashPoints(t *testing.T) {
@@ -771,6 +772,38 @@ func TestStopRuleDemotesAfterLimit(t *testing.T) {
 			}
 			if !strings.Contains(h.stored(), testFinding) {
 				t.Fatal("the receipt does not keep the finding")
+			}
+		})
+	}
+}
+
+// A rejection after a partial read is valid, but the rule must not turn it into
+// an approval: nobody read the whole change.
+func TestStopRuleNeedsReadDiff(t *testing.T) {
+	result := rejecting(contract.SeverityImportant, "hello.go")
+	result.DiffRead = false
+	h := stopRuleHarness(t, result)
+	h.reject(1, 2, 3)
+	if got := h.forge.lastReviewReq; got.Event != "REQUEST_CHANGES" || strings.Contains(got.Body, "Demoted by the stop rule") {
+		t.Fatalf("posted %s:\n%s", got.Event, got.Body)
+	}
+	if got := h.streak(); got != 3 {
+		t.Fatalf("streak = %d, want 3", got)
+	}
+}
+
+// Without a router the change has no tier, so the rule never demotes, with or
+// without the proof. Each rejection still counts.
+func TestStopRuleSingleReviewerNeverDemotes(t *testing.T) {
+	for _, diffRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("diff read %v", diffRead), func(t *testing.T) {
+			result := rejecting(contract.SeverityImportant, "hello.go")
+			result.DiffRead = diffRead
+			h := newHarness(t, result)
+			h.opts.StopRule = stoprule.Config{Enabled: true, MaxRejections: 2}
+			h.reject(1, 2, 3)
+			if got := h.streak(); got != 3 {
+				t.Fatalf("streak = %d, want 3", got)
 			}
 		})
 	}
