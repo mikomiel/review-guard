@@ -20,6 +20,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/forge"
 	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/receipt"
+	"github.com/mikomiel/review-guard/internal/receipt/privfile"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/routing"
 	"github.com/mikomiel/review-guard/internal/stoprule"
@@ -1124,7 +1125,7 @@ func TestRunsWithoutReceipt(t *testing.T) {
 		h := newHarness(t, approveResult())
 		h.forge.reviews = []forge.ReviewRecord{{
 			ID: 10, NodeID: "PRR_10", Author: testIdentity, State: "APPROVED", SubmittedAt: "2026-05-01T09:00:00Z",
-			Body: "<!-- review-guard:" + testOldHeadSHA + " -->\n<!-- review-guard-base:" + testOldBaseSHA + " -->\n\nx\n\nReviewed-Head: " + testOldHeadSHA,
+			Body: "<!-- review-guard:" + testOldHeadSHA + " -->\n<!-- review-guard-base:" + testOldBaseSHA + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nx\n\nReviewed-Head: " + testOldHeadSHA,
 		}}
 		h.opts.ProveCleanRefresh = func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
 			return contract.CleanRefreshResult{Approved: true}
@@ -1513,5 +1514,63 @@ func TestPublicationUncertainLegacyFindingOrderRecovery(t *testing.T) {
 			h.want(1, 1)
 			h.wantState(receipt.StatePublished)
 		})
+	}
+}
+
+func TestReceiptIdentityRejectsPreEvidenceReceipt(t *testing.T) {
+	h := newHarness(t, approveResult())
+	e, err := New(Options{
+		Forge: h.forge, Reviewer: h.rev, ReviewerName: h.opts.ReviewerName,
+		LockRoot: h.opts.LockRoot, TempBaseDir: h.opts.TempBaseDir,
+		StateDir: h.opts.StateDir, ForgeURL: h.opts.ForgeURL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := h.forge.pr
+	oldID := receipt.Identity{
+		Repository:  strings.ToLower(h.req.Repository),
+		PullRequest: h.req.PullRequest,
+		Base:        pr.BaseSHA,
+		Head:        pr.HeadSHA,
+		Reviewer:    testIdentity,
+		Policy: privfile.Key(
+			h.opts.ForgeURL, string(h.req.Post), h.opts.ReviewerName, "", "",
+			"", "", pr.Title, pr.Body, e.profile.Digest(),
+			"0", "", "0s", "false", "0",
+		),
+	}
+	newID, err := e.receiptIdentity(h.req, testIdentity, pr, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newID == oldID {
+		t.Fatal("receiptIdentity matched pre-evidence key without approval_evidence:read_proof_v1")
+	}
+
+	att, err := receipt.Acquire(h.opts.StateDir, oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := att.Start(); err != nil {
+		att.Close()
+		t.Fatal(err)
+	}
+	if err := att.Complete(&contract.ReviewResult{
+		Schema: contract.SchemaVersion, Repository: oldID.Repository, PullRequest: h.req.PullRequest,
+		Base: pr.BaseSHA, Head: pr.HeadSHA, ReviewerIdentity: testIdentity,
+		Verdict: &contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: "stale"},
+	}); err != nil {
+		att.Close()
+		t.Fatal(err)
+	}
+	att.Close()
+
+	res, err, _ := h.run()
+	if err != nil || !res.OK || h.rev.calls != 1 || h.posts != 1 {
+		t.Fatalf("expected fresh review instead of pre-evidence receipt: res=%+v err=%v calls=%d posts=%d", res, err, h.rev.calls, h.posts)
+	}
+	if !verdict.HasReadProofEvidence(h.forge.lastReviewReq.Body) {
+		t.Fatalf("posted review missing evidence marker: %q", h.forge.lastReviewReq.Body)
 	}
 }

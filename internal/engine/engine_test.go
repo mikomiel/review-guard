@@ -549,9 +549,10 @@ func TestEngineCleanRefreshAndFallbacks(t *testing.T) {
 	t.Parallel()
 
 	standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
-		Base:    testOldBaseSHA,
-		Head:    testOldHeadSHA,
-		Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+		Base:              testOldBaseSHA,
+		Head:              testOldHeadSHA,
+		Verdict:           &contract.Verdict{Verdict: contract.VerdictApprove},
+		ReadProofVerified: true,
 	})
 	standingReview := forge.ReviewRecord{
 		ID:          10,
@@ -585,8 +586,40 @@ func TestEngineCleanRefreshAndFallbacks(t *testing.T) {
 		if res.CleanRefresh == nil || !res.CleanRefresh.Approved || res.CleanRefresh.Reason != "" {
 			t.Fatalf("unexpected CleanRefresh: %+v", res.CleanRefresh)
 		}
-		if ff.lastReviewReq.Event != "APPROVE" {
-			t.Fatalf("posted event = %q, want APPROVE", ff.lastReviewReq.Event)
+		if ff.lastReviewReq.Event != "APPROVE" || !verdict.HasReadProofEvidence(ff.lastReviewReq.Body) {
+			t.Fatalf("posted event = %q body missing evidence marker: %q", ff.lastReviewReq.Event, ff.lastReviewReq.Body)
+		}
+	})
+
+	t.Run("standing_approval_without_evidence_marker_declined", func(t *testing.T) {
+		t.Parallel()
+		ff := newFakeForge(t)
+		legacyApproval := standingReview
+		legacyApproval.Body = verdict.FrameReviewBody(verdict.FrameOptions{
+			Base:    testOldBaseSHA,
+			Head:    testOldHeadSHA,
+			Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+		})
+		ff.reviews = []forge.ReviewRecord{legacyApproval}
+		rev := &fakeReviewer{result: approveResult()}
+		eng, _ := New(Options{
+			Forge:    ff,
+			Reviewer: rev,
+			LockRoot: t.TempDir(),
+			ProveCleanRefresh: func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
+				t.Fatal("proof must not run without read-proof evidence marker")
+				return contract.CleanRefreshResult{}
+			},
+		})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK || rev.calls != 1 {
+			t.Fatalf("expected fallback fresh review: res=%+v err=%v calls=%d", res, err, rev.calls)
+		}
+		if res.CleanRefresh == nil || res.CleanRefresh.Approved || !strings.Contains(res.CleanRefresh.Reason, "lacks read-proof evidence marker") {
+			t.Fatalf("unexpected CleanRefresh: %+v", res.CleanRefresh)
+		}
+		if !verdict.HasReadProofEvidence(ff.lastReviewReq.Body) {
+			t.Fatalf("fresh approval missing evidence marker: %q", ff.lastReviewReq.Body)
 		}
 	})
 
@@ -652,9 +685,10 @@ func TestEngineCleanRefreshNonApprovedEventReturnsForgeError(t *testing.T) {
 	t.Parallel()
 
 	standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
-		Base:    testOldBaseSHA,
-		Head:    testOldHeadSHA,
-		Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+		Base:              testOldBaseSHA,
+		Head:              testOldHeadSHA,
+		Verdict:           &contract.Verdict{Verdict: contract.VerdictApprove},
+		ReadProofVerified: true,
 	})
 	ff := newFakeForge(t)
 	ff.reviews = []forge.ReviewRecord{{
@@ -1051,9 +1085,10 @@ func TestEngineWithRouterTelemetryAndForkPolicy(t *testing.T) {
 	t.Run("fork_clean_refresh_blocked_when_route_disallowed", func(t *testing.T) {
 		t.Parallel()
 		standingBody := verdict.FrameReviewBody(verdict.FrameOptions{
-			Base:    testOldBaseSHA,
-			Head:    testOldHeadSHA,
-			Verdict: &contract.Verdict{Verdict: contract.VerdictApprove},
+			Base:              testOldBaseSHA,
+			Head:              testOldHeadSHA,
+			Verdict:           &contract.Verdict{Verdict: contract.VerdictApprove},
+			ReadProofVerified: true,
 		})
 		standingReview := forge.ReviewRecord{
 			ID:          10,
@@ -1149,7 +1184,7 @@ func TestEngineRefreshOnlyDeclinedSkipsTarballAndReviewer(t *testing.T) {
 		Author:      "my-reviewer[bot]",
 		State:       "APPROVED",
 		SubmittedAt: "2026-01-01T10:00:00Z",
-		Body:        "<!-- review-guard:" + oldHead + " -->\n<!-- review-guard-base:" + oldBase + " -->\n\nReviewed-Head: " + oldHead,
+		Body:        "<!-- review-guard:" + oldHead + " -->\n<!-- review-guard-base:" + oldBase + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nReviewed-Head: " + oldHead,
 	}
 
 	t.Run("declined refresh returns NOT_A_CLEAN_REFRESH before tarball or reviewer", func(t *testing.T) {
@@ -1487,7 +1522,7 @@ func TestEngineBaseOnlyChangeAndPostWindowLifecycle(t *testing.T) {
 		Author:      testIdentity,
 		State:       "APPROVED",
 		SubmittedAt: "2026-01-01T10:00:00Z",
-		Body:        verdict.FrameReviewBody(verdict.FrameOptions{Base: oldBase, Head: oldHead, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}}),
+		Body:        verdict.FrameReviewBody(verdict.FrameOptions{Base: oldBase, Head: oldHead, Verdict: &contract.Verdict{Verdict: contract.VerdictApprove}, ReadProofVerified: true}),
 	}
 	for _, tc := range []struct {
 		name          string

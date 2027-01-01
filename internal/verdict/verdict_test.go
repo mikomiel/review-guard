@@ -631,3 +631,32 @@ func FuzzVerdictParse(f *testing.F) {
 		}
 	})
 }
+
+func TestReadProofEvidenceMarker(t *testing.T) {
+	t.Parallel()
+	const base = "1111111111111111111111111111111111111111"
+	const head = "2222222222222222222222222222222222222222"
+	approve := &contract.Verdict{Verdict: contract.VerdictApprove}
+
+	reviewVerified := FrameReviewBody(FrameOptions{Base: base, Head: head, Verdict: approve, ReadProofVerified: true})
+	if lines := strings.Split(reviewVerified, "\n"); len(lines) < 3 || lines[2] != DefaultEvidenceMarker || !HasReadProofEvidence(reviewVerified) {
+		t.Fatalf("verified review body missing header marker: %q", reviewVerified)
+	}
+	refreshVerified := FrameRefreshBody(RefreshFrameOptions{Base: base, Head: head, ReviewedBase: base, ReviewedHead: head, ReviewID: "1", ReadProofVerified: true})
+	if lines := strings.Split(refreshVerified, "\n"); len(lines) < 3 || lines[2] != DefaultEvidenceMarker || !HasReadProofEvidence(refreshVerified) {
+		t.Fatalf("verified refresh body missing header marker: %q", refreshVerified)
+	}
+	reviewNoBase := FrameReviewBody(FrameOptions{Head: head, Verdict: approve, ReadProofVerified: true})
+	if lines := strings.Split(reviewNoBase, "\n"); len(lines) < 2 || lines[1] != DefaultEvidenceMarker || !HasReadProofEvidence(reviewNoBase) {
+		t.Fatalf("verified no-base review missing header marker: %q", reviewNoBase)
+	}
+
+	unverified := FrameReviewBody(FrameOptions{Base: base, Head: head, Verdict: approve})
+	if HasReadProofEvidence(unverified) {
+		t.Fatalf("unverified review unexpectedly reported evidence: %q", unverified)
+	}
+	spoofed := FrameReviewBody(FrameOptions{Base: base, Head: head, Verdict: approve, ReviewerText: DefaultEvidenceMarker})
+	if HasReadProofEvidence(spoofed) {
+		t.Fatalf("spoofed body marker after blank line accepted: %q", spoofed)
+	}
+}

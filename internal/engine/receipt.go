@@ -55,6 +55,7 @@ func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.Pull
 		sinceHead, earlierReview, pr.Title, pr.Body, e.profile.Digest(),
 		strconv.Itoa(e.maxTurns), e.effort, e.timeout.String(),
 		strconv.FormatBool(e.stopRule.Enabled), strconv.Itoa(e.stopRule.MaxRejections),
+		"approval_evidence:read_proof_v1",
 	}
 	if e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
 		if fp := e.classifier.TierReceiptFingerprint(); fp != "" {
@@ -289,6 +290,7 @@ func reviewBodyWithOptions(base, head string, res *contract.ReviewResult, preser
 		Demoted:              res.DemotedFindings,
 		Omitted:              res.FindingsOmitted,
 		PreserveFindingOrder: preserveOrder,
+		ReadProofVerified:    res.Verdict != nil && res.Verdict.Verdict == contract.VerdictApprove,
 	})
 }
 

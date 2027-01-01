@@ -1075,6 +1075,9 @@ func (e *Engine) evaluateRefreshCandidate(ctx context.Context, reviews []forge.R
 	if !ok {
 		return decline("standing approval lacks recorded base/head markers")
 	}
+	if !verdict.HasReadProofEvidence(latest.Body) {
+		return decline("standing approval lacks read-proof evidence marker")
+	}
 	reviewedBase, err := normalizeSHA40(rawBase, "reviewed_base")
 	if err != nil {
 		return decline("standing approval recorded invalid base SHA")
@@ -1182,11 +1185,12 @@ func (e *Engine) tryCleanRefresh(
 	}
 
 	body := verdict.FrameRefreshBody(verdict.RefreshFrameOptions{
-		Base:         pr.BaseSHA,
-		Head:         pr.HeadSHA,
-		ReviewedBase: cand.reviewedBase,
-		ReviewedHead: cand.reviewedHead,
-		ReviewID:     cand.elig.ReviewID,
+		Base:              pr.BaseSHA,
+		Head:              pr.HeadSHA,
+		ReviewedBase:      cand.reviewedBase,
+		ReviewedHead:      cand.reviewedHead,
+		ReviewID:          cand.elig.ReviewID,
+		ReadProofVerified: true,
 	})
 	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft, forceProtected, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
@@ -1365,11 +1369,12 @@ func validateReviewerVerdict(revRes reviewer.Result) (*contract.Verdict, error) 
 // reviewBody renders the body that is posted for result.
 func reviewBody(base, head string, result *contract.ReviewResult) string {
 	return verdict.FrameReviewBody(verdict.FrameOptions{
-		Base:    base,
-		Head:    head,
-		Verdict: result.Verdict,
-		Demoted: result.DemotedFindings,
-		Omitted: result.FindingsOmitted,
+		Base:              base,
+		Head:              head,
+		Verdict:           result.Verdict,
+		Demoted:           result.DemotedFindings,
+		Omitted:           result.FindingsOmitted,
+		ReadProofVerified: result.Verdict != nil && result.Verdict.Verdict == contract.VerdictApprove,
 	})
 }
 

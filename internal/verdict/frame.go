@@ -14,6 +14,7 @@ import (
 const (
 	DefaultMarkerPrefix           = "<!-- review-guard:"
 	DefaultBaseMarkerPrefix       = "<!-- review-guard-base:"
+	DefaultEvidenceMarker         = "<!-- review-guard-evidence:read_proof_v1 -->"
 	DefaultLegacyMarkerPrefix     = "<!-- github-review:"
 	DefaultLegacyBaseMarkerPrefix = "<!-- github-review-base:"
 	MaxExcerptBytes               = 60_000
@@ -37,19 +38,21 @@ type FrameOptions struct {
 	BaseMarkerPrefix     string
 	MaxExcerptBytes      int
 	PreserveFindingOrder bool
+	ReadProofVerified    bool
 }
 
 // RefreshFrameOptions configures FrameRefreshBody.
 type RefreshFrameOptions struct {
-	Base             string
-	Head             string
-	ReviewedBase     string
-	ReviewedHead     string
-	ReviewID         string
-	Note             string
-	MarkerPrefix     string
-	BaseMarkerPrefix string
-	MaxExcerptBytes  int
+	Base              string
+	Head              string
+	ReviewedBase      string
+	ReviewedHead      string
+	ReviewID          string
+	Note              string
+	MarkerPrefix      string
+	BaseMarkerPrefix  string
+	MaxExcerptBytes   int
+	ReadProofVerified bool
 }
 
 // FrameReviewBody renders a Markdown review body with Line 1 head marker,
@@ -91,7 +94,7 @@ func FrameReviewBody(opts FrameOptions) string {
 	}
 	excerpt = capExcerpt(excerpt, maxBytes)
 
-	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
+	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt, opts.ReadProofVerified)
 }
 
 // FrameRefreshBody renders a Markdown body for a clean-refresh approval with
@@ -132,7 +135,7 @@ func FrameRefreshBody(opts RefreshFrameOptions) string {
 
 	excerpt := capExcerpt(neutralize(content.String()), maxBytes)
 
-	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt)
+	return formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt, opts.ReadProofVerified)
 }
 
 func renderReview(opts FrameOptions) string {
@@ -149,11 +152,14 @@ func renderReview(opts FrameOptions) string {
 	return content.String()
 }
 
-func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) string {
+func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string, readProofVerified bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s%s -->\n", markerPrefix, head)
 	if base != "" {
 		fmt.Fprintf(&b, "%s%s -->\n", baseMarkerPrefix, base)
+	}
+	if readProofVerified {
+		b.WriteString(DefaultEvidenceMarker + "\n")
 	}
 	if excerpt != "" {
 		b.WriteByte('\n')
@@ -165,6 +171,21 @@ func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string) str
 	b.WriteString(reviewedHeadLinePrefix)
 	b.WriteString(head)
 	return b.String()
+}
+
+// HasReadProofEvidence reports whether body carries DefaultEvidenceMarker in
+// its leading header block before the first blank line.
+func HasReadProofEvidence(body string) bool {
+	for line := range strings.SplitSeq(normalizeLineEndings(body), "\n") {
+		trimmed := strings.TrimRight(line, " \t")
+		if trimmed == "" {
+			return false
+		}
+		if trimmed == DefaultEvidenceMarker {
+			return true
+		}
+	}
+	return false
 }
 
 // neutralize prefixes every line matching (?im)^[ \t]*reviewed-head. It must run
