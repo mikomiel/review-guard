@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/prereview"
 )
 
 func connectInMemory(t *testing.T, opts Options, deps Deps) (*mcp.ClientSession, func()) {
@@ -93,7 +95,7 @@ func TestListToolsMetadataAndInstructions(t *testing.T) {
 	if initRes == nil {
 		t.Fatalf("InitializeResult is nil")
 	}
-	for _, want := range []string{"read_only_default", "post=\"none\"", "pre_review", "IDENTITY_IS_AUTHOR", "primary, secondary", "untrusted sources", SkillResourceURI} {
+	for _, want := range []string{"read_only_default", "post=\"none\"", "pre_review", "pre_review.allowed_roots", "IDENTITY_IS_AUTHOR", "primary, secondary", "untrusted sources", SkillResourceURI} {
 		if !strings.Contains(initRes.Instructions, want) {
 			t.Fatalf("Instructions missing %q:\n%s", want, initRes.Instructions)
 		}
@@ -118,7 +120,7 @@ func TestListToolsMetadataAndInstructions(t *testing.T) {
 		{"verify_pr", true, true, false, true},
 		{"review_pr", false, false, false, true},
 		{"review_status", true, true, false, true},
-		{"pre_review", true, true, false, false},
+		{"pre_review", true, false, false, true},
 	}
 	for _, tc := range wantTools {
 		tool, ok := byName[tc.name]
@@ -244,7 +246,8 @@ func TestVerifyReviewStatusAndEmptySlices(t *testing.T) {
 	}
 }
 
-func TestValidationNullArgsAndPreReviewStub(t *testing.T) {
+func TestValidationNullArgsAndPreReview(t *testing.T) {
+	absWorkdir := filepath.Join(t.TempDir(), "worktree")
 	session, cleanup := connectInMemory(t, Options{
 		AllowedReviewers: []string{"primary"},
 		MaxFocusBytes:    32,
@@ -253,20 +256,117 @@ func TestValidationNullArgsAndPreReviewStub(t *testing.T) {
 
 	ctx := context.Background()
 
-	// JSON null arguments to pre_review coerce to {} and return explicit stub refusal.
-	preRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// JSON null arguments to pre_review fail cleanly without panicking.
+	preNull, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "pre_review",
 		Arguments: json.RawMessage("null"),
 	})
 	if err != nil {
 		t.Fatalf("pre_review null args protocol error: %v", err)
 	}
-	if !preRes.IsError {
-		t.Fatalf("pre_review must return IsError=true")
+	if !preNull.IsError {
+		t.Fatalf("pre_review null args must return IsError=true")
 	}
-	preText := firstText(t, preRes)
-	if !strings.Contains(preText, "M4.3") {
-		t.Fatalf("pre_review message %q does not mention M4.3", preText)
+
+	// Deps.PreReview == nil fails closed with CONFIG_INVALID.
+	preUnconf, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "pre_review",
+		Arguments: map[string]any{"workdir": absWorkdir},
+	})
+	if err != nil {
+		t.Fatalf("pre_review unconfigured protocol error: %v", err)
+	}
+	if !preUnconf.IsError || !strings.Contains(firstText(t, preUnconf), "CONFIG_INVALID") || preUnconf.Meta[OutcomeMetaKey] != string(contract.OutcomeInvalidRequest) {
+		t.Fatalf("pre_review unconfigured unexpected: res=%+v text=%q", preUnconf, firstText(t, preUnconf))
+	}
+
+	// Live Deps.PreReview validation failures and structured redacted output.
+	const testSecret = "example-prereview-secret-88"
+	deps := baseDeps()
+	deps.PreReview = func(_ context.Context, req PreReviewInput) (*PreReviewOutput, error) {
+		return &PreReviewOutput{
+			OK:            true,
+			RefusalDetail: "note " + testSecret,
+			RepoRoot:      req.Workdir,
+			BaseRef:       req.BaseRef,
+			SecretScan:    &prereview.SecretScanResult{Ran: true, Passed: true, Summary: "scan " + testSecret},
+			Verdict: &contract.Verdict{
+				Verdict:      contract.VerdictApprove,
+				VerdictBasis: "basis " + testSecret,
+				Findings: []contract.Finding{{
+					Severity:   contract.SeverityOptional,
+					Path:       "a.go " + testSecret,
+					Summary:    "sum " + testSecret,
+					Detail:     "det " + testSecret,
+					Suggestion: "sug " + testSecret,
+				}},
+				EarlierFindings:  []contract.EarlierFinding{{Status: contract.EarlierResolved, Reference: "ref " + testSecret, Summary: "esum " + testSecret}},
+				FilesNotReviewed: []string{"skip.go " + testSecret},
+				FilesRead:        []contract.FileRead{{Path: "read.go " + testSecret, StartLine: 1, EndLine: 2}},
+			},
+			FallbackAttempts: []contract.FallbackAttempt{{Reviewer: "primary", Code: contract.RefusalReviewerUnavailable, Detail: "fb " + testSecret}},
+		}, nil
+	}
+	liveSession, liveCleanup := connectInMemory(t, Options{
+		AllowedReviewers: []string{"primary"},
+		MaxFocusBytes:    32,
+		Secrets:          []string{testSecret},
+	}, deps)
+	defer liveCleanup()
+
+	preCases := []struct {
+		name    string
+		args    map[string]any
+		wantSub string
+	}{
+		{"missing-workdir", map[string]any{}, "workdir"},
+		{"relative-workdir", map[string]any{"workdir": "relative/path"}, "ARGUMENT_INVALID"},
+		{"flag-base-ref", map[string]any{"workdir": absWorkdir, "base_ref": "--all"}, "ARGUMENT_INVALID"},
+		{"whitespace-base-ref", map[string]any{"workdir": absWorkdir, "base_ref": "origin main"}, "ARGUMENT_INVALID"},
+		{"invalid-repo", map[string]any{"workdir": absWorkdir, "repository": "bad repo"}, "ARGUMENT_INVALID"},
+		{"invalid-reviewer", map[string]any{"workdir": absWorkdir, "reviewer": "/bin/sh"}, "ARGUMENT_INVALID"},
+		{"unlisted-reviewer", map[string]any{"workdir": absWorkdir, "reviewer": "secondary"}, "CONFIG_INVALID"},
+		{"oversized-focus", map[string]any{"workdir": absWorkdir, "focus": strings.Repeat("x", 33)}, "ARGUMENT_INVALID"},
+	}
+	for _, tc := range preCases {
+		t.Run("pre_review_"+tc.name, func(t *testing.T) {
+			res, err := liveSession.CallTool(ctx, &mcp.CallToolParams{Name: "pre_review", Arguments: tc.args})
+			if err != nil {
+				t.Fatalf("pre_review(%s) protocol error: %v", tc.name, err)
+			}
+			if !res.IsError || !strings.Contains(firstText(t, res), tc.wantSub) {
+				t.Fatalf("pre_review(%s) unexpected: res=%+v text=%q want %q", tc.name, res, firstText(t, res), tc.wantSub)
+			}
+		})
+	}
+
+	okRes, err := liveSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "pre_review",
+		Arguments: map[string]any{
+			"workdir":    absWorkdir,
+			"base_ref":   "origin/main",
+			"repository": "example-org/example-repo",
+			"reviewer":   "primary",
+			"focus":      "check errors",
+		},
+	})
+	if err != nil || okRes.IsError {
+		t.Fatalf("pre_review ok failed: err=%v res=%+v", err, okRes)
+	}
+	if got := okRes.Meta[OutcomeMetaKey]; got != string(contract.OutcomeOK) {
+		t.Fatalf("pre_review _meta[%s] = %v, want %q", OutcomeMetaKey, got, contract.OutcomeOK)
+	}
+	okJSON, err := json.Marshal(okRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal pre_review structured content: %v", err)
+	}
+	for _, want := range []string{`"changed_paths":[]`, `"untracked_paths":[]`, `"files_read":[]`, `"outcome":"ok"`} {
+		if !strings.Contains(string(okJSON), want) {
+			t.Fatalf("pre_review expected %s, got %s", want, okJSON)
+		}
+	}
+	if strings.Contains(string(okJSON), testSecret) || strings.Contains(firstText(t, okRes), testSecret) {
+		t.Fatalf("pre_review leaked secret: %s", okJSON)
 	}
 
 	// JSON null arguments to verify_pr fail schema validation cleanly without panicking.

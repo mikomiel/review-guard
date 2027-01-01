@@ -118,6 +118,9 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
 			return executeStatusWithForge(callCtx, sel.client, req)
 		},
+		PreReview: func(callCtx context.Context, req mcpserver.PreReviewInput) (*mcpserver.PreReviewOutput, error) {
+			return executePreReview(callCtx, cfg, profile, req)
+		},
 	}
 
 	srv, err := mcpserver.New(mcpserver.Options{

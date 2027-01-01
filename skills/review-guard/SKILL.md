@@ -14,7 +14,7 @@ Use `review-guard` MCP tools to verify pull requests, inspect existing review st
 | `verify_pr` | Verify App identity, author separation (`IDENTITY_IS_AUTHOR`), optional `expected_base`/`expected_head` SHAs, and the SHA-addressed compare diff. | Read-only |
 | `review_status` | Summarize base/head SHAs, PR author, reviewer identity, own reviews/markers matching base and head SHAs, open change requests, and external vetoes. | Read-only |
 | `review_pr` | Run an exact-head review using a configured reviewer name. Accepts `post`: `none` (default), `comment`, or `review`. | Read-only for `none`; posts framed review/comment otherwise |
-| `pre_review` | Reserved schema stub for local worktree pre-review (**planned in M4.3**). Always returns an explicit unimplemented refusal; never treat it as a pass. | Read-only stub |
+| `pre_review` | Inspect and review a local Git worktree inside configured `pre_review.allowed_roots` without contacting any forge. Never skips pull-request review stages. | Read-only (no forge) |
 
 ## Recommended workflow
 
