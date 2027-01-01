@@ -143,7 +143,7 @@ func TestCodexHasNoReadRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim := `{"verdict":"APPROVE","verdict_basis":"ok","files_read":[{"path":"candidate.diff"}]}`
+	claim := `{"verdict":"REQUEST_CHANGES","findings":[{"severity":"BLOCKER","summary":"s"}],"files_read":[{"path":"candidate.diff"}]}`
 	stream := `{"type":"item.completed","item":{"id":"i","type":"agent_message","text":` + quoted(claim) + `}}
 {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
 `

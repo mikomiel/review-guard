@@ -50,6 +50,9 @@ type processSpec struct {
 	// finishFn, when set, runs after the process exited. It completes the result,
 	// also for a failed run. exitErr is the error of the process, if any.
 	finishFn func(res *streamResult, exitErr error, secrets []string) error
+	// streamFn fills proof, unless the kind cannot give one or proofErr is set.
+	proof    *diffProof
+	proofErr error
 }
 
 func buildAllowlistedEnv(apiKeyEnv string, extra map[string]string) ([]string, []string) {

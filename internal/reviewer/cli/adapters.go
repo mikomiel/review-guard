@@ -237,6 +237,19 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		}
 	}
 
+	// An APPROVE counts only when read calls returned the whole change.
+	diffRead := spec.proof != nil && spec.proof.unread == ""
+	if v.Verdict == contract.VerdictApprove && !diffRead {
+		refused.Answered = streamRes.rejected
+		detail := fmt.Sprintf("kind %q cannot prove that it read %s, so add a direct, claude, pi or vibe reviewer to get an APPROVE", a.cfg.Kind, candidateDiffFile)
+		if spec.proofErr != nil {
+			detail = redactText(fmt.Sprintf("check that the snapshot has a readable %s, because the read cannot be verified: %v", candidateDiffFile, spec.proofErr), spec.secrets)
+		} else if spec.proof != nil {
+			detail = fmt.Sprintf("run the review again and let the model read all of %s with the read tool before it answers APPROVE, because these lines were not read: %s", candidateDiffFile, spec.proof.unread)
+		}
+		return refused, contract.NewRefusal(contract.RefusalVerdictIncomplete, detail)
+	}
+
 	scrubVerdictPatterns(&v)
 	if filesRead != nil {
 		filesRead = slices.Clone(v.FilesRead)
@@ -257,6 +270,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		Usage:     usage,
 		FilesRead: filesRead,
 		Answered:  true,
+		DiffRead:  diffRead,
 	}, nil
 }
 
@@ -358,7 +372,8 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 	var args []string
 	var stdin io.Reader
 	extraEnv := map[string]string{"TMPDIR": runDir}
-	streamFn := reduceNDJSONStream
+	proof, proofErr := newDiffProof(a.cfg.Kind, cleanSnap)
+	streamFn := proof.reduceStream
 	var finishFn func(*streamResult, error, []string) error
 
 	switch a.cfg.Kind {
@@ -412,6 +427,7 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 			args = append(args, "--max-turns", strconv.Itoa(maxTurns))
 		}
 		args = append(args, a.cfg.Args...)
+		run.proof = proof
 		streamFn, finishFn = run.readStream, run.finish
 
 	case "claude":
@@ -483,5 +499,7 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		onTurnStart: req.OnTurnStart,
 		streamFn:    streamFn,
 		finishFn:    finishFn,
+		proof:       proof,
+		proofErr:    proofErr,
 	}, nil
 }

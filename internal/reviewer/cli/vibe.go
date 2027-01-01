@@ -46,6 +46,7 @@ type vibeRun struct {
 	home      string
 	exportDir string
 	snapshot  string // absolute, symlinks resolved
+	proof     *diffProof
 }
 
 func prepareVibe(cleanSnap, runDir string, bwrap bool) (vibeRun, error) {
@@ -102,6 +103,7 @@ type vibeEvent struct {
 		Status string         `json:"status"`
 		Output jsontext.Value `json:"output"`
 	} `json:"state"`
+	ToolCallID any `json:"toolCallId"`
 }
 
 // readStream reads the events of `--output streaming`. The stream has no
@@ -114,6 +116,7 @@ func (v vibeRun) readStream(ctx context.Context, r io.Reader, limit int64, onPro
 		if err := json.Unmarshal(line, &ev); err != nil {
 			return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer emitted invalid NDJSON event")
 		}
+		v.proof.observeVibe(ev)
 		switch {
 		case ev.Type == "reasoning":
 		case ev.Type == "message" && ev.Role == "assistant":
@@ -145,15 +148,23 @@ func (v vibeRun) readStream(ctx context.Context, r io.Reader, limit int64, onPro
 	return out, err
 }
 
+type vibeReadOutput struct {
+	Path    string `json:"filePath"`
+	Start   int    `json:"startLine"`
+	Lines   int    `json:"numLines"`
+	Content string `json:"content"`
+}
+
+func parseVibeRead(raw jsontext.Value) (res vibeReadOutput, ok bool) {
+	err := json.Unmarshal(raw, &res)
+	return res, err == nil && res.Start >= 1 && res.Lines >= 1
+}
+
 // fileRead gives the path relative to the snapshot. A directory listing looks
 // the same as a file in the stream, so the file system must decide.
 func (v vibeRun) fileRead(raw jsontext.Value) (contract.FileRead, bool) {
-	var res struct {
-		Path  string `json:"filePath"`
-		Start int    `json:"startLine"`
-		Lines int    `json:"numLines"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil || res.Start < 1 || res.Lines < 1 {
+	res, ok := parseVibeRead(raw)
+	if !ok {
 		return contract.FileRead{}, false
 	}
 	resolved, err := filepath.EvalSymlinks(res.Path)

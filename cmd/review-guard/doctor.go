@@ -141,7 +141,7 @@ func executeDoctor(ctx context.Context, cfgPath, requestedForge string, doProbe 
 		return err
 	}
 	report.ConfigValid = true
-	report.Warnings = routing.SingleProviderWarnings(cfg)
+	report.Warnings = routing.ChainWarnings(cfg)
 
 	ghCfg := cfg.Forge.GitHub
 	report.GitHubEnabled = githubConfigEnabled(ghCfg)
