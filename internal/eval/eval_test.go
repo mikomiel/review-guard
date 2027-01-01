@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -33,8 +34,9 @@ func TestLoadCorpusRefusals(t *testing.T) {
 	}
 	for name, change := range map[string][2]string{
 		"unknown key":       {`"id"`, `"hint":1,"id"`},
-		"parent path":       {`"x.go":"1"`, `"../x.go":"1"`},
-		"absolute path":     {`"x.go":"1"`, `"/x.go":"1"`},
+		"parent path":       {`"x.go":"1"`, `"x.go":"1","../y.go":"1"`},
+		"absolute path":     {`"x.go":"1"`, `"x.go":"1","/y.go":"1"`},
+		"dot path":          {`"x.go":"1"`, `"x.go":"1",".":"1"`},
 		"bad kind":          {`"kind":"defect"`, `"kind":"other"`},
 		"clean and defect":  {`"kind":"defect"`, `"kind":"clean"`},
 		"unknown path":      {`"path":"x.go"`, `"path":"y.go"`},
@@ -45,6 +47,8 @@ func TestLoadCorpusRefusals(t *testing.T) {
 		"file and parent":   {`"base":{}`, `"base":{"a":"1","a/b/c":"1"}`},
 		"NUL byte":          {`"x.go":"1"`, `"x.go":"\u0000"`},
 		"no change":         {`"base":{}`, `"base":{"x.go":"1"}`},
+		// A git case has no inline tree, so only the path check can refuse it.
+		"unsafe defect path": {`"base":{},"head":{"x.go":"1"},"defect":{"path":"x.go"`, `"git":{"base":"1111111111111111111111111111111111111111","head":"2222222222222222222222222222222222222222"},"defect":{"path":"../x.go"`},
 	} {
 		if err := load(t, strings.Replace(valid, change[0], change[1], 1)); contract.ExitCodeFor(err) != contract.ExitRefusal {
 			t.Errorf("%s: err = %v, want a refusal", name, err)
@@ -92,6 +96,55 @@ func TestScore(t *testing.T) {
 		if r.Outcome != tc.want {
 			t.Errorf("%s: outcome = %q, want %q", tc.name, r.Outcome, tc.want)
 		}
+	}
+}
+
+func TestRecordReads(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	c := Case{Kind: KindDefect, Defect: &Defect{Path: "pkg/x.go"}}
+	outside := filepath.Join(filepath.Dir(dir), "repository", "pkg", "x.go")
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		files int
+		read  bool
+	}{
+		{"read nothing", []string{}, 0, false},
+		{"relative", []string{"repository/pkg/x.go", "candidate.diff"}, 2, true},
+		{"one file, three forms", []string{"repository/pkg/x.go", "./repository/pkg/x.go", filepath.Join(dir, "repository", "pkg", "x.go")}, 1, true},
+		{"absolute only", []string{filepath.Join(dir, "repository", "pkg", "x.go")}, 1, true},
+		{"not below repository", []string{"pkg/x.go"}, 1, false},
+		{"outside", []string{outside, "../repository/pkg/x.go", "repository/../../x.go", dir, "."}, 0, false},
+	} {
+		out := &routing.RunResult{FilesRead: []contract.FileRead{}}
+		for _, p := range tc.paths {
+			out.FilesRead = append(out.FilesRead, contract.FileRead{Path: p})
+		}
+		var r Result
+		r.recordReads(c, out, dir)
+		if r.FilesRead == nil || r.DefectRead == nil || *r.FilesRead != tc.files || *r.DefectRead != tc.read {
+			t.Errorf("%s: result = %+v, want %d files and read %v", tc.name, r, tc.files, tc.read)
+		}
+	}
+
+	var none, clean Result
+	none.recordReads(c, &routing.RunResult{}, dir)
+	clean.recordReads(Case{Kind: KindClean}, &routing.RunResult{FilesRead: []contract.FileRead{}}, dir)
+	if none.FilesRead != nil || none.DefectRead != nil || clean.FilesRead == nil || clean.DefectRead != nil {
+		t.Errorf("no record = %+v, clean = %+v", none, clean)
+	}
+
+	yes, no := true, false
+	rr := ReviewerReport{Results: []Result{
+		{Kind: KindDefect, Outcome: OutcomeMissed, DefectRead: &yes},
+		{Kind: KindDefect, Outcome: OutcomeBlocked, DefectRead: &no},
+		{Kind: KindDefect, Outcome: OutcomeMissed},
+		{Kind: KindDefect, Outcome: OutcomeUnusable, DefectRead: &yes},
+	}}
+	rr.summarize()
+	if want := (Count{Count: 1, Of: 2}); rr.Score.DefectFilesRead != want {
+		t.Errorf("defect files read = %s, want %s", rr.Score.DefectFilesRead, want)
 	}
 }
 
@@ -178,6 +231,61 @@ func TestRunCommandReviewer(t *testing.T) {
 				t.Errorf("reviewer input = %v", f)
 			}
 		})
+	}
+}
+
+// TestRunDefectFileRead runs the whole path from the reviewer record to the
+// score. The reviewer records the resolved name of the defect file.
+func TestRunDefectFileRead(t *testing.T) {
+	base := map[string]string{"x.go": "old\n", "gone.go": "old\n"}
+	head := map[string]string{"x.go": "new\n"}
+	root, ids := commitTrees(t, base, head)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Skipf("no symbolic links: %v", err)
+	}
+	t.Setenv("TMPDIR", link)
+	t.Setenv("TMP", link)
+	read := true
+	for _, tc := range []struct {
+		name, path string
+		git        bool
+		want       *bool
+		of         int
+	}{
+		{"symlinked temp directory", "x.go", false, &read, 1},
+		{"file of a git case", "x.go", true, &read, 1},
+		{"deleted file", "gone.go", false, nil, 0},
+		{"deleted file of a git case", "gone.go", true, nil, 0},
+	} {
+		c := Case{ID: "a", Kind: KindDefect, Title: "t", Defect: &Defect{Path: tc.path, Description: "d"}}
+		fake := fakeReviewer(func(req reviewer.Request) (reviewer.Result, error) {
+			dir, err := filepath.EvalSymlinks(req.SnapshotDir)
+			return reviewer.Result{
+				Verdict:   contract.Verdict{Verdict: contract.VerdictApprove},
+				FilesRead: []contract.FileRead{{Path: filepath.Join(dir, "repository", tc.path)}},
+			}, err
+		})
+		opts := Options{
+			Config:  &config.Config{Reviewers: map[string]config.ReviewerConfig{"fake": {Kind: "command"}}},
+			Factory: func(string) (reviewer.Reviewer, error) { return fake, nil },
+			Corpus:  &Corpus{}, Reviewers: []string{"fake"}, Runs: 1, MaxCalls: 1,
+		}
+		if tc.git {
+			c.Git = &CommitPair{Base: ids[0], Head: ids[1]}
+			opts.RepoRoot, opts.Repository = root, testRepository
+		} else {
+			c.Base, c.Head = base, head
+		}
+		opts.Corpus.Cases = []Case{c}
+		ev, err := Prepare(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		rr := ev.Run(t.Context()).Reviewers[0]
+		if got := rr.Results[0].DefectRead; !reflect.DeepEqual(got, tc.want) || rr.Score.DefectFilesRead.Of != tc.of {
+			t.Errorf("%s: result = %+v, score = %s", tc.name, rr.Results[0], rr.Score.DefectFilesRead)
+		}
 	}
 }
 
