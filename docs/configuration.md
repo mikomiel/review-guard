@@ -194,6 +194,13 @@ fail-closed at config load and routing time.
 | `max_turns` | `0` | Optional integer in `0..100` (`0` uses backend default). Forwarded via `--max-turns` to `claude` and `vibe`; ignored by other CLI adapters. |
 | `max_tokens` | `0` | Applies to `kind = "direct"` only. |
 
+`claude`, `codex` and `pi` were tested with Claude Code 2.1.358, Codex CLI 0.180.0
+and pi 1.12.0. An older version can refuse an argument; the review then ends with
+`REVIEWER_ERROR`. `claude` runs with `--setting-sources user`, so it does not load
+`CLAUDE.md`, skills or settings from the reviewed repository. The three programs
+run without a saved session. `pi` does not start with `sandbox = "bwrap"` yet,
+because the sandbox contains only its entry file.
+
 `kind = "vibe"` is written for the stream format of Mistral Vibe 3.2.10. Each
 run gets a private `VIBE_HOME`, so your own `config.toml` and login are not used.
 Set `api_key_env` (normally `MISTRAL_API_KEY`) and use a built-in model alias.
