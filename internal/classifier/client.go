@@ -230,13 +230,16 @@ func (c *Client) TierReceiptFingerprint() string {
 		return ""
 	}
 	type backendFP struct {
-		Name         string `json:"name"`
-		URL          string `json:"url"`
-		Model        string `json:"model"`
-		ClassifyPath string `json:"classify_path"`
-		HealthCheck  bool   `json:"health_check"`
-		HealthPath   string `json:"health_path"`
-		MaxQueued    int    `json:"max_queued"`
+		Name          string `json:"name"`
+		URL           string `json:"url"`
+		Model         string `json:"model"`
+		ClassifyPath  string `json:"classify_path"`
+		HealthCheck   bool   `json:"health_check"`
+		HealthPath    string `json:"health_path"`
+		MaxQueued     int    `json:"max_queued"`
+		HealthTimeout string `json:"health_timeout"`
+		Cooldown      string `json:"cooldown"`
+		Timeout       string `json:"timeout"`
 	}
 	fpOf := func(b *backend) *backendFP {
 		if b == nil {
@@ -246,6 +249,7 @@ func (c *Client) TierReceiptFingerprint() string {
 			Name: b.name, URL: b.baseURL, Model: b.model,
 			ClassifyPath: b.classifyPath, HealthCheck: b.healthCheck,
 			HealthPath: b.healthPath, MaxQueued: b.maxQueued,
+			HealthTimeout: b.healthTimeout.String(), Cooldown: b.cooldown.String(), Timeout: b.timeout.String(),
 		}
 	}
 	mc := posOr(c.cfg.Tier.MaxStateChars, posOr(c.cfg.MaxStateChars, DefaultTierMaxChars))

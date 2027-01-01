@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
@@ -631,14 +632,46 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 		}
 	}
 	escBase := id(func(in *input) { in.opts.Classifier = newCLF(escCfg("https://clf.example.test", "clf-1", 0.5)) })
+	withPrimary := func(mod func(*config.ClassifierBackendConfig)) config.ClassifierConfig {
+		c := escCfg("https://clf.example.test", "clf-1", 0.5)
+		mod(&c.Primary)
+		return c
+	}
 	for name, cfg := range map[string]config.ClassifierConfig{
-		"classifier url":       escCfg("https://clf2.example.test", "clf-1", 0.5),
-		"classifier model":     escCfg("https://clf.example.test", "clf-2", 0.5),
-		"classifier threshold": escCfg("https://clf.example.test", "clf-1", 0.7),
+		"classifier url":                    escCfg("https://clf2.example.test", "clf-1", 0.5),
+		"classifier model":                  escCfg("https://clf.example.test", "clf-2", 0.5),
+		"classifier threshold":              escCfg("https://clf.example.test", "clf-1", 0.7),
+		"classifier primary timeout":        withPrimary(func(b *config.ClassifierBackendConfig) { b.TimeoutSeconds = new(20) }),
+		"classifier primary health timeout": withPrimary(func(b *config.ClassifierBackendConfig) { b.HealthTimeoutSec = new(5) }),
+		"classifier primary cooldown":       withPrimary(func(b *config.ClassifierBackendConfig) { b.CooldownSeconds = new(0) }),
 	} {
 		if id(func(in *input) { in.opts.Classifier = newCLF(cfg) }) == escBase {
 			t.Errorf("%s did not change the identity", name)
 		}
+	}
+	withFailover := func(mod func(*config.ClassifierBackendConfig)) config.ClassifierConfig {
+		c := escCfg("https://clf.example.test", "clf-1", 0.5)
+		c.Failover = config.ClassifierBackendConfig{URL: "https://fail.example.test"}
+		mod(&c.Failover)
+		return c
+	}
+	escFailoverBase := id(func(in *input) { in.opts.Classifier = newCLF(withFailover(func(*config.ClassifierBackendConfig) {})) })
+	for name, cfg := range map[string]config.ClassifierConfig{
+		"classifier failover timeout":        withFailover(func(b *config.ClassifierBackendConfig) { b.TimeoutSeconds = new(20) }),
+		"classifier failover health timeout": withFailover(func(b *config.ClassifierBackendConfig) { b.HealthTimeoutSec = new(5) }),
+		"classifier failover cooldown":       withFailover(func(b *config.ClassifierBackendConfig) { b.CooldownSeconds = new(0) }),
+	} {
+		if id(func(in *input) { in.opts.Classifier = newCLF(cfg) }) == escFailoverBase {
+			t.Errorf("%s did not change the identity", name)
+		}
+	}
+	legacyBase := id(func(in *input) {
+		in.opts.Classifier = newCLF(config.ClassifierConfig{Mode: "escalate_only", PrimaryURL: "https://clf.example.test", TimeoutSeconds: new(10)})
+	})
+	if id(func(in *input) {
+		in.opts.Classifier = newCLF(config.ClassifierConfig{Mode: "escalate_only", PrimaryURL: "https://clf.example.test", TimeoutSeconds: new(20)})
+	}) == legacyBase {
+		t.Error("classifier legacy timeout_seconds did not change the identity")
 	}
 	overrideNoCLF := id(func(in *input) { in.req.Reviewer = "primary" })
 	if id(func(in *input) {
@@ -675,7 +708,7 @@ func TestClassifierEscalationDoesNotReuseOrdinaryReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateDir, lockRoot, tmpBase := t.TempDir(), t.TempDir(), t.TempDir()
+	stateDir, lockRoot, tmpBase := filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
 	ff := &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
 	req := RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview}
 	runWith := func(clf *classifier.Client) (res *contract.ReviewResult, runErr error, crashed bool) {
@@ -716,6 +749,43 @@ func TestClassifierEscalationDoesNotReuseOrdinaryReceipt(t *testing.T) {
 	if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(called, ",") != "primary,stage2" || ff.posts != 1 {
 		t.Fatalf("second run res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
 	}
+
+	t.Run("short_to_long_timeout", func(t *testing.T) {
+		stateDir, lockRoot, tmpBase = filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+		ff = &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
+		called = nil
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			timer := time.NewTimer(1100 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(slowSrv.Close)
+		shortCLF, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: slowSrv.URL, TimeoutSeconds: new(1)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err, crashed := runWith(shortCLF); !crashed {
+			t.Fatalf("short-timeout run did not crash after completeReceipt: %v", err)
+		}
+		if strings.Join(called, ",") != "primary" || ff.posts != 0 {
+			t.Fatalf("short-timeout run called=%v posts=%d, want [primary] and 0 posts", called, ff.posts)
+		}
+
+		called = nil
+		ff.onUnmoved = nil
+		longCLF, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: slowSrv.URL, TimeoutSeconds: new(10)}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err, _ := runWith(longCLF)
+		if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(called, ",") != "primary,stage2" || ff.posts != 1 {
+			t.Fatalf("long-timeout retry res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
+		}
+	})
 }
 
 func TestRunsWithoutReceipt(t *testing.T) {
