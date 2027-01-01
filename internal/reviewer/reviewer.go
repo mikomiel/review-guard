@@ -42,6 +42,9 @@ type Result struct {
 	// or, at any point, a complete rejection.
 	// That text can be a rejection, so no other reviewer may replace it.
 	Answered bool
+	// Rejected reports, also next to an error, that the model wrote a complete
+	// rejection at any point. So an incomplete answer after it is not harmless.
+	Rejected bool
 	// DiffRead reports that the backend proved that read calls returned every
 	// line of candidate.diff. False means no proof.
 	DiffRead bool

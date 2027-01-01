@@ -216,10 +216,10 @@ An `APPROVE` counts only with the proof that the model got every line of
 | `codex`, `command` | Never counts, because these kinds cannot prove what the model got. They can only request changes. |
 
 An `APPROVE` without the proof ends with `VERDICT_INCOMPLETE`, and the next reviewer
-in the chain runs. Each chain needs a `direct`, `claude`, `pi` or `vibe` reviewer, or
-it can never approve; `doctor` warns about such a chain. Stage 1 and stage 2 of
-`tier_protected` are two chains, and stage 2 starts only after a valid answer from
-stage 1. So with only `codex` or `command` in stage 1, no protected change can be
+in the chain runs, unless the model wrote a complete rejection earlier in the same run.
+Each chain needs a `direct`, `claude`, `pi` or `vibe` reviewer, or it can never approve;
+`doctor` warns about such a chain. Stage 1 and stage 2 of `tier_protected` are two
+chains, and stage 2 starts only after a valid answer from stage 1. So with only `codex` or `command` in stage 1, no protected change can be
 approved. A change with a diff line that is longer than the read tool can return needs
 the `direct` reviewer. See
 [WHY-018](decisions/WHY-WE-DO-IT.md#why-018-a-cli-reviewer-approves-only-with-proof-from-its-own-read-tool).

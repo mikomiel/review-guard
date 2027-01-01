@@ -26,6 +26,7 @@ type diffProof struct {
 	dir   string
 	info  os.FileInfo
 	lines []string
+	valid bool // the file is valid UTF-8
 
 	reads   []contract.FileRead    // lines that read calls returned
 	pending map[string]pendingCall // calls without a result, by call id
@@ -62,7 +63,7 @@ func newDiffProof(kind, snapshot string) (*diffProof, error) {
 		return nil, err
 	}
 	p := &diffProof{
-		kind: kind, dir: snapshot, info: info,
+		kind: kind, dir: snapshot, info: info, valid: utf8.Valid(data),
 		pending: make(map[string]pendingCall), answers: make(map[string]string),
 	}
 	p.lines = p.split(string(data))
@@ -97,26 +98,29 @@ func (p *diffProof) shows(got, line string) bool {
 		text.WriteRune(r)
 		rest = rest[n:]
 	}
-	switch want := text.String(); {
-	case got == want:
-		return true
+	want := text.String()
+	switch {
 	case p.kind == "claude":
-		return got+"\r" == want // claude removes one CR before the line end
-	case p.kind == "vibe":
-		return showsCP1252(got, line)
+		return got == want || got+"\r" == want // claude removes one CR before the line end
+	case p.kind == "vibe" && !p.valid:
+		// vibe reads a file that is mostly not UTF-8 as cp1252. Then a cut line can
+		// look like a whole line in UTF-8, so it must not fit both.
+		n := shownCP1252(got, line)
+		return n == len(line) || n < 0 && got == want
 	}
-	return false
+	return got == want
 }
 
 // cp1252High has the characters of the bytes 0x80 to 0x9F. Five of these bytes
 // have no character, and a decoder gives the control character or U+FFFD.
 var cp1252High = []rune("€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ")
 
-// showsCP1252 is for a file that is mostly not UTF-8, which vibe reads as cp1252.
-func showsCP1252(got, line string) bool {
+// shownCP1252 gives the number of bytes that got shows from the start of the
+// line in cp1252, or -1 if the texts differ.
+func shownCP1252(got, line string) int {
 	runes := []rune(got)
-	if len(runes) != len(line) {
-		return false
+	if len(runes) > len(line) {
+		return -1
 	}
 	for i, r := range runes {
 		want := rune(line[i])
@@ -124,10 +128,10 @@ func showsCP1252(got, line string) bool {
 			want = cp1252High[want-0x80]
 		}
 		if r != want && (r != utf8.RuneError || want < 0x80 || want > 0x9f) {
-			return false
+			return -1
 		}
 	}
-	return true
+	return len(runes)
 }
 
 // credit notes the lines from start on that text really holds.

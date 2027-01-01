@@ -505,10 +505,10 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		})
 
 		// An incomplete answer decides nothing and names no blocking finding, so the
-		// next reviewer can decide. Every other bad verdict, and a run that failed
+		// next reviewer can decide, unless the model rejected the change before. Every other bad verdict, and a run that failed
 		// after the model wrote answer text, stops the chain: it can be a rejection
 		// that nobody can read, and an approval must not hide it.
-		if code != contract.RefusalVerdictIncomplete && (res.Answered || !contract.IsRetryableReviewerRefusal(code)) {
+		if res.Rejected || code != contract.RefusalVerdictIncomplete && (res.Answered || !contract.IsRetryableReviewerRefusal(code)) {
 			return cr, err
 		}
 	}

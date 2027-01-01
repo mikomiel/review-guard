@@ -256,6 +256,9 @@ func TestDiffProofFromRecordedStreams(t *testing.T) {
 		{name: "other text read as cp1252", kind: "vibe", want: "6-7", diff: strings.Replace(recordedDiff, "+new", "+n\xe9w", 1), edits: []edit{replace(`\n+new\n`, `\n+n`+"\u00e9"+`v\n`)}},
 		{name: "invalid UTF-8", kind: "vibe", diff: strings.Replace(recordedDiff, "+new", "+\u00e9\xe2\x82w", 1), edits: []edit{replace(`\n+new\n`, `\n+`+"\u00e9\uFFFD\uFFFD"+`w\n`)}},
 		{name: "cut line with an invalid byte elsewhere", kind: "vibe", want: "6-7", diff: odd, edits: []edit{replace(`\n+new\n context\n"`, `\n+n`+"\u00e9\u00e9"+`"`)}},
+		// C3 83 is one character in UTF-8, and its first byte is the same character in cp1252.
+		{name: "cut line that looks whole in UTF-8", kind: "vibe", want: "6-7", diff: strings.Replace(recordedDiff, "+new\n context", "+n\xc3\x83\n \xe9\xe9\xe9", 1), edits: []edit{replace(`\n+new\n context\n"`, `\n+n`+"\u00c3"+`"`)}},
+		{name: "the same line in a valid file", kind: "vibe", diff: strings.Replace(recordedDiff, "+new", "+n\u00c3", 1), edits: []edit{replace(`\n+new\n`, `\n+n`+"\u00c3"+`\n`)}},
 		// The cut text has as many characters as the whole line in UTF-8.
 		{name: "cut line read as cp1252", kind: "vibe", want: "6-7", diff: odd, edits: []edit{replace(`\n+new\n context\n"`, `\n+n`+"\u00c3\u00a9\u00c3"+`"`)}},
 	} {
@@ -339,18 +342,18 @@ func TestApproveNeedsProofOfTheRead(t *testing.T) {
 		detail   string // of the refusal; empty when the verdict counts
 		want     contract.VerdictDecision
 		diffRead bool
-		answered bool
+		rejected bool
 		noDiff   bool // the snapshot has no candidate.diff
 	}{
-		{name: "claude read", kind: "claude", want: contract.VerdictApprove, diffRead: true, answered: true},
+		{name: "claude read", kind: "claude", want: contract.VerdictApprove, diffRead: true},
 		{name: "claude unread", kind: "claude", edits: []edit{unread}, detail: "not read: 1-7"},
-		{name: "claude unread after a rejection", kind: "claude", edits: []edit{unread, insert(rejection, `"id":"msg_0"`)}, detail: "not read: 1-7", answered: true},
-		{name: "claude rejection, read", kind: "claude", edits: reject, want: contract.VerdictRequestChanges, diffRead: true, answered: true},
-		{name: "claude rejection, unread", kind: "claude", edits: append([]edit{unread}, reject...), want: contract.VerdictRequestChanges, answered: true},
-		{name: "pi read", kind: "pi", want: contract.VerdictApprove, diffRead: true, answered: true},
+		{name: "claude unread after a rejection", kind: "claude", edits: []edit{unread, insert(rejection, `"id":"msg_0"`)}, detail: "not read: 1-7", rejected: true},
+		{name: "claude rejection, read", kind: "claude", edits: reject, want: contract.VerdictRequestChanges, diffRead: true, rejected: true},
+		{name: "claude rejection, unread", kind: "claude", edits: append([]edit{unread}, reject...), want: contract.VerdictRequestChanges, rejected: true},
+		{name: "pi read", kind: "pi", want: contract.VerdictApprove, diffRead: true},
 		{name: "pi unread", kind: "pi", edits: []edit{replace(`"isError":false`, `"isError":true`)}, detail: "not read: 1-7"},
 		{name: "pi without a diff", kind: "pi", noDiff: true, detail: "check that the snapshot has"},
-		{name: "vibe read", kind: "vibe", want: contract.VerdictApprove, diffRead: true, answered: true},
+		{name: "vibe read", kind: "vibe", want: contract.VerdictApprove, diffRead: true},
 		{name: "vibe unread", kind: "vibe", edits: []edit{unread}, detail: "not read: 1-7"},
 		{name: "codex", kind: "codex", detail: `kind "codex" cannot prove`},
 		{name: "command", kind: "command", detail: `kind "command" cannot prove`},
@@ -385,7 +388,7 @@ func TestApproveNeedsProofOfTheRead(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if res.Verdict.Verdict != tc.want || res.DiffRead != tc.diffRead || res.Answered != tc.answered || res.NoModelCall {
+			if res.Verdict.Verdict != tc.want || res.DiffRead != tc.diffRead || !res.Answered || res.Rejected != tc.rejected || res.NoModelCall {
 				t.Fatalf("result = %+v", res)
 			}
 			res.Usage.LatencyMS = 0

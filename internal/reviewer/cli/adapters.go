@@ -189,7 +189,9 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
 	started = !streamRes.notStarted
-	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected} // it was paid for too
+	refused := reviewer.Result{ // it was paid for too
+		Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected, Rejected: streamRes.rejected,
+	}
 	if err != nil {
 		return refused, err
 	}
@@ -240,7 +242,6 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 	// An APPROVE counts only when read calls returned the whole change.
 	diffRead := spec.proof != nil && spec.proof.unread == ""
 	if v.Verdict == contract.VerdictApprove && !diffRead {
-		refused.Answered = streamRes.rejected
 		detail := fmt.Sprintf("kind %q cannot prove that it read %s, so add a direct, claude, pi or vibe reviewer to get an APPROVE", a.cfg.Kind, candidateDiffFile)
 		if spec.proofErr != nil {
 			detail = redactText(fmt.Sprintf("check that the snapshot has a readable %s, because the read cannot be verified: %v", candidateDiffFile, spec.proofErr), spec.secrets)
@@ -270,6 +271,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		Usage:     usage,
 		FilesRead: filesRead,
 		Answered:  true,
+		Rejected:  streamRes.rejected,
 		DiffRead:  diffRead,
 	}, nil
 }

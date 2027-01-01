@@ -72,6 +72,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 	var usage contract.Usage
 	rejected := false // a complete rejection together with a tool call
 	defer func() {
+		res.Rejected = rejected
 		if err != nil {
 			res.Usage = usage // a refused run was paid for too
 			res.Answered = res.Answered || rejected
