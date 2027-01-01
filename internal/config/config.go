@@ -54,6 +54,7 @@ const (
 	defaultMaxRetriesPerHead      = 2
 	defaultPollIntervalSec        = 60
 	maxTriggerLabelLen            = 50
+	maxSkipLabels                 = 20
 	maxPollRepositories           = 25
 	defaultWebhookListenAddr      = "127.0.0.1:8080"
 	defaultWebhookMaxConcurrent   = 2
@@ -337,6 +338,7 @@ type TriggersConfig struct {
 	WebhookSecretFile   string   `toml:"webhook_secret_file"`
 	Repositories        []string `toml:"repositories"`
 	Label               string   `toml:"label"`
+	SkipLabels          []string `toml:"skip_labels"`
 	AllowedRequesters   []string `toml:"allowed_requesters"`
 	AllowDrafts         bool     `toml:"allow_drafts"`
 	MaxReviewsPerPass   *int     `toml:"max_reviews_per_pass"`
@@ -1138,15 +1140,25 @@ func (t *TriggersConfig) validate() error {
 		seenRepos[key] = true
 	}
 	if t.Label != "" {
-		if strings.TrimSpace(t.Label) != t.Label || len(t.Label) > maxTriggerLabelLen {
-			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.label must be 1-%d characters without surrounding whitespace", maxTriggerLabelLen))
+		if err := validateTriggerLabel(t.Label, "triggers.label"); err != nil {
+			return err
 		}
-		for i := range len(t.Label) {
-			c := t.Label[i]
-			if c < 0x20 || c == 0x7f {
-				return contract.NewRefusal(contract.RefusalConfigInvalid, "triggers.label must not contain control characters")
-			}
+	}
+	if len(t.SkipLabels) > maxSkipLabels {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.skip_labels exceeds maximum of %d", maxSkipLabels))
+	}
+	seenSkip := make(map[string]bool, len(t.SkipLabels))
+	for i, lbl := range t.SkipLabels {
+		if err := validateTriggerLabel(lbl, fmt.Sprintf("triggers.skip_labels[%d]", i)); err != nil {
+			return err
 		}
+		if seenSkip[lbl] {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("duplicate label %q in triggers.skip_labels", lbl))
+		}
+		if t.Label != "" && lbl == t.Label {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("triggers.skip_labels[%d] must not equal triggers.label %q", i, t.Label))
+		}
+		seenSkip[lbl] = true
 	}
 	seenActors := make(map[string]bool, len(t.AllowedRequesters))
 	for i, actor := range t.AllowedRequesters {
@@ -1203,6 +1215,18 @@ func (t *TriggersConfig) validate() error {
 	if t.CommandPrefix != "" {
 		if err := validateCommandPrefix(t.CommandPrefix, "triggers.command_prefix"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateTriggerLabel(label, field string) error {
+	if label == "" || strings.TrimSpace(label) != label || len(label) > maxTriggerLabelLen {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must be 1-%d characters without surrounding whitespace", field, maxTriggerLabelLen))
+	}
+	for i := range len(label) {
+		if label[i] < 0x20 || label[i] == 0x7f {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("%s must not contain control characters", field))
 		}
 	}
 	return nil

@@ -25,7 +25,11 @@ const (
 	defaultWatchInterval     = 15 * time.Second
 )
 
-var errPRClosedOrMerged = errors.New("pull request closed or merged mid-run")
+var (
+	errPRClosedOrMerged   = errors.New("pull request closed or merged mid-run")
+	errPRSkipLabel        = errors.New("skip label applied mid-run")
+	errPRWatchUnavailable = errors.New("watch state unavailable mid-run")
+)
 
 // Action classifies what PollOnce decided or executed for a pull request.
 type Action string
@@ -66,6 +70,12 @@ type Source interface {
 	ListPolledPullRequests(ctx context.Context, repos []string, targetLabel string) ([]github.PolledPullRequest, error)
 	GetPullRequestState(ctx context.Context, repo string, number int) (string, error)
 	RemoveLabel(ctx context.Context, repo string, number int, label string) error
+}
+
+// WatchStateSource is an optional extension of Source providing live PR state,
+// author, labels, and per-label actor provenance during active reviews.
+type WatchStateSource interface {
+	GetPullRequestWatchState(ctx context.Context, repo string, number int) (*github.PullRequestWatchState, error)
 }
 
 // Options configures a Poller instance.
@@ -243,6 +253,11 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 		base.Reason = "pull request mergeability unknown"
 		return base
 	}
+	if skip := p.authorizedSkipLabel(pr.Author, pr.Labels, pr.LabelActors); skip != "" {
+		base.Action = ActionSkipped
+		base.Reason = fmt.Sprintf("skip label %q present", skip)
+		return base
+	}
 
 	alreadyReviewedHead := pr.OwnReviewState != "" && matchesOwnReviewChange(pr.OwnReviewBody, pr.BaseSHA, pr.HeadSHA, p.legacyPrefixes)
 
@@ -322,6 +337,19 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 
 func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullRequest, key retryKey, refreshOnly bool, base PollDecision) PollDecision {
 	runCtx, cancel := context.WithCancelCause(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var (
+		watchMu    sync.Mutex
+		watchCause error
+	)
+	recordWatch := func(c error) {
+		watchMu.Lock()
+		if watchCause == nil {
+			watchCause = c
+		}
+		watchMu.Unlock()
+		cancel(c)
+	}
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -333,12 +361,33 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 			select {
 			case <-done:
 				return
-			case <-runCtx.Done():
+			case <-watchCtx.Done():
 				return
 			case <-ticker.C:
-				state, err := p.source.GetPullRequestState(runCtx, pr.Repository, pr.Number)
+				if len(p.cfg.SkipLabels) > 0 {
+					if ws, ok := p.source.(WatchStateSource); ok {
+						st, err := ws.GetPullRequestWatchState(watchCtx, pr.Repository, pr.Number)
+						if err != nil || st == nil {
+							if watchCtx.Err() != nil {
+								return
+							}
+							recordWatch(errPRWatchUnavailable)
+							return
+						}
+						if st.State != "" && !strings.EqualFold(st.State, "OPEN") {
+							recordWatch(errPRClosedOrMerged)
+							return
+						}
+						if p.authorizedSkipLabel(st.Author, st.Labels, st.LabelActors) != "" {
+							recordWatch(errPRSkipLabel)
+							return
+						}
+						continue
+					}
+				}
+				state, err := p.source.GetPullRequestState(watchCtx, pr.Repository, pr.Number)
 				if err == nil && state != "" && !strings.EqualFold(state, "OPEN") {
-					cancel(errPRClosedOrMerged)
+					recordWatch(errPRClosedOrMerged)
 					return
 				}
 			}
@@ -356,12 +405,29 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 	}
 
 	close(done)
-	cancel(nil)
+	cancelWatch()
 	wg.Wait()
+	cancel(nil)
 
-	if errors.Is(context.Cause(runCtx), errPRClosedOrMerged) {
+	cause := watchCause
+	if cause == nil {
+		cause = context.Cause(runCtx)
+	}
+
+	if errors.Is(cause, errPRClosedOrMerged) {
 		base.Action = ActionSkipped
 		base.Reason = errPRClosedOrMerged.Error()
+		return base
+	}
+	if errors.Is(cause, errPRSkipLabel) {
+		base.Action = ActionSkipped
+		base.Reason = "cancelled: skip label applied mid-run"
+		return base
+	}
+	if errors.Is(cause, errPRWatchUnavailable) {
+		base.RetryAttempts = p.bumpRetry(key)
+		base.Action = ActionRefused
+		base.Reason = "cancelled: watch state unavailable mid-run"
 		return base
 	}
 
@@ -433,6 +499,22 @@ func matchesOwnReviewChange(body, baseSHA, headSHA string, legacyPrefixes []stri
 		}
 	}
 	return verdict.NamesHead(body, headSHA, legacyPrefixes...)
+}
+
+func (p *Poller) authorizedSkipLabel(author string, labels []string, labelActors map[string]string) string {
+	for _, lbl := range labels {
+		if !slices.Contains(p.cfg.SkipLabels, lbl) {
+			continue
+		}
+		actor := strings.TrimSpace(labelActors[lbl])
+		if actor == "" || strings.TrimSpace(author) == "" || strings.EqualFold(actor, author) {
+			continue
+		}
+		if p.isAuthorizedRequester(actor) {
+			return lbl
+		}
+	}
+	return ""
 }
 
 func (p *Poller) isAuthorizedRequester(actor string) bool {
