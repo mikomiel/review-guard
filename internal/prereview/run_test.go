@@ -673,3 +673,69 @@ func TestRunUntrackedQuotedAndNoTrailingNewline(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRenameFromProtectedPathEscalates(t *testing.T) {
+	repo := t.TempDir()
+	gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+	for _, d := range []string{"auth", "docs"} {
+		if err := os.MkdirAll(filepath.Join(repo, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeF(t, repo, "auth/login.go", "package auth\nfunc Login() {}\n")
+	gitRaw(t, repo, "add", "auth/login.go")
+	gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+	gitRaw(t, repo, "mv", "auth/login.go", "docs/login.md")
+
+	prof, err := prompt.DefaultProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof.Addons = []prompt.Addon{{Name: "auth-addon", Paths: []string{"auth/**"}, Text: "check auth invariants"}}
+
+	cfg := &config.Config{
+		Reviewers: map[string]config.ReviewerConfig{
+			"docs": {Kind: "direct", Model: "m0"},
+			"s1":   {Kind: "direct", Model: "m1"},
+			"s2":   {Kind: "direct", Model: "m2"},
+		},
+		Routing: config.RoutingConfig{
+			TierDocsChain:            []string{"docs"},
+			TierProtectedStage1Chain: []string{"s1"},
+			TierProtectedStage2Chain: []string{"s2"},
+		},
+		Policy: config.PolicyConfig{
+			ProtectedPaths: []string{"auth/**"},
+			DocsPaths:      []string{"docs/**"},
+		},
+	}
+	docsRev, s1, s2 := &captureReviewer{res: approveVerdictResult()}, &captureReviewer{res: approveVerdictResult()}, &captureReviewer{res: approveVerdictResult()}
+	router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+		switch name {
+		case "docs":
+			return docsRev, nil
+		case "s1":
+			return s1, nil
+		default:
+			return s2, nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), RunOptions{
+		Dir: repo, AllowedRoots: []string{repo}, Profile: prof, Router: router,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Report.ChangedPaths, []string{"auth/login.go", "docs/login.md"}) {
+		t.Fatalf("ChangedPaths = %v, want [auth/login.go docs/login.md]", res.Report.ChangedPaths)
+	}
+	if res.Prompt == nil || !slices.Equal(res.Prompt.Addons, []string{"auth-addon"}) {
+		t.Fatalf("Prompt = %+v, want addon [auth-addon]", res.Prompt)
+	}
+	if res.Tier != string(routing.TierProtected) || docsRev.calls != 0 || s1.calls != 1 || s2.calls != 1 {
+		t.Fatalf("rename routing: tier=%q docs=%d s1=%d s2=%d", res.Tier, docsRev.calls, s1.calls, s2.calls)
+	}
+}
