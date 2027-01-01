@@ -673,6 +673,73 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 	}) == legacyBase {
 		t.Error("classifier legacy timeout_seconds did not change the identity")
 	}
+
+	writeKeyFile := func(dir, name, val string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(val), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	keyDir := filepath.Join(t.TempDir(), "keys")
+	if err := os.Mkdir(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const k1, k2 = "example-fp-key-one", "example-fp-key-two"
+	t.Setenv("TEST_CLF_FP_ENV1", k1)
+	t.Setenv("TEST_CLF_FP_ENV2", k1)
+	kf1 := writeKeyFile(keyDir, "k1", k1)
+	kf2 := writeKeyFile(keyDir, "k2", k1)
+
+	for _, scope := range []string{"primary", "failover"} {
+		baseNoAuth := escBase
+		mk := func(env, file string) config.ClassifierConfig {
+			c := escCfg("https://clf.example.test", "clf-1", 0.5)
+			if scope == "primary" {
+				c.Primary.APIKeyEnv, c.Primary.APIKeyFile = env, file
+			} else {
+				c.Failover = config.ClassifierBackendConfig{URL: "https://fail.example.test", APIKeyEnv: env, APIKeyFile: file}
+			}
+			return c
+		}
+		if scope == "failover" {
+			baseNoAuth = id(func(in *input) { in.opts.Classifier = newCLF(mk("", "")) })
+		}
+		env1CLF := newCLF(mk("TEST_CLF_FP_ENV1", ""))
+		if fp := env1CLF.TierReceiptFingerprint(); strings.Contains(fp, k1) {
+			t.Fatalf("%s fingerprint leaked raw env key: %s", scope, fp)
+		}
+		env1ID := id(func(in *input) { in.opts.Classifier = env1CLF })
+		if env1ID == baseNoAuth || strings.Contains(env1ID.Policy, k1) {
+			t.Errorf("%s adding api_key_env did not change identity or leaked key", scope)
+		}
+		if id(func(in *input) { in.opts.Classifier = newCLF(mk("TEST_CLF_FP_ENV2", "")) }) == env1ID {
+			t.Errorf("%s changing api_key_env name did not change identity", scope)
+		}
+		t.Setenv("TEST_CLF_FP_ENV1", k2)
+		if id(func(in *input) { in.opts.Classifier = newCLF(mk("TEST_CLF_FP_ENV1", "")) }) == env1ID {
+			t.Errorf("%s rotating api_key_env value did not change identity", scope)
+		}
+		t.Setenv("TEST_CLF_FP_ENV1", k1)
+
+		writeKeyFile(keyDir, "k1", k1)
+		file1CLF := newCLF(mk("", kf1))
+		if fp := file1CLF.TierReceiptFingerprint(); strings.Contains(fp, k1) {
+			t.Fatalf("%s fingerprint leaked raw file key: %s", scope, fp)
+		}
+		file1ID := id(func(in *input) { in.opts.Classifier = file1CLF })
+		if file1ID == baseNoAuth || strings.Contains(file1ID.Policy, k1) {
+			t.Errorf("%s adding api_key_file did not change identity or leaked key", scope)
+		}
+		if id(func(in *input) { in.opts.Classifier = newCLF(mk("", kf2)) }) == file1ID {
+			t.Errorf("%s changing api_key_file path did not change identity", scope)
+		}
+		writeKeyFile(keyDir, "k1", k2)
+		if id(func(in *input) { in.opts.Classifier = newCLF(mk("", kf1)) }) == file1ID {
+			t.Errorf("%s rotating api_key_file value did not change identity", scope)
+		}
+	}
 	overrideNoCLF := id(func(in *input) { in.req.Reviewer = "primary" })
 	if id(func(in *input) {
 		in.req.Reviewer = "primary"
@@ -786,6 +853,66 @@ func TestClassifierEscalationDoesNotReuseOrdinaryReceipt(t *testing.T) {
 			t.Fatalf("long-timeout retry res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
 		}
 	})
+
+	for _, kind := range []string{"api_key_env", "api_key_file"} {
+		t.Run("auth_401_to_"+kind, func(t *testing.T) {
+			const authKey = "example-auth-recovery-key"
+			stateDir, lockRoot, tmpBase = filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+			ff = &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
+			called = nil
+			authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+authKey {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+			}))
+			t.Cleanup(authSrv.Close)
+
+			unauthCLF, err := classifier.NewClient(config.ClassifierConfig{
+				Primary: config.ClassifierBackendConfig{URL: authSrv.URL},
+				Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err, crashed := runWith(unauthCLF); !crashed {
+				t.Fatalf("unauthenticated run did not crash after completeReceipt: %v", err)
+			}
+			if strings.Join(called, ",") != "primary" || ff.posts != 0 {
+				t.Fatalf("unauthenticated run called=%v posts=%d, want [primary] and 0 posts", called, ff.posts)
+			}
+
+			primary := config.ClassifierBackendConfig{URL: authSrv.URL}
+			if kind == "api_key_env" {
+				t.Setenv("TEST_CLF_RECOV_KEY", authKey)
+				primary.APIKeyEnv = "TEST_CLF_RECOV_KEY"
+			} else {
+				keyDir := filepath.Join(t.TempDir(), "keys")
+				if err := os.Mkdir(keyDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				kf := filepath.Join(keyDir, "clf.key")
+				if err := os.WriteFile(kf, []byte(authKey), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				primary.APIKeyFile = kf
+			}
+			called = nil
+			ff.onUnmoved = nil
+			authCLF, err := classifier.NewClient(config.ClassifierConfig{
+				Primary: primary,
+				Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err, _ := runWith(authCLF)
+			if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(called, ",") != "primary,stage2" || ff.posts != 1 {
+				t.Fatalf("authenticated retry res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
+			}
+		})
+	}
 }
 
 func TestRunsWithoutReceipt(t *testing.T) {

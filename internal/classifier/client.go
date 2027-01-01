@@ -101,10 +101,10 @@ func WithNow(now func() time.Time) Option {
 }
 
 type backend struct {
-	name, baseURL, model, apiKey, healthPath, classifyPath string
-	healthCheck                                            bool
-	maxQueued                                              int
-	healthTimeout, cooldown, timeout                       time.Duration
+	name, baseURL, model, apiKey, apiKeyEnv, apiKeyFile, apiKeyDigest, healthPath, classifyPath string
+	healthCheck                                                                                 bool
+	maxQueued                                                                                   int
+	healthTimeout, cooldown, timeout                                                            time.Duration
 }
 
 // Client invokes optional primary and failover external classifier endpoints.
@@ -142,8 +142,14 @@ func NewClient(cfg config.ClassifierConfig, opts ...Option) (*Client, error) {
 		if key != "" {
 			c.secrets = append(c.secrets, key)
 		}
+		var keyDigest string
+		if key != "" {
+			sum := sha256.Sum256([]byte("review-guard-classifier-key-v1:" + key))
+			keyDigest = hex.EncodeToString(sum[:])
+		}
 		b := &backend{
 			name: cmp.Or(bc.Name, defName), baseURL: bc.URL, model: bc.Model, apiKey: key,
+			apiKeyEnv: bc.APIKeyEnv, apiKeyFile: bc.APIKeyFile, apiKeyDigest: keyDigest,
 			healthCheck: bc.HealthCheck != nil && *bc.HealthCheck,
 			healthPath:  cmp.Or(bc.HealthPath, defHealthPath), classifyPath: cmp.Or(bc.ClassifyPath, defClassifyPath),
 			maxQueued: defMaxQueued, healthTimeout: defHealthTimeout, cooldown: defCooldown, timeout: defReqTimeout,
@@ -223,8 +229,9 @@ func loadBackendKey(cfg config.ClassifierBackendConfig) (string, error) {
 }
 
 // TierReceiptFingerprint digests the effective escalate_only tier classifier
-// settings without secrets, env names, or key file paths. It returns "" when
-// tier escalation is inactive.
+// settings without raw secrets (key material is domain-separated SHA-256
+// digested alongside its credential reference). It returns "" when tier
+// escalation is inactive.
 func (c *Client) TierReceiptFingerprint() string {
 	if c == nil || c.cfg.EffectiveTierMode() != "escalate_only" {
 		return ""
@@ -233,6 +240,9 @@ func (c *Client) TierReceiptFingerprint() string {
 		Name          string `json:"name"`
 		URL           string `json:"url"`
 		Model         string `json:"model"`
+		APIKeyEnv     string `json:"api_key_env"`
+		APIKeyFile    string `json:"api_key_file"`
+		APIKeyDigest  string `json:"api_key_digest"`
 		ClassifyPath  string `json:"classify_path"`
 		HealthCheck   bool   `json:"health_check"`
 		HealthPath    string `json:"health_path"`
@@ -247,6 +257,7 @@ func (c *Client) TierReceiptFingerprint() string {
 		}
 		return &backendFP{
 			Name: b.name, URL: b.baseURL, Model: b.model,
+			APIKeyEnv: b.apiKeyEnv, APIKeyFile: b.apiKeyFile, APIKeyDigest: b.apiKeyDigest,
 			ClassifyPath: b.classifyPath, HealthCheck: b.healthCheck,
 			HealthPath: b.healthPath, MaxQueued: b.maxQueued,
 			HealthTimeout: b.healthTimeout.String(), Cooldown: b.cooldown.String(), Timeout: b.timeout.String(),
