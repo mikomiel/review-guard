@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1174,5 +1175,46 @@ func TestPromptsFile(t *testing.T) {
 	for _, value := range []string{`"../team.toml"`, `"a/../team.toml"`, `"a\u0000b"`, `" team.toml"`, `"team.toml "`} {
 		_, err := load(value)
 		assertRefusal(t, err, contract.RefusalConfigInvalid)
+	}
+}
+
+func TestPreReviewConfigValidation(t *testing.T) {
+	t.Parallel()
+
+	rootA := filepath.Join(t.TempDir(), "worktrees")
+	rootB := filepath.Join(t.TempDir(), "other")
+	valid := fmt.Sprintf("[pre_review]\nsecret_scan_cmd = [\"gitleaks\", \"dir\", \"--no-banner\"]\nsecret_scan_timeout_seconds = 60\nallowed_roots = [%q, %q]\n", rootA, rootB)
+	cfg, err := Parse([]byte(minimalValidTOML + "\n" + valid))
+	if err != nil {
+		t.Fatalf("Parse valid pre_review: %v", err)
+	}
+	if len(cfg.PreReview.SecretScanCmd) != 3 || *cfg.PreReview.SecretScanTimeoutSeconds != 60 || len(cfg.PreReview.AllowedRoots) != 2 {
+		t.Fatalf("unexpected PreReview config: %+v", cfg.PreReview)
+	}
+
+	unclean := rootA + string(filepath.Separator)
+	parentRoot := rootA + string(filepath.Separator) + ".." + string(filepath.Separator) + "other"
+	invalid := []struct{ name, body string }{
+		{"empty-cmd", "[pre_review]\nsecret_scan_cmd = []\n"},
+		{"blank-bin", "[pre_review]\nsecret_scan_cmd = [\" \"]\n"},
+		{"rel-bin", "[pre_review]\nsecret_scan_cmd = [\"./scan\"]\n"},
+		{"shell-bin", "[pre_review]\nsecret_scan_cmd = [\"a;b\"]\n"},
+		{"nul-arg", "[pre_review]\nsecret_scan_cmd = [\"gitleaks\", \"a\\u0000b\"]\n"},
+		{"timeout-zero", "[pre_review]\nsecret_scan_timeout_seconds = 0\n"},
+		{"timeout-high", "[pre_review]\nsecret_scan_timeout_seconds = 301\n"},
+		{"root-empty", "[pre_review]\nallowed_roots = [\"\"]\n"},
+		{"root-space", fmt.Sprintf("[pre_review]\nallowed_roots = [%q]\n", " "+rootA)},
+		{"root-nul", "[pre_review]\nallowed_roots = [\"/tmp/a\\u0000b\"]\n"},
+		{"root-rel", "[pre_review]\nallowed_roots = [\"relative/dir\"]\n"},
+		{"root-parent", fmt.Sprintf("[pre_review]\nallowed_roots = [%q]\n", parentRoot)},
+		{"root-unclean", fmt.Sprintf("[pre_review]\nallowed_roots = [%q]\n", unclean)},
+		{"root-dup", fmt.Sprintf("[pre_review]\nallowed_roots = [%q, %q]\n", rootA, rootA)},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(minimalValidTOML + "\n" + tc.body))
+			assertRefusal(t, err, contract.RefusalConfigInvalid)
+		})
 	}
 }

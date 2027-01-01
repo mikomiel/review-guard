@@ -1,0 +1,410 @@
+package prereview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/review-guard/internal/verdict"
+)
+
+// Default limits for local pre-review runs.
+const (
+	DefaultMaxFocusBytes    = 2000
+	DefaultMaxSnapshotFiles = 10_000
+	DefaultMaxSnapshotBytes = 50 << 20
+	maxListFilesBytes       = 4 << 20
+)
+
+var repoSlugRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$`)
+
+// RunOptions configures Run for local, forge-free pre-review execution.
+type RunOptions struct {
+	Dir               string
+	BaseRef           string
+	AllowedRoots      []string
+	Repository        string
+	Focus             string
+	Reviewer          string
+	Profile           prompt.Profile
+	Router            *routing.Router
+	ReviewerBackend   reviewer.Reviewer
+	SecretScanCmd     []string
+	SecretScanTimeout time.Duration
+	MaxDiffBytes      int64
+	MaxFocusBytes     int
+	MaxSnapshotFiles  int
+	MaxSnapshotBytes  int64
+	MaxTurns          int
+	MaxTokens         int
+	Effort            string
+	Timeout           time.Duration
+	TempBaseDir       string
+}
+
+// Result summarizes a local pre-review run without mutating the worktree.
+type Result struct {
+	Report           *WorktreeReport
+	SecretScan       *SecretScanResult
+	Verdict          *contract.Verdict
+	Prompt           *contract.PromptInfo
+	Tier             string
+	TierReason       string
+	Stage            string
+	Stage1Reviewer   string
+	Stage1Model      string
+	Stage1Verdict    string
+	ReviewerUsed     string
+	ReviewerModel    string
+	PrimaryReviewer  string
+	PrimaryRefusal   contract.RefusalCode
+	FallbackAttempts []contract.FallbackAttempt
+	Usage            contract.Usage
+	FilesRead        []contract.FileRead
+}
+
+// CheckAllowedRoot resolves symlinks and verifies dir is inside at least one
+// configured root. It fails closed when allowedRoots is empty or dir escapes.
+func CheckAllowedRoot(dir string, allowedRoots []string) (string, error) {
+	if len(allowedRoots) == 0 {
+		return "", contract.NewRefusal(contract.RefusalArgumentInvalid, "no pre-review allowed_roots configured")
+	}
+	if strings.TrimSpace(dir) == "" || strings.ContainsRune(dir, 0) {
+		return "", contract.NewRefusal(contract.RefusalArgumentInvalid, "pre-review directory is invalid")
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", contract.WrapRefusal(contract.RefusalArgumentInvalid, "cannot resolve pre-review directory", err)
+	}
+	absDir, err := filepath.Abs(resolvedDir)
+	if err != nil {
+		return "", contract.WrapRefusal(contract.RefusalArgumentInvalid, "cannot normalize pre-review directory", err)
+	}
+	if info, err := os.Stat(absDir); err != nil || !info.IsDir() {
+		return "", contract.NewRefusal(contract.RefusalArgumentInvalid, "pre-review path is not a directory")
+	}
+	for _, root := range allowedRoots {
+		if root == "" || strings.TrimSpace(root) != root || !filepath.IsAbs(root) || strings.ContainsRune(root, 0) {
+			continue
+		}
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		absRoot, err := filepath.Abs(resolvedRoot)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(absRoot, absDir)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return absDir, nil
+		}
+	}
+	return "", contract.NewRefusal(contract.RefusalArgumentInvalid, "directory is outside configured pre-review allowed_roots")
+}
+
+// Run inspects a local Git worktree, optionally runs secret scanning, stages a
+// bounded read-only snapshot into a private temporary directory, and executes
+// the configured router or reviewer backend without calling any forge.
+func Run(ctx context.Context, opts RunOptions) (*Result, error) {
+	if ctx == nil {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, contract.WrapRefusal(contract.RefusalCancelled, "pre-review cancelled", err)
+	}
+	maxFocus := opts.MaxFocusBytes
+	if maxFocus <= 0 {
+		maxFocus = DefaultMaxFocusBytes
+	}
+	if len(opts.Focus) > maxFocus {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("focus exceeds %d bytes", maxFocus))
+	}
+	if opts.Repository != "" && !validRepoSlug(opts.Repository) {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "repository must be in OWNER/NAME form")
+	}
+	if opts.Router == nil && opts.ReviewerBackend == nil {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "router or reviewer backend is required")
+	}
+
+	if len(opts.AllowedRoots) > 0 {
+		if _, err := CheckAllowedRoot(opts.Dir, opts.AllowedRoots); err != nil {
+			return nil, err
+		}
+	}
+	rep, err := InspectWorktree(ctx, InspectOptions{Dir: opts.Dir, BaseRef: opts.BaseRef, MaxDiffBytes: opts.MaxDiffBytes})
+	if err != nil {
+		return nil, err
+	}
+	if len(opts.AllowedRoots) > 0 {
+		if _, err := CheckAllowedRoot(rep.RepoRoot, opts.AllowedRoots); err != nil {
+			return nil, err
+		}
+	}
+	if len(rep.ChangedPaths) == 0 && len(rep.UntrackedPaths) == 0 && rep.DiffText == "" {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "no local changes to review")
+	}
+	res := &Result{Report: rep}
+	if len(opts.SecretScanCmd) > 0 {
+		scan, err := RunSecretScan(ctx, SecretScanOptions{Dir: rep.RepoRoot, Command: opts.SecretScanCmd, Timeout: opts.SecretScanTimeout})
+		res.SecretScan = scan
+		if err != nil {
+			return res, err
+		}
+		if !scan.Passed {
+			return res, contract.NewRefusal(contract.RefusalSecretScanFailed, scan.Summary)
+		}
+	}
+
+	snapDir, err := os.MkdirTemp(opts.TempBaseDir, "review-guard-prereview-*")
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = os.RemoveAll(snapDir) }()
+	if err := stageSnapshot(ctx, rep.RepoRoot, filepath.Join(snapDir, "repository"), opts.MaxSnapshotFiles, opts.MaxSnapshotBytes); err != nil {
+		return res, err
+	}
+
+	allPaths := slices.Concat(rep.ChangedPaths, rep.UntrackedPaths)
+	slices.Sort(allPaths)
+	allPaths = slices.Compact(allPaths)
+	prof, err := opts.Profile.Resolve()
+	if err != nil {
+		return res, err
+	}
+	addons := routing.SelectAddons(prof, opts.Repository, allPaths)
+	res.Prompt = prof.Info(addons...)
+	userPrompt, err := prompt.BuildPreReviewPrompt(prompt.PreReviewPromptOptions{
+		Profile: prof, Addons: addons, BaseRef: rep.BaseRef, HeadSHA: rep.HeadSHA, UnbornHead: rep.UnbornHead,
+		ChangedPaths: rep.ChangedPaths, UntrackedPaths: rep.UntrackedPaths, DiffStat: rep.DiffStat, DiffText: rep.DiffText,
+		Focus: opts.Focus, HasRepositoryDir: true, RepositoryDir: "repository",
+	})
+	if err != nil {
+		return res, err
+	}
+
+	if opts.Router != nil {
+		rr, err := opts.Router.Run(ctx, routing.RunRequest{
+			SnapshotDir: snapDir, UserPrompt: userPrompt, ChangedPaths: allPaths, DiffBytes: rep.DiffBytes,
+			IsFork: false, OverrideReviewer: opts.Reviewer, MaxTurns: opts.MaxTurns, Effort: opts.Effort, MaxTokens: opts.MaxTokens,
+		})
+		if rr != nil {
+			res.Verdict, res.Usage, res.FilesRead = rr.Verdict, rr.Usage, slices.Clone(rr.FilesRead)
+			res.Tier, res.TierReason, res.Stage = string(rr.Tier), rr.TierReason, rr.Stage
+			res.Stage1Reviewer, res.Stage1Model, res.Stage1Verdict = rr.Stage1Reviewer, rr.Stage1Model, rr.Stage1Verdict
+			res.ReviewerUsed, res.ReviewerModel = rr.ReviewerUsed, rr.ReviewerModel
+			res.PrimaryReviewer, res.PrimaryRefusal, res.FallbackAttempts = rr.PrimaryReviewer, rr.PrimaryRefusal, slices.Clone(rr.FallbackAttempts)
+		}
+		if err != nil {
+			return res, err
+		}
+	} else {
+		revRes, err := opts.ReviewerBackend.Review(ctx, reviewer.Request{
+			SnapshotDir: snapDir, UserPrompt: userPrompt, MaxTurns: opts.MaxTurns,
+			MaxTokens: opts.MaxTokens, Effort: opts.Effort, Timeout: opts.Timeout,
+		})
+		if err != nil {
+			return res, err
+		}
+		parsed, err := parseReviewerVerdict(revRes)
+		if err != nil {
+			return res, err
+		}
+		res.Verdict, res.ReviewerModel, res.Usage, res.FilesRead = parsed, revRes.Model, revRes.Usage, slices.Clone(revRes.FilesRead)
+	}
+	if res.Verdict == nil || res.Verdict.Verdict == contract.VerdictIncomplete {
+		return res, contract.NewRefusal(contract.RefusalVerdictIncomplete, "pre-review verdict is incomplete")
+	}
+	return res, nil
+}
+
+func validRepoSlug(repo string) bool {
+	owner, name, ok := strings.Cut(repo, "/")
+	return ok && owner != "." && owner != ".." && name != "." && name != ".." && repoSlugRe.MatchString(repo)
+}
+
+func validSnapshotRelPath(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsAny(rel, "\\\x00") || filepath.VolumeName(rel) != "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
+			return false
+		}
+	}
+	return true
+}
+
+func stageSnapshot(ctx context.Context, repoRoot, dstDir string, maxFiles int, maxBytes int64) error {
+	if maxFiles <= 0 {
+		maxFiles = DefaultMaxSnapshotFiles
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxSnapshotBytes
+	}
+	if err := os.Mkdir(dstDir, 0o700); err != nil {
+		return err
+	}
+	safeArgs, err := neutralizeGitArgs(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	listRaw, err := runROGit(ctx, repoRoot, maxListFilesBytes, append(slices.Clone(safeArgs), "ls-files", "-z", "--cached", "--others", "--exclude-standard")...)
+	if err != nil {
+		return err
+	}
+	srcRoot, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcRoot.Close() }()
+	dstRoot, err := os.OpenRoot(dstDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	var files int
+	var totalBytes int64
+	for _, rel := range splitSortedNUL(listRaw) {
+		if err := ctx.Err(); err != nil {
+			return contract.WrapRefusal(contract.RefusalCancelled, "snapshot staging cancelled", err)
+		}
+		if !validSnapshotRelPath(rel) {
+			return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("unsafe path in worktree listing: %q", rel))
+		}
+		n, copied, err := copySnapshotFile(srcRoot, dstRoot, rel, maxBytes-totalBytes, files >= maxFiles)
+		if err != nil {
+			return err
+		}
+		if copied {
+			files++
+			totalBytes += n
+		}
+	}
+	return nil
+}
+
+func copySnapshotFile(srcRoot, dstRoot *os.Root, rel string, remaining int64, fileLimitHit bool) (int64, bool, error) {
+	fsPath := filepath.FromSlash(rel)
+	if dir := filepath.Dir(fsPath); dir != "." && dir != "" {
+		cur := ""
+		for seg := range strings.SplitSeq(dir, string(filepath.Separator)) {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = filepath.Join(cur, seg)
+			}
+			pinfo, err := srcRoot.Lstat(cur)
+			if errors.Is(err, fs.ErrNotExist) || (err == nil && (pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir())) {
+				return 0, false, nil
+			}
+			if err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	info, err := srcRoot.Lstat(fsPath)
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	src, err := srcRoot.Open(fsPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = src.Close() }()
+	finfo, err := src.Stat()
+	if err != nil {
+		return 0, false, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return 0, false, nil
+	}
+	if fileLimitHit {
+		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum file count")
+	}
+	if finfo.Size() > remaining {
+		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
+	}
+	if err := mkdirAllRoot(dstRoot, filepath.Dir(fsPath)); err != nil {
+		return 0, false, err
+	}
+	dst, err := dstRoot.OpenFile(fsPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, false, err
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(src, remaining+1))
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return 0, false, copyErr
+	}
+	if n > remaining {
+		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
+	}
+	if closeErr != nil {
+		return 0, false, closeErr
+	}
+	return n, true, nil
+}
+
+func mkdirAllRoot(root *os.Root, dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == "." || clean == "" {
+		return nil
+	}
+	cur := ""
+	for seg := range strings.SplitSeq(clean, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		if err := root.Mkdir(cur, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseReviewerVerdict(res reviewer.Result) (*contract.Verdict, error) {
+	raw := []byte(res.RawOutput)
+	if strings.TrimSpace(res.RawOutput) == "" {
+		data, err := contract.MarshalDeterministicJSON(res.Verdict)
+		if err != nil {
+			return nil, contract.WrapRefusal(contract.RefusalVerdictInvalid, "marshal structured verdict", err)
+		}
+		raw = data
+	}
+	parsed, err := verdict.ParseAndValidate(raw)
+	if err != nil {
+		return nil, err
+	}
+	if res.FilesRead != nil {
+		parsed.FilesRead = slices.Clone(res.FilesRead)
+	}
+	return parsed, nil
+}

@@ -141,11 +141,12 @@ func TestIsValidRefusalCode(t *testing.T) {
 		RefusalVerdictIncomplete,
 		RefusalVerdictInconsistent,
 		RefusalVerdictInvalid,
+		RefusalSecretScanFailed,
 		RefusalCancelled,
 	}
 
-	if len(allCodes) != 50 {
-		t.Fatalf("len(allCodes) = %d, want 50", len(allCodes))
+	if len(allCodes) != 51 {
+		t.Fatalf("len(allCodes) = %d, want 51", len(allCodes))
 	}
 
 	seen := make(map[RefusalCode]bool, len(allCodes))
@@ -434,6 +435,7 @@ func TestOutcomeAndOutcomeFor(t *testing.T) {
 		{name: "err config invalid", err: NewRefusal(RefusalConfigInvalid, "bad"), want: OutcomeInvalidRequest},
 		{name: "err pub uncertain", err: NewRefusal(RefusalPublicationUncertain, "maybe"), want: OutcomeUncertain},
 		{name: "err cancelled", err: NewRefusal(RefusalCancelled, "stop"), want: OutcomeCanceled},
+		{name: "err secret scan failed", err: NewRefusal(RefusalSecretScanFailed, "scan"), want: OutcomeRefused},
 		{name: "err wrapped refusal", err: fmt.Errorf("wrap: %w", NewRefusal(RefusalHeadMismatch, "moved")), want: OutcomeRefused},
 		{name: "err raw canceled", err: fmt.Errorf("wrap: %w", context.Canceled), want: OutcomeCanceled},
 		{name: "err raw deadline", err: context.DeadlineExceeded, want: OutcomeCanceled},
