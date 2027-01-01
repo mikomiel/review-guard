@@ -110,14 +110,33 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			if err != nil {
 				return nil, err
 			}
-			return &daemon.LivePRState{
+			st := &daemon.LivePRState{
 				State:          pr.State,
 				Draft:          pr.Draft,
+				Author:         pr.Author,
 				BaseSHA:        pr.BaseSHA,
 				HeadSHA:        pr.HeadSHA,
 				Mergeable:      pr.Mergeable,
 				MergeableState: pr.MergeableState,
-			}, nil
+			}
+			if len(cfg.Triggers.SkipLabels) > 0 {
+				ws, err := client.GetPullRequestWatchState(fetchCtx, repo, number)
+				if err != nil || ws == nil {
+					if err == nil {
+						err = errors.New("watch state unavailable")
+					}
+					return nil, err
+				}
+				st.Labels = ws.Labels
+				st.LabelActors = ws.LabelActors
+				if strings.TrimSpace(ws.Author) != "" {
+					st.Author = ws.Author
+				}
+				if ws.State != "" && !strings.EqualFold(ws.State, "OPEN") {
+					st.State = ws.State
+				}
+			}
+			return st, nil
 		},
 		ReviewPR: func(runCtx context.Context, req daemon.WebhookRequest) (*contract.ReviewResult, error) {
 			return executeReviewWithClient(runCtx, cfg, client, profile, "", engine.RunRequest{

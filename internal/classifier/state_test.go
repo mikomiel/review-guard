@@ -98,3 +98,31 @@ func TestBuildSeverityStateFormattingAndRuneCap(t *testing.T) {
 		t.Fatalf("invalid severity UTF-8 or rune count=%d", utf8.RuneCountInString(capped))
 	}
 }
+
+func TestStripHunkContext(t *testing.T) {
+	t.Parallel()
+
+	diff := strings.Join([]string{
+		"diff --git a/pkg/auth.go b/pkg/auth.go",
+		"@@ -10,4 +10,5 @@ func secretCheck(tok string)",
+		"@@ -20,3 +20,4 @@ ## PrivateHeading",
+		`@@ -30,2 +30,3 @@ const marker = "a @@ b"`,
+		"@@ -40,2 +40,3 func malformedNoClose()",
+		"@@ ",
+		"+added",
+	}, "\n")
+	got := BuildTierState(TierInput{Repository: "example-org/example-repo", DiffText: diff}, 0)
+	for _, want := range []string{"@@ -10,4 +10,5 @@", "@@ -20,3 +20,4 @@", "@@ -30,2 +30,3 @@"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"secretCheck", "tok string", "PrivateHeading", "const marker", "a @@ b", "malformedNoClose", "@@ -40,2 +40,3", "+added"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("hunk header leaked %q:\n%s", bad, got)
+		}
+	}
+	if stripHunkContext("@@ -1 +1 @@ trailing") != "@@ -1 +1 @@" || stripHunkContext("@@ -1 +1") != "" {
+		t.Fatal("stripHunkContext returned unexpected result")
+	}
+}

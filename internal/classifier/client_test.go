@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -521,5 +522,47 @@ func TestClassifierSecretScrubOrderAndURLQueryPreservation(t *testing.T) {
 				t.Fatalf("classify RequestURI = %v, want %q", gotClassifyURI.Load(), tc.wantClassifyURI)
 			}
 		})
+	}
+}
+
+func TestClassifierTimeoutFailsOpen(t *testing.T) {
+	const key = "example-timeout-key"
+	t.Setenv("TEST_CLF_TIMEOUT_KEY", key)
+
+	var calls atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		<-release
+		_, _ = w.Write([]byte(`{"model":"m","answers":{"needs_deep_audit":{"noul":0.99}}}`))
+	}))
+	// Register srv.Close before close(release) because t.Cleanup runs LIFO.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	c, err := NewClient(config.ClassifierConfig{
+		Primary: config.ClassifierBackendConfig{
+			URL:             srv.URL,
+			APIKeyEnv:       "TEST_CLF_TIMEOUT_KEY",
+			TimeoutSeconds:  new(1),
+			CooldownSeconds: new(60),
+		},
+		Tier: config.ClassifierTaskConfig{Mode: "escalate_only"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	r1 := c.ClassifyTier(context.Background(), TierInput{Repository: "example-org/example-repo"}, "tier_ordinary")
+	if r1.Escalate || r1.Telemetry.Decision != "fail_open" || r1.Reason != "transport_error" || calls.Load() != 1 {
+		t.Fatalf("timeout call = %+v calls=%d, want fail_open/transport_error/Escalate=false/calls=1", r1, calls.Load())
+	}
+	if strings.Contains(r1.Reason, key) || strings.Contains(r1.Telemetry.Model, key) || strings.Contains(fmt.Sprint(r1.Telemetry.LogAttrs()), key) {
+		t.Fatalf("timeout result leaked API key: %+v", r1)
+	}
+
+	r2 := c.ClassifyTier(context.Background(), TierInput{Repository: "example-org/example-repo"}, "tier_ordinary")
+	if r2.Escalate || r2.Telemetry.Decision != "fail_open" || r2.Reason != "cooldown" || calls.Load() != 1 {
+		t.Fatalf("cooldown call = %+v calls=%d, want fail_open/cooldown/calls=1", r2, calls.Load())
 	}
 }

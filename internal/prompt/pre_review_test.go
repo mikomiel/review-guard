@@ -97,3 +97,29 @@ func TestBuildPreReviewPromptFencesUntrustedText(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildPreReviewPromptCandidateDiff(t *testing.T) {
+	t.Parallel()
+	opts := preReviewOptions()
+	opts.HasCandidateDiff = true
+	got, err := BuildPreReviewPrompt(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"- `candidate.diff`: Authoritative diff of the complete local change (tracked edits and staged untracked files) to review. Read all of `candidate.diff` with your read tool before returning `APPROVE`.",
+		"- The staged files listed in `untracked_paths` are included in `candidate.diff`; inspect the repository files for surrounding context as needed.",
+		"local-metadata",
+		"local-diffstat",
+		"review-focus",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt missing %q:\n%s", want, got)
+		}
+	}
+	for _, forbidden := range []string{"`local-diff`", "BEGIN_UNTRUSTED_local-diff_", "does not contain the files in"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("prompt unexpectedly contains %q:\n%s", forbidden, got)
+		}
+	}
+}

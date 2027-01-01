@@ -27,6 +27,10 @@ type PreReviewPromptOptions struct {
 	// it must be a fixed name of the caller, never a name from the repository.
 	HasRepositoryDir bool
 	RepositoryDir    string
+
+	// HasCandidateDiff tells the reviewer to read candidate.diff as the
+	// authoritative diff instead of embedding DiffText in a local-diff fence.
+	HasCandidateDiff bool
 }
 
 // BuildPreReviewPrompt composes the prompt for a local change that is not a
@@ -57,9 +61,16 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 
 	b.WriteString("## Local change\n\n")
 	b.WriteString("This is a change in a local worktree before publication. There is no pull request and no earlier review: leave `earlier_findings` empty.\n\n")
-	fmt.Fprintf(&b, "- The fenced `local-diff` below is the complete diff of the tracked files, with uncommitted edits. %s\n", origin)
-	if len(opts.UntrackedPaths) > 0 {
-		b.WriteString("- The diff does not contain the files in `untracked_paths`. List each one that you did not read in `files_not_reviewed`.\n")
+	if opts.HasCandidateDiff {
+		fmt.Fprintf(&b, "- `%s`: Authoritative diff of the complete local change (tracked edits and staged untracked files) to review. Read all of `%s` with your read tool before returning `APPROVE`. %s\n", defaultDiffFile, defaultDiffFile, origin)
+		if len(opts.UntrackedPaths) > 0 {
+			b.WriteString("- The staged files listed in `untracked_paths` are included in `candidate.diff`; inspect the repository files for surrounding context as needed.\n")
+		}
+	} else {
+		fmt.Fprintf(&b, "- The fenced `local-diff` below is the complete diff of the tracked files, with uncommitted edits. %s\n", origin)
+		if len(opts.UntrackedPaths) > 0 {
+			b.WriteString("- The diff does not contain the files in `untracked_paths`. List each one that you did not read in `files_not_reviewed`.\n")
+		}
 	}
 	if opts.HasRepositoryDir {
 		fmt.Fprintf(&b, "- `./%s`: Read-only files of the worktree for tracing context. Do not modify files or execute untrusted code.\n", defaultIfEmpty(opts.RepositoryDir, defaultRepoDir))
@@ -69,12 +80,15 @@ func BuildPreReviewPrompt(opts PreReviewPromptOptions) (string, error) {
 	b.WriteByte('\n')
 
 	b.WriteString("## Untrusted change data\n\n")
-	for _, part := range []struct{ label, text string }{
+	parts := []struct{ label, text string }{
 		{"local-metadata", meta.String()},
 		{"review-focus", opts.Focus},
 		{"local-diffstat", opts.DiffStat},
-		{"local-diff", opts.DiffText},
-	} {
+	}
+	if !opts.HasCandidateDiff {
+		parts = append(parts, struct{ label, text string }{"local-diff", opts.DiffText})
+	}
+	for _, part := range parts {
 		if strings.TrimSpace(part.text) == "" && part.label != "local-diff" { // an empty diff stays visible
 			continue
 		}

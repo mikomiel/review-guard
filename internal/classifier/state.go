@@ -35,8 +35,9 @@ type TierInput struct {
 
 // BuildTierState serializes in using the S3_no_prose_stat_hunks format:
 // metadata, Diff stat (capped at 450 runes), Changed paths (up to 30 entries,
-// capped at 450 runes), and only "diff --git " / "@@ " hunk header lines from
-// DiffText filling the remaining budget up to maxChars (default 1600).
+// capped at 450 runes), and only "diff --git " / "@@ ... @@" hunk range headers
+// (trailing context after the closing "@@" stripped; malformed "@@ " lines
+// omitted) from DiffText filling the remaining budget up to maxChars (default 1600).
 func BuildTierState(in TierInput, maxChars int) string {
 	if maxChars <= 0 {
 		maxChars = DefaultTierMaxChars
@@ -92,12 +93,18 @@ func BuildTierState(in TierInput, maxChars int) string {
 	var hb strings.Builder
 	for line := range strings.SplitSeq(in.DiffText, "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		if strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "@@ ") {
-			if hb.Len() > 0 {
-				hb.WriteByte('\n')
+		if strings.HasPrefix(line, "@@ ") {
+			line = stripHunkContext(line)
+			if line == "" {
+				continue
 			}
-			hb.WriteString(line)
+		} else if !strings.HasPrefix(line, "diff --git ") {
+			continue
 		}
+		if hb.Len() > 0 {
+			hb.WriteByte('\n')
+		}
+		hb.WriteString(line)
 	}
 	if hb.Len() > 0 {
 		const header = "\nHunk headers:\n"
@@ -152,6 +159,17 @@ func BuildSeverityState(in SeverityInput, maxChars int) string {
 		fmt.Fprintf(&b, "\nCode:\n%s\n", code)
 	}
 	return truncateRunes(strings.TrimSuffix(b.String(), "\n"), maxChars)
+}
+
+func stripHunkContext(line string) string {
+	if !strings.HasPrefix(line, "@@ ") {
+		return ""
+	}
+	idx := strings.Index(line[3:], "@@")
+	if idx < 0 {
+		return ""
+	}
+	return line[:3+idx+2]
 }
 
 func collapseWhitespace(s string) string { return strings.Join(strings.Fields(s), " ") }

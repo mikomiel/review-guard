@@ -273,7 +273,7 @@ Fields emitted per step:
 - `pull_request`: pull request number
 - `refusal_code`: included only when `status` is `"refusal"`
 
-## Refusal Codes (50)
+## Refusal Codes (51)
 
 All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/contract/contract.go` and map to exit code `2`.
 
@@ -346,7 +346,7 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `REVIEWER_MALFORMED` | Reviewer API response could not be decoded into a completion or expected structure. |
 | `REVIEWER_OUTPUT_OVERFLOW` | Upstream reviewer response exceeded the bounded byte cap (`limit + 1`, default `4 MiB`). |
 
-### Verdict Validation and Cancellation (8)
+### Verdict Validation and Cancellation (9)
 
 | Code | Meaning |
 |---|---|
@@ -357,4 +357,5 @@ All refusal codes belong to the closed `contract.RefusalCode` enum in `internal/
 | `VERDICT_INCOMPLETE` | `APPROVE` listed non-empty `files_not_reviewed`, the reviewer did not prove that it read all of `candidate.diff` before `APPROVE` (`codex` and `command` never can), or reviewer returned `REVIEW_INCOMPLETE` (blocked before posting). A fallback chain goes on to its next reviewer, unless the model wrote a complete rejection earlier in the same run. |
 | `VERDICT_INCONSISTENT` | `APPROVE` or `REVIEW_INCOMPLETE` included `BLOCKER`/`IMPORTANT` findings or `still_present` earlier findings, or `REQUEST_CHANGES` lacked any blocking/`still_present` finding. |
 | `VERDICT_INVALID` | Verdict exceeds `1 MiB`, is not a JSON object, has unknown/duplicate/case-mismatched/trailing tokens, contains invalid UTF-8, or fails closed enum/field checks. |
+| `SECRET_SCAN_FAILED` | Pre-review secret-scan command failed or timed out; staging and LLM review were skipped without retaining raw output. |
 | `CANCELLED` | Caller context was canceled (or caller deadline expired) during the run. |
