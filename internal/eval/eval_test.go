@@ -334,4 +334,22 @@ func TestPrepareRejectsRoutingWithEscalateOnly(t *testing.T) {
 	if _, err := Prepare(t.Context(), Options{Config: cfg("shadow"), Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus}); err != nil {
 		t.Fatalf("@routing + shadow: %v", err)
 	}
+	legacy := cfg("")
+	legacy.Classifier.Mode = "escalate_only"
+	if _, err := Prepare(t.Context(), Options{Config: legacy, Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus}); err == nil {
+		t.Fatal("@routing + legacy escalate_only: expected CONFIG_INVALID")
+	} else if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalConfigInvalid {
+		t.Fatalf("@routing + legacy escalate_only: err = %v, want CONFIG_INVALID", err)
+	}
+	disabledTier := cfg("escalate_only")
+	disabledTier.Classifier.Tier.Enabled = new(false)
+	if _, err := Prepare(t.Context(), Options{Config: disabledTier, Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus}); err != nil {
+		t.Fatalf("@routing + disabled tier escalate_only: %v", err)
+	}
+	disabledLegacy := cfg("")
+	disabledLegacy.Classifier.Mode = "escalate_only"
+	disabledLegacy.Classifier.Tier.Enabled = new(false)
+	if _, err := Prepare(t.Context(), Options{Config: disabledLegacy, Reviewers: []string{RoutingName}, Runs: 1, Factory: factory, Corpus: corpus}); err != nil {
+		t.Fatalf("@routing + disabled legacy escalate_only: %v", err)
+	}
 }

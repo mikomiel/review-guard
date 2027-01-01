@@ -242,9 +242,10 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 Optional external HTTP classifier integration. Default is off; runtime HTTP
 and classification failures fail open and never block a review, whereas
 configuration and credential-loading errors refuse before the review starts.
-`review-guard eval` with `@routing` refuses `classifier.tier.mode =
-"escalate_only"` (`CONFIG_INVALID`; select explicit `--reviewer` or use `"off"`
-or `"shadow"`).
+`review-guard eval` with `@routing` refuses an effective tier mode of
+`"escalate_only"` (via `classifier.tier.mode` or legacy `classifier.mode`,
+returning `CONFIG_INVALID`; select explicit `--reviewer`, set
+`classifier.tier.enabled = false`, or use `"off"` or `"shadow"`).
 
 - **Prose-free tier invariant (`S3_no_prose_stat_hunks`):** `tier` requests send
   only repository/PR numbers, fork flag, diff byte count, file count, commit
