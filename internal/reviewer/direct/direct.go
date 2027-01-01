@@ -181,9 +181,9 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 			if verr != nil {
 				return reviewer.Result{}, verr
 			}
+			unread, uerr := tb.unreadLines(candidateDiffFile)
 			// An APPROVE counts only when read calls returned the whole change.
 			if parsed.Verdict == contract.VerdictApprove {
-				unread, uerr := tb.unreadLines(candidateDiffFile)
 				if uerr != nil {
 					return reviewer.Result{}, contract.NewRefusal(contract.RefusalVerdictIncomplete, "cannot verify that "+candidateDiffFile+" was read: "+scrub(uerr.Error(), r.apiKey))
 				}
@@ -211,6 +211,7 @@ func (r *Reviewer) Review(ctx context.Context, req reviewer.Request) (res review
 				Usage:     usage,
 				FilesRead: filesRead,
 				Answered:  true,
+				DiffRead:  uerr == nil && unread == "",
 			}, nil
 		}
 

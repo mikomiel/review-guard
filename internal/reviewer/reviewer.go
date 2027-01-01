@@ -42,4 +42,7 @@ type Result struct {
 	// or, at any point, a complete rejection.
 	// That text can be a rejection, so no other reviewer may replace it.
 	Answered bool
+	// DiffRead reports that the backend proved that read calls returned every
+	// line of candidate.diff. False means no proof.
+	DiffRead bool
 }

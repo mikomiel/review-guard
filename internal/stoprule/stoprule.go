@@ -1,7 +1,8 @@
 // Package stoprule limits how long unprotected IMPORTANT findings can keep one
 // pull request in rejection. After a streak of rejected heads it may demote
 // such findings to OPTIONAL. It never demotes a BLOCKER, a finding on a
-// protected or unknown path, or an earlier finding that is still present.
+// protected or unknown path, or an earlier finding that is still present, and it
+// demotes nothing without the proof that the reviewer read the whole diff.
 //
 // Order of use: Decide before the review is published, and Commit only after the
 // publication is proven, so that a review that nobody saw never counts. The
@@ -60,6 +61,9 @@ type Input struct {
 	ChangedPaths   []string
 	Verdict        *contract.Verdict
 	FindingsStatus receipt.FindingsStatus
+	// DiffRead reports the proof that the reviewer read the whole diff. Without
+	// it nothing is demoted, so the zero value fails closed.
+	DiffRead bool
 	// Protected reports whether a changed path is protected. With nil, every
 	// path is protected.
 	Protected func(path string) bool
@@ -165,7 +169,7 @@ func demote(in Input) (*contract.Verdict, []contract.Finding, error) {
 	v := clone(in.Verdict)
 	// Every other tier, known or not, is protected.
 	if in.Tier != "tier_docs" && in.Tier != "tier_ordinary" ||
-		in.FindingsStatus != receipt.FindingsComplete || len(v.FilesNotReviewed) > 0 || in.Protected == nil {
+		in.FindingsStatus != receipt.FindingsComplete || len(v.FilesNotReviewed) > 0 || !in.DiffRead || in.Protected == nil {
 		return v, nil, nil
 	}
 	var demoted []contract.Finding
