@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
@@ -596,10 +599,122 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 		"effort":          func(in *input) { in.opts.Effort = "high" },
 		"stop rule":       func(in *input) { in.opts.StopRule.Enabled = true },
 		"stop rule limit": func(in *input) { in.opts.StopRule.MaxRejections = 5 },
+		"classifier escalate_only": func(in *input) {
+			clf, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: "https://clf.example.test"}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.opts.Classifier = clf
+		},
 	} {
 		if id(change) == base {
 			t.Errorf("%s did not change the identity", name)
 		}
+	}
+	newCLF := func(cfg config.ClassifierConfig) *classifier.Client {
+		t.Helper()
+		clf, err := classifier.NewClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return clf
+	}
+	if id(func(in *input) {
+		in.opts.Classifier = newCLF(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: "https://clf.example.test"}, Tier: config.ClassifierTaskConfig{Mode: "shadow"}})
+	}) != base {
+		t.Error("classifier shadow changed the identity")
+	}
+	escCfg := func(url, model string, th float64) config.ClassifierConfig {
+		return config.ClassifierConfig{
+			Primary: config.ClassifierBackendConfig{URL: url, Model: model},
+			Tier:    config.ClassifierTaskConfig{Mode: "escalate_only", Threshold: &th},
+		}
+	}
+	escBase := id(func(in *input) { in.opts.Classifier = newCLF(escCfg("https://clf.example.test", "clf-1", 0.5)) })
+	for name, cfg := range map[string]config.ClassifierConfig{
+		"classifier url":       escCfg("https://clf2.example.test", "clf-1", 0.5),
+		"classifier model":     escCfg("https://clf.example.test", "clf-2", 0.5),
+		"classifier threshold": escCfg("https://clf.example.test", "clf-1", 0.7),
+	} {
+		if id(func(in *input) { in.opts.Classifier = newCLF(cfg) }) == escBase {
+			t.Errorf("%s did not change the identity", name)
+		}
+	}
+	overrideNoCLF := id(func(in *input) { in.req.Reviewer = "primary" })
+	if id(func(in *input) {
+		in.req.Reviewer = "primary"
+		in.opts.Classifier = newCLF(escCfg("https://clf.example.test", "clf-1", 0.5))
+	}) != overrideNoCLF {
+		t.Error("--reviewer override did not ignore classifier tier settings")
+	}
+}
+
+func TestClassifierEscalationDoesNotReuseOrdinaryReceipt(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+	cfg := &config.Config{
+		Policy: config.PolicyConfig{
+			OrdinaryMaxDiffBytes: int64Ptr(10000), OrdinaryMaxFiles: intPtr(10),
+			BudgetSeconds: intPtr(300), StepTimeoutSeconds: intPtr(120),
+			FallbackMarginSeconds: intPtr(30), FirstProgressTimeoutSeconds: intPtr(60), IdleTimeoutSeconds: intPtr(60),
+		},
+		Reviewers: map[string]config.ReviewerConfig{
+			"primary": {Kind: "direct", BaseURL: "https://a.example.test/v1", Model: "m-1"},
+			"stage2":  {Kind: "direct", BaseURL: "https://b.example.test/v1", Model: "m-2"},
+		},
+		Routing: config.RoutingConfig{
+			DefaultReviewer: "primary", TierOrdinaryChain: []string{"primary"},
+			TierProtectedStage1Chain: []string{"primary"}, TierProtectedStage2Chain: []string{"stage2"},
+		},
+	}
+	var called []string
+	router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+		called = append(called, name)
+		return &fakeReviewer{result: approveResult()}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir, lockRoot, tmpBase := t.TempDir(), t.TempDir(), t.TempDir()
+	ff := &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
+	req := RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview}
+	runWith := func(clf *classifier.Client) (res *contract.ReviewResult, runErr error, crashed bool) {
+		eng, err := New(Options{Forge: ff, Router: router, Classifier: clf, Policy: &cfg.Policy, StateDir: stateDir, ForgeURL: "https://a.example.test", LockRoot: lockRoot, TempBaseDir: tmpBase})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(crash); !ok {
+					panic(r)
+				}
+				crashed = true
+			}
+		}()
+		res, runErr = eng.Review(context.Background(), req)
+		return res, runErr, false
+	}
+
+	if _, err, crashed := runWith(nil); !crashed {
+		t.Fatalf("first run did not crash after completeReceipt: %v", err)
+	}
+	if strings.Join(called, ",") != "primary" || ff.posts != 0 {
+		t.Fatalf("first run called=%v posts=%d, want [primary] and 0 posts", called, ff.posts)
+	}
+
+	called = nil
+	ff.onUnmoved = nil
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+	}))
+	t.Cleanup(srv.Close)
+	clf, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: srv.URL}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err, _ := runWith(clf)
+	if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(called, ",") != "primary,stage2" || ff.posts != 1 {
+		t.Fatalf("second run res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
 	}
 }
 

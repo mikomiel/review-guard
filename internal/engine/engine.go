@@ -690,7 +690,8 @@ func readBoundedSnippet(repoDir, rawPath string, line, maxBytes int) string {
 	if line <= 0 {
 		return truncateUTF8(string(data), maxBytes)
 	}
-	lines := strings.Split(string(data), "\n")
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+	lines := strings.Split(trimmed, "\n")
 	if line > len(lines) {
 		return ""
 	}

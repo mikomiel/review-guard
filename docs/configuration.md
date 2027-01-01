@@ -239,8 +239,9 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 
 ## `[classifier]`
 
-Optional external HTTP classifier integration. Default is off; failures always
-fail open and never block a review.
+Optional external HTTP classifier integration. Default is off; runtime HTTP
+and classification failures fail open and never block a review, whereas
+configuration and credential-loading errors refuse before the review starts.
 
 - **Prose-free tier invariant (`S3_no_prose_stat_hunks`):** `tier` requests send
   only repository/PR numbers, fork flag, diff byte count, file count, commit
@@ -317,8 +318,9 @@ not posted twice. A receipt holds the review result, findings included.
 - A stored result is reused only when these are all unchanged: forge URL,
   repository, pull request, base, head, reviewer identity, post mode,
   `--reviewer`, `--focus`, `--since-head`, the earlier review, the title and body
-  of the pull request, the prompt texts, and the sections `[reviewers]`,
-  `[routing]`, `[policy]`, and `[stop_rule]`.
+  of the pull request, the prompt texts, the effective `[classifier]` escalation
+  settings, and the sections `[reviewers]`, `[routing]`, `[policy]`, and
+  `[stop_rule]`.
 - A failed or interrupted review gets one more attempt. After that the run
   refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
   permit a new review.

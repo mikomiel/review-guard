@@ -50,18 +50,24 @@ func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.Pull
 			return receipt.Identity{}, err
 		}
 	}
+	parts := []string{
+		e.forgeURL, string(req.Post), route, strings.TrimSpace(req.Reviewer), req.Focus,
+		sinceHead, earlierReview, pr.Title, pr.Body, e.profile.Digest(),
+		strconv.Itoa(e.maxTurns), e.effort, e.timeout.String(),
+		strconv.FormatBool(e.stopRule.Enabled), strconv.Itoa(e.stopRule.MaxRejections),
+	}
+	if e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
+		if fp := e.classifier.TierReceiptFingerprint(); fp != "" {
+			parts = append(parts, "classifier_tier:"+fp)
+		}
+	}
 	return receipt.Identity{
 		Repository:  strings.ToLower(req.Repository),
 		PullRequest: req.PullRequest,
 		Base:        pr.BaseSHA,
 		Head:        pr.HeadSHA,
 		Reviewer:    identity,
-		Policy: privfile.Key(
-			e.forgeURL, string(req.Post), route, strings.TrimSpace(req.Reviewer), req.Focus,
-			sinceHead, earlierReview, pr.Title, pr.Body, e.profile.Digest(),
-			strconv.Itoa(e.maxTurns), e.effort, e.timeout.String(),
-			strconv.FormatBool(e.stopRule.Enabled), strconv.Itoa(e.stopRule.MaxRejections),
-		),
+		Policy:      privfile.Key(parts...),
 	}, nil
 }
 

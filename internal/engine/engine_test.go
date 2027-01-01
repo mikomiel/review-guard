@@ -1803,14 +1803,84 @@ func TestEngineClassifierWiring(t *testing.T) {
 		}
 	})
 
+	t.Run("untrusted_response_model_omitted_configured_model_logged", func(t *testing.T) {
+		t.Parallel()
+		for _, pinned := range []bool{false, true} {
+			tierModel, sevModel := "hello.go@@ -1 +1 @@", "package main style nit"
+			wantTierLog, wantSevLog := "", ""
+			if pinned {
+				tierModel, sevModel = "configured-tier-model", "configured-sev-model"
+				wantTierLog, wantSevLog = tierModel, sevModel
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"model":%q,"answers":{"needs_deep_audit":{"noul":0.2}}}`, tierModel)
+			}))
+			t.Cleanup(srv.Close)
+			clf, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: srv.URL, Model: wantTierLog}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+			if err != nil {
+				t.Fatalf("NewClient tier: %v", err)
+			}
+			eng, logBuf, _ := newRoutedEng(t, nil, clf)
+			if _, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
+				t.Fatalf("tier Review: %v", err)
+			}
+			rec := findStep(t, logBuf.String(), "classify_tier")
+			if pinned && rec["model"] != wantTierLog {
+				t.Fatalf("configured tier model missing: %+v", rec)
+			}
+			if !pinned && (rec["model"] != nil || strings.Contains(logBuf.String(), tierModel)) {
+				t.Fatalf("untrusted tier model leaked: %s", logBuf.String())
+			}
+
+			sevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"model":%q,"answers":{"is_blocking_severity":{"noul":0.9}}}`, sevModel)
+			}))
+			t.Cleanup(sevSrv.Close)
+			sevCLF, err := classifier.NewClient(config.ClassifierConfig{
+				Primary:  config.ClassifierBackendConfig{URL: sevSrv.URL, Model: wantSevLog},
+				Tier:     config.ClassifierTaskConfig{Enabled: new(false)},
+				Severity: config.ClassifierTaskConfig{Enabled: new(true), Mode: "advise"},
+			})
+			if err != nil {
+				t.Fatalf("NewClient sev: %v", err)
+			}
+			v := contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: "nit", Findings: []contract.Finding{{Severity: contract.SeverityOptional, Path: "hello.go", Line: 1, Summary: "style nit"}}}
+			raw, _ := contract.MarshalDeterministicJSON(v)
+			logBuf.Reset()
+			sevEng, err := New(Options{Forge: newFakeForge(t), Reviewer: &fakeReviewer{result: reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "m-1"}}, Classifier: sevCLF, LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), Stderr: logBuf})
+			if err != nil {
+				t.Fatalf("New sev: %v", err)
+			}
+			if _, err := sevEng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
+				t.Fatalf("sev Review: %v", err)
+			}
+			sevRec := findStep(t, logBuf.String(), "classify_severity")
+			if pinned && sevRec["model"] != wantSevLog {
+				t.Fatalf("configured sev model missing: %+v", sevRec)
+			}
+			if !pinned && (sevRec["model"] != nil || strings.Contains(logBuf.String(), sevModel)) {
+				t.Fatalf("untrusted sev model leaked: %s", logBuf.String())
+			}
+		}
+	})
+
 	t.Run("readBoundedSnippet_rejects_unsafe_paths", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "ok.go"), []byte("package ok\n"), 0o600); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		if got := readBoundedSnippet(dir, "ok.go", 1, maxSeveritySnippetBytes); got != "package ok\n" {
+		if got := readBoundedSnippet(dir, "ok.go", 1, maxSeveritySnippetBytes); got != "package ok" {
 			t.Fatalf("valid read = %q", got)
+		}
+		if got := readBoundedSnippet(dir, "ok.go", 2, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("newline-terminated lastLine+1 = %q, want empty", got)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "crlf.go"), []byte("a\r\nb\r\n"), 0o600); err != nil {
+			t.Fatalf("write crlf: %v", err)
+		}
+		if got := readBoundedSnippet(dir, "crlf.go", 3, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("crlf lastLine+1 = %q, want empty", got)
 		}
 		var large strings.Builder
 		for i := 1; i <= 200; i++ {
@@ -1822,8 +1892,8 @@ func TestEngineClassifierWiring(t *testing.T) {
 		if got := readBoundedSnippet(dir, "large.go", 150, maxSeveritySnippetBytes); !strings.Contains(got, "line 150") || !strings.Contains(got, "line 140") || !strings.Contains(got, "line 160") || strings.Contains(got, "line 001") || len(got) > maxSeveritySnippetBytes {
 			t.Fatalf("large snippet unexpected (len=%d): %q", len(got), got)
 		}
-		if got := readBoundedSnippet(dir, "large.go", 250, maxSeveritySnippetBytes); got != "" {
-			t.Fatalf("past-EOF line = %q, want empty", got)
+		if got := readBoundedSnippet(dir, "large.go", 201, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("actualLastLine+1 = %q, want empty", got)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "utf8.go"), []byte(strings.Repeat("é", 1200)), 0o600); err != nil {
 			t.Fatalf("write utf8: %v", err)
