@@ -33,4 +33,4 @@ Use `review-guard` MCP tools to verify pull requests, inspect existing review st
 - **`HEAD_MOVED` / `BASE_MISMATCH` / `HEAD_MISMATCH`:** the PR moved; re-read `review_status` and start fresh for the new exact head.
 - **`VERDICT_INCOMPLETE` / `VERDICT_INCONSISTENT` / `VERDICT_INVALID`:** treat as unreviewed and stop; never fabricate an approval.
 - **`REVIEWER_STALLED` / `REVIEWER_TRUNCATED` / `REVIEWER_UNAVAILABLE`:** retryable only through configured fallback chains inside `review-guard`.
-- **Never merge:** `review-guard` provides review evidence only. Leave merging and branch protection to the forge gate (such as `merge-guard`) and authorized maintainers.
+- **Never merge:** `review-guard` provides review evidence only. Leave merging and branch protection to the forge gate (such as `exactmerge`) and authorized maintainers.

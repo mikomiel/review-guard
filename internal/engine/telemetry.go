@@ -27,6 +27,10 @@ func newTelemetry(w io.Writer, repo string, pr int) *telemetry {
 }
 
 func (t *telemetry) step(name, status string, duration time.Duration, code contract.RefusalCode) {
+	t.stepAttrs(name, status, duration, code)
+}
+
+func (t *telemetry) stepAttrs(name, status string, duration time.Duration, code contract.RefusalCode, extra ...any) {
 	attrs := []any{
 		"event", "review_step",
 		"step", name,
@@ -38,6 +42,7 @@ func (t *telemetry) step(name, status string, duration time.Duration, code contr
 	if code != "" {
 		attrs = append(attrs, "refusal_code", string(code))
 	}
+	attrs = append(attrs, extra...)
 	t.logger.Info("review_step", attrs...)
 }
 

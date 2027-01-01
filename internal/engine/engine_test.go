@@ -11,14 +11,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
@@ -1652,6 +1657,364 @@ func TestEngineMergeConflictRefusal(t *testing.T) {
 		assertRefusal(t, err, contract.RefusalMergeConflict)
 		if proveCalls != 0 || ff.postReviewCalls != 0 {
 			t.Fatalf("unexpected calls: prove=%d post=%d", proveCalls, ff.postReviewCalls)
+		}
+	})
+}
+
+func TestEngineClassifierWiring(t *testing.T) {
+	t.Parallel()
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+	newCLF := func(t *testing.T, h http.HandlerFunc, clfCfg config.ClassifierConfig) *classifier.Client {
+		t.Helper()
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		clfCfg.Primary = config.ClassifierBackendConfig{URL: srv.URL}
+		clf, err := classifier.NewClient(clfCfg)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		return clf
+	}
+	newRoutedEng := func(t *testing.T, protected []string, clf *classifier.Client) (*Engine, *bytes.Buffer, *[]string) {
+		t.Helper()
+		cfg := &config.Config{
+			Policy: config.PolicyConfig{
+				OrdinaryMaxDiffBytes: int64Ptr(10000), OrdinaryMaxFiles: intPtr(10),
+				BudgetSeconds: intPtr(300), StepTimeoutSeconds: intPtr(120),
+				FallbackMarginSeconds: intPtr(30), FirstProgressTimeoutSeconds: intPtr(60), IdleTimeoutSeconds: intPtr(60),
+				ProtectedPaths: protected,
+			},
+			Reviewers: map[string]config.ReviewerConfig{
+				"primary": {Kind: "direct", BaseURL: "https://a.example.test/v1", Model: "m-1"},
+				"stage2":  {Kind: "direct", BaseURL: "https://b.example.test/v1", Model: "m-2"},
+			},
+			Routing: config.RoutingConfig{
+				DefaultReviewer: "primary", TierOrdinaryChain: []string{"primary"},
+				TierProtectedStage1Chain: []string{"primary"}, TierProtectedStage2Chain: []string{"stage2"},
+			},
+		}
+		var called []string
+		router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+			called = append(called, name)
+			return &fakeReviewer{result: approveResult()}, nil
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		var logBuf bytes.Buffer
+		eng, err := New(Options{Forge: newFakeForge(t), Router: router, Classifier: clf, Policy: &cfg.Policy, LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), Stderr: &logBuf})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng, &logBuf, &called
+	}
+	findStep := func(t *testing.T, logText, step string) map[string]any {
+		t.Helper()
+		for line := range strings.SplitSeq(strings.TrimSpace(logText), "\n") {
+			var rec map[string]any
+			if line != "" && json.Unmarshal([]byte(line), &rec) == nil && rec["event"] == "review_step" && rec["step"] == step {
+				return rec
+			}
+		}
+		t.Fatalf("missing review_step %q in %s", step, logText)
+		return nil
+	}
+	escalateCfg := config.ClassifierConfig{Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}}
+
+	t.Run("escalate_only_elevates_ordinary_without_prose", func(t *testing.T) {
+		t.Parallel()
+		var reqBody atomic.Value
+		clf := newCLF(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			reqBody.Store(string(b))
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		}, escalateCfg)
+		eng, logBuf, called := newRoutedEng(t, nil, clf)
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+		if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(*called, ",") != "primary,stage2" {
+			t.Fatalf("Review: res=%+v err=%v called=%v", res, err, *called)
+		}
+		body, _ := reqBody.Load().(string)
+		for _, forbidden := range []string{"Sensitive Title Marker", "Sensitive Body Marker", "topic", "main"} {
+			if strings.Contains(body, forbidden) || strings.Contains(logBuf.String(), "Sensitive ") {
+				t.Fatalf("leaked %q: body=%s log=%s", forbidden, body, logBuf.String())
+			}
+		}
+		if rec := findStep(t, logBuf.String(), "classify_tier"); rec["decision"] != "escalate" || rec["status"] != "ok" {
+			t.Fatalf("unexpected classify_tier log: %+v", rec)
+		}
+	})
+
+	t.Run("protected_tier_skips_http_and_keeps_reason", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		clf := newCLF(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}, escalateCfg)
+		eng, logBuf, _ := newRoutedEng(t, []string{"hello.go"}, clf)
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+		if err != nil || !res.OK || calls.Load() != 0 || res.Tier != "tier_protected" || res.TierReason != "protected_path" {
+			t.Fatalf("calls=%d res=%+v err=%v", calls.Load(), res, err)
+		}
+		if rec := findStep(t, logBuf.String(), "classify_tier"); rec["decision"] != "already_protected" || rec["status"] != "skipped" {
+			t.Fatalf("unexpected classify_tier log: %+v", rec)
+		}
+	})
+
+	t.Run("classifier_500_fails_open", func(t *testing.T) {
+		t.Parallel()
+		clf := newCLF(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, escalateCfg)
+		eng, logBuf, _ := newRoutedEng(t, nil, clf)
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+		if err != nil || !res.OK || res.Tier != "tier_ordinary" || res.Stage != "" {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		if rec := findStep(t, logBuf.String(), "classify_tier"); rec["decision"] != "fail_open" || rec["status"] != "fail_open" {
+			t.Fatalf("unexpected classify_tier log: %+v", rec)
+		}
+	})
+
+	t.Run("severity_advise_reads_snippet_and_never_mutates", func(t *testing.T) {
+		t.Parallel()
+		var reqBody atomic.Value
+		clf := newCLF(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			reqBody.Store(string(b))
+			_, _ = w.Write([]byte(`{"model":"clf-sev","answers":{"is_blocking_severity":{"noul":0.95}}}`))
+		}, config.ClassifierConfig{Tier: config.ClassifierTaskConfig{Enabled: new(false)}, Severity: config.ClassifierTaskConfig{Enabled: new(true), Mode: "advise"}})
+		v := contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: "minor note", Findings: []contract.Finding{{Severity: contract.SeverityOptional, Path: "hello.go", Line: 1, Summary: "style nit"}}}
+		raw, _ := contract.MarshalDeterministicJSON(v)
+		var logBuf bytes.Buffer
+		eng, err := New(Options{Forge: newFakeForge(t), Reviewer: &fakeReviewer{result: reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "m-1"}}, Classifier: clf, LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), Stderr: &logBuf})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone})
+		if err != nil || !res.OK || res.Verdict.Verdict != contract.VerdictApprove || res.Verdict.Findings[0].Severity != contract.SeverityOptional {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		if body, _ := reqBody.Load().(string); !strings.Contains(body, "package main") {
+			t.Fatalf("severity request missing bounded snippet: %s", body)
+		}
+		if rec := findStep(t, logBuf.String(), "classify_severity"); rec["decision"] != "advise_blocking" || rec["status"] != "ok" {
+			t.Fatalf("unexpected classify_severity log: %+v", rec)
+		}
+	})
+
+	t.Run("untrusted_response_model_omitted_configured_model_logged", func(t *testing.T) {
+		t.Parallel()
+		for _, pinned := range []bool{false, true} {
+			tierModel, sevModel := "hello.go@@ -1 +1 @@", "package main style nit"
+			wantTierLog, wantSevLog := "", ""
+			if pinned {
+				tierModel, sevModel = "configured-tier-model", "configured-sev-model"
+				wantTierLog, wantSevLog = tierModel, sevModel
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"model":%q,"answers":{"needs_deep_audit":{"noul":0.2}}}`, tierModel)
+			}))
+			t.Cleanup(srv.Close)
+			clf, err := classifier.NewClient(config.ClassifierConfig{Primary: config.ClassifierBackendConfig{URL: srv.URL, Model: wantTierLog}, Tier: config.ClassifierTaskConfig{Mode: "escalate_only"}})
+			if err != nil {
+				t.Fatalf("NewClient tier: %v", err)
+			}
+			eng, logBuf, _ := newRoutedEng(t, nil, clf)
+			if _, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
+				t.Fatalf("tier Review: %v", err)
+			}
+			rec := findStep(t, logBuf.String(), "classify_tier")
+			if pinned && rec["model"] != wantTierLog {
+				t.Fatalf("configured tier model missing: %+v", rec)
+			}
+			if !pinned && (rec["model"] != nil || strings.Contains(logBuf.String(), tierModel)) {
+				t.Fatalf("untrusted tier model leaked: %s", logBuf.String())
+			}
+
+			sevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"model":%q,"answers":{"is_blocking_severity":{"noul":0.9}}}`, sevModel)
+			}))
+			t.Cleanup(sevSrv.Close)
+			sevCLF, err := classifier.NewClient(config.ClassifierConfig{
+				Primary:  config.ClassifierBackendConfig{URL: sevSrv.URL, Model: wantSevLog},
+				Tier:     config.ClassifierTaskConfig{Enabled: new(false)},
+				Severity: config.ClassifierTaskConfig{Enabled: new(true), Mode: "advise"},
+			})
+			if err != nil {
+				t.Fatalf("NewClient sev: %v", err)
+			}
+			v := contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: "nit", Findings: []contract.Finding{{Severity: contract.SeverityOptional, Path: "hello.go", Line: 1, Summary: "style nit"}}}
+			raw, _ := contract.MarshalDeterministicJSON(v)
+			logBuf.Reset()
+			sevEng, err := New(Options{Forge: newFakeForge(t), Reviewer: &fakeReviewer{result: reviewer.Result{Verdict: v, RawOutput: string(raw), Model: "m-1"}}, Classifier: sevCLF, LockRoot: t.TempDir(), TempBaseDir: t.TempDir(), Stderr: logBuf})
+			if err != nil {
+				t.Fatalf("New sev: %v", err)
+			}
+			if _, err := sevEng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostNone}); err != nil {
+				t.Fatalf("sev Review: %v", err)
+			}
+			sevRec := findStep(t, logBuf.String(), "classify_severity")
+			if pinned && sevRec["model"] != wantSevLog {
+				t.Fatalf("configured sev model missing: %+v", sevRec)
+			}
+			if !pinned && (sevRec["model"] != nil || strings.Contains(logBuf.String(), sevModel)) {
+				t.Fatalf("untrusted sev model leaked: %s", logBuf.String())
+			}
+		}
+	})
+
+	t.Run("readBoundedSnippet_rejects_unsafe_paths", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "ok.go"), []byte("package ok\n"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if got := readBoundedSnippet(dir, "ok.go", 1, maxSeveritySnippetBytes); got != "package ok" {
+			t.Fatalf("valid read = %q", got)
+		}
+		if got := readBoundedSnippet(dir, "ok.go", 2, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("newline-terminated lastLine+1 = %q, want empty", got)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "crlf.go"), []byte("a\r\nb\r\n"), 0o600); err != nil {
+			t.Fatalf("write crlf: %v", err)
+		}
+		if got := readBoundedSnippet(dir, "crlf.go", 3, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("crlf lastLine+1 = %q, want empty", got)
+		}
+		var large strings.Builder
+		for i := 1; i <= 200; i++ {
+			fmt.Fprintf(&large, "// line %03d padding-bytes-0123456789\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "large.go"), []byte(large.String()), 0o600); err != nil {
+			t.Fatalf("write large: %v", err)
+		}
+		if got := readBoundedSnippet(dir, "large.go", 150, maxSeveritySnippetBytes); !strings.Contains(got, "line 150") || !strings.Contains(got, "line 140") || !strings.Contains(got, "line 160") || strings.Contains(got, "line 001") || len(got) > maxSeveritySnippetBytes {
+			t.Fatalf("large snippet unexpected (len=%d): %q", len(got), got)
+		}
+		if got := readBoundedSnippet(dir, "large.go", 201, maxSeveritySnippetBytes); got != "" {
+			t.Fatalf("actualLastLine+1 = %q, want empty", got)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "utf8.go"), []byte(strings.Repeat("é", 1200)), 0o600); err != nil {
+			t.Fatalf("write utf8: %v", err)
+		}
+		if got := readBoundedSnippet(dir, "utf8.go", 1, 2047); len(got) != 2046 || !utf8.ValidString(got) {
+			t.Fatalf("utf8 truncation len=%d valid=%v", len(got), utf8.ValidString(got))
+		}
+		for _, bad := range []string{"../secret", "/etc/passwd", "a\\b", "C:/x", "a/./b", "a//b", "a\x00b"} {
+			if got := readBoundedSnippet(dir, bad, 1, maxSeveritySnippetBytes); got != "" {
+				t.Fatalf("readBoundedSnippet(%q) = %q, want empty", bad, got)
+			}
+		}
+		t.Run("symlink", func(t *testing.T) {
+			if err := os.Symlink(filepath.Join(dir, "ok.go"), filepath.Join(dir, "link.go")); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlink privilege unavailable on windows: %v", err)
+				}
+				t.Fatalf("symlink: %v", err)
+			}
+			if got := readBoundedSnippet(dir, "link.go", 1, maxSeveritySnippetBytes); got != "" {
+				t.Fatalf("symlink read = %q, want empty", got)
+			}
+		})
+	})
+}
+
+func TestEngineForkEscalation(t *testing.T) {
+	t.Parallel()
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+	newForkEng := func(t *testing.T, handler http.HandlerFunc) (*Engine, *fakeForge, *[]string) {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		clf, err := classifier.NewClient(config.ClassifierConfig{
+			Primary: config.ClassifierBackendConfig{URL: srv.URL},
+			Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		cfg := &config.Config{
+			Policy: config.PolicyConfig{
+				OrdinaryMaxDiffBytes: int64Ptr(10000), OrdinaryMaxFiles: intPtr(10),
+				BudgetSeconds: intPtr(300), StepTimeoutSeconds: intPtr(120),
+				FallbackMarginSeconds: intPtr(30), FirstProgressTimeoutSeconds: intPtr(60), IdleTimeoutSeconds: intPtr(60),
+				AllowForkReviews: true, ForkReviewRepositories: []string{testRepo},
+				ForkAllowedReviewers: []string{"prot1", "prot2"},
+			},
+			Reviewers: map[string]config.ReviewerConfig{
+				"ord":   {Kind: "direct", BaseURL: "https://ord.example.test/v1", Model: "m-ord"},
+				"prot1": {Kind: "direct", BaseURL: "https://p1.example.test/v1", Model: "m-p1"},
+				"prot2": {Kind: "direct", BaseURL: "https://p2.example.test/v1", Model: "m-p2"},
+			},
+			Routing: config.RoutingConfig{
+				DefaultReviewer: "ord", TierOrdinaryChain: []string{"ord"},
+				TierProtectedStage1Chain: []string{"prot1"}, TierProtectedStage2Chain: []string{"prot2"},
+			},
+		}
+		var called []string
+		router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+			called = append(called, name)
+			return &fakeReviewer{result: approveResult()}, nil
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ff := newFakeForge(t)
+		ff.pr.IsFork = true
+		ff.pr.HeadRepoFullName = "fork-user/example-repo"
+		eng, err := New(Options{Forge: ff, Router: router, Classifier: clf, Policy: &cfg.Policy, LockRoot: t.TempDir(), TempBaseDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng, ff, &called
+	}
+
+	t.Run("escalated_fork_completes_and_posts", func(t *testing.T) {
+		t.Parallel()
+		eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		})
+		res, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+		if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || strings.Join(*called, ",") != "prot1,prot2" || ff.postReviewCalls != 1 {
+			t.Fatalf("res=%+v err=%v called=%v posts=%d", res, err, *called, ff.postReviewCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+	}{
+		{"below_threshold", http.StatusOK, `{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.1}}}`},
+		{"http_500", http.StatusInternalServerError, ""},
+	} {
+		t.Run(tc.name+"_refuses_step5", func(t *testing.T) {
+			t.Parallel()
+			eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview})
+			assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+			if len(*called) != 0 || ff.postReviewCalls != 0 {
+				t.Fatalf("called=%v posts=%d, want none", *called, ff.postReviewCalls)
+			}
+		})
+	}
+
+	t.Run("refresh_only_refuses_without_classifier_call", func(t *testing.T) {
+		t.Parallel()
+		var clfCalls atomic.Int32
+		eng, ff, called := newForkEng(t, func(w http.ResponseWriter, _ *http.Request) {
+			clfCalls.Add(1)
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		})
+		_, err := eng.Review(context.Background(), RunRequest{Repository: testRepo, PullRequest: 42, Post: PostReview, RefreshOnly: true})
+		assertRefusal(t, err, contract.RefusalForkReviewerRefused)
+		if clfCalls.Load() != 0 || len(*called) != 0 || ff.postReviewCalls != 0 {
+			t.Fatalf("clfCalls=%d called=%v posts=%d, want all 0", clfCalls.Load(), *called, ff.postReviewCalls)
 		}
 	})
 }
