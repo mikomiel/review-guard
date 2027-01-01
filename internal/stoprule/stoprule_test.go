@@ -49,6 +49,7 @@ func rejection(head int, findings ...contract.Finding) stoprule.Input {
 		ChangedPaths:   []string{"pkg/a.go", "pkg/b.go", "secure/key.go"},
 		Verdict:        &contract.Verdict{Verdict: contract.VerdictRequestChanges, Findings: findings},
 		FindingsStatus: receipt.FindingsComplete,
+		DiffRead:       true,
 		Protected:      func(p string) bool { return strings.HasPrefix(p, "secure/") },
 	}
 }
@@ -167,6 +168,7 @@ func TestDemotionMatrix(t *testing.T) {
 		"overflow":          {edit(func(in *stoprule.Input) { in.FindingsStatus = receipt.FindingsOverflow }), false, 0},
 		"unavailable":       {edit(func(in *stoprule.Input) { in.FindingsStatus = receipt.FindingsUnavailable }), false, 0},
 		"file not reviewed": {edit(func(in *stoprule.Input) { in.Verdict.FilesNotReviewed = []string{"pkg/b.go"} }), false, 0},
+		"diff not read":     {edit(func(in *stoprule.Input) { in.DiffRead = false }), false, 0},
 		"still present": {edit(func(in *stoprule.Input) {
 			in.Verdict.EarlierFindings = []contract.EarlierFinding{{Status: contract.EarlierStillPresent, Reference: "r1"}}
 		}), false, 1},

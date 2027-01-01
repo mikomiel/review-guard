@@ -51,6 +51,7 @@ type RunResult struct {
 	RawOutput        string
 	Usage            contract.Usage
 	FilesRead        []contract.FileRead
+	DiffRead         bool // reviewer.Result.DiffRead of the run that gave Verdict
 	Tier             Tier
 	TierReason       string
 	Stage            string
@@ -416,6 +417,7 @@ type chainResult struct {
 	rawOutput       string
 	usage           contract.Usage
 	filesRead       []contract.FileRead
+	diffRead        bool
 	reviewerUsed    string
 	model           string
 	primaryReviewer string
@@ -430,7 +432,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 
 	for i, name := range chain {
 		// Only the usage of an earlier incomplete answer is kept.
-		cr.verdict, cr.rawOutput, cr.filesRead, cr.reviewerUsed, cr.model = nil, "", nil, "", ""
+		cr.verdict, cr.rawOutput, cr.filesRead, cr.diffRead, cr.reviewerUsed, cr.model = nil, "", nil, false, "", ""
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < r.fallbackMargin {
 			return cr, contract.NewRefusal(contract.RefusalReviewerTimeout, fmt.Sprintf("insufficient budget remaining for fallback reviewer %q", name))
@@ -475,6 +477,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			cr.model = res.Model
 			cr.rawOutput = res.RawOutput
 			cr.filesRead = slices.Clone(res.FilesRead)
+			cr.diffRead = res.DiffRead
 			cr.verdict = parsed
 			if err == nil {
 				return cr, nil
@@ -543,6 +546,7 @@ func applyChainMeta(out *RunResult, cr chainResult) {
 	out.RawOutput = cr.rawOutput
 	out.Usage = cr.usage
 	out.FilesRead = cr.filesRead
+	out.DiffRead = cr.diffRead
 	out.ReviewerUsed = cr.reviewerUsed
 	out.ReviewerModel = cr.model
 	out.PrimaryReviewer = cr.primaryReviewer
@@ -555,6 +559,7 @@ func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {
 	out.Verdict = s2.verdict
 	out.RawOutput = s2.rawOutput
 	out.FilesRead = s2.filesRead
+	out.DiffRead = s2.diffRead
 	out.ReviewerUsed = s2.reviewerUsed
 	out.ReviewerModel = s2.model
 	out.Usage = addUsage(s1Usage, s2.usage)
