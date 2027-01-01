@@ -12,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -85,6 +86,8 @@ type preparedCase struct {
 	tier    routing.Tier
 	diff    []byte
 	tarball []byte
+	// defectInHead is false for a deleted file, which nobody can read.
+	defectInHead bool
 }
 
 // Evaluation is a validated evaluation that is ready to run.
@@ -220,12 +223,14 @@ func (ev *Evaluation) prepareCase(ctx context.Context, tc Case) (pc preparedCase
 		ev.plan.OutsideDiff = append(ev.plan.OutsideDiff, tc.ID)
 	}
 	if tc.Git == nil {
+		_, pc.defectInHead = tc.Head[tc.Defect.Path]
 		return pc, nil // LoadCorpus checked the place.
 	}
 	text, inHead, err := readTreeFile(snap.RepositoryDir, tc.Defect.Path)
 	if err != nil {
 		return pc, err
 	}
+	pc.defectInHead = inHead
 	// A path that is changed but not in the head tree was deleted.
 	return pc, tc.Defect.checkPlace(text, inDiff, inHead)
 }
@@ -435,6 +440,12 @@ func (ev *Evaluation) review(ctx context.Context, name string, pc preparedCase) 
 		return rec, err
 	}
 
+	// A reviewer can record the resolved name of the snapshot directory.
+	resolved, err := filepath.EvalSymlinks(snap.Dir)
+	if err != nil {
+		return rec, err
+	}
+
 	start := time.Now()
 	out, runErr := ev.router.Run(ctx, routing.RunRequest{
 		SnapshotDir: snap.Dir, UserPrompt: text,
@@ -443,6 +454,10 @@ func (ev *Evaluation) review(ctx context.Context, name string, pc preparedCase) 
 	})
 	rec.Seconds = float64(time.Since(start).Milliseconds()) / 1000
 	rec.score(pc.Case, out, runErr)
+	rec.recordReads(pc.Case, out, snap.Dir, resolved)
+	if !pc.defectInHead {
+		rec.DefectRead = nil // "not read" would blame the reviewer
+	}
 	if ev.opts.IncludeFindings && out != nil && out.Verdict != nil {
 		rec.FindingText = out.Verdict.Findings
 	}

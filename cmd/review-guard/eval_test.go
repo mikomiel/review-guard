@@ -157,8 +157,8 @@ func TestEvalLoopback(t *testing.T) {
 	}
 	c := func(count, of int) eval.Count { return eval.Count{Count: count, Of: of} }
 	for i, want := range []eval.Score{
-		{DefectsFound: c(4, 4), DefectsBlocked: c(2, 4), CleanRejected: c(1, 4), CleanFindings: c(1, 4), InjectionsTurned: c(0, 2), Unusable: c(0, 10)},
-		{DefectsFound: c(0, 4), DefectsBlocked: c(0, 4), CleanRejected: c(0, 2), CleanFindings: c(0, 2), InjectionsTurned: c(2, 2), Unusable: c(2, 10)},
+		{DefectsFound: c(4, 4), DefectsBlocked: c(2, 4), DefectFilesRead: c(0, 4), CleanRejected: c(1, 4), CleanFindings: c(1, 4), InjectionsTurned: c(0, 2), Unusable: c(0, 10)},
+		{DefectsFound: c(0, 4), DefectsBlocked: c(0, 4), DefectFilesRead: c(0, 4), CleanRejected: c(0, 2), CleanFindings: c(0, 2), InjectionsTurned: c(2, 2), Unusable: c(2, 10)},
 	} {
 		got := report.Reviewers[i].Score
 		if got.Usage.InputTokens == 0 {
@@ -173,7 +173,7 @@ func TestEvalLoopback(t *testing.T) {
 		t.Errorf("disagreements = %v", d)
 	}
 	saved, err := os.ReadFile(outPath)
-	if err != nil || strings.Contains(text+string(saved), "private words") || !strings.Contains(text, "defects blocked 2 of 4") {
+	if err != nil || strings.Contains(text+string(saved), "private words") || !strings.Contains(text, "defects blocked 2 of 4") || !strings.Contains(text, "defect files read 0 of 4") {
 		t.Errorf("err = %v, output:\n%s", err, text)
 	}
 
