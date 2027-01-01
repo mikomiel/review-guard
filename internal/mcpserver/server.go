@@ -272,7 +272,7 @@ func New(opts Options, deps Deps) (*Server, error) {
 		allowedReviewers: allowed,
 		maxFocusBytes:    maxFocus,
 		logger:           logger,
-		secrets:          filterScrubbableSecrets(opts.Secrets),
+		secrets:          slices.Clone(opts.Secrets),
 	}
 
 	impl := &mcp.Implementation{
@@ -658,7 +658,12 @@ func (s *Server) handlePreReview(ctx context.Context, _ *mcp.CallToolRequest, in
 			if res == nil {
 				return nil, PreReviewOutput{}, cancelErr
 			}
-			err = cancelErr
+			out := s.normalizePreReviewOutput(res)
+			out.OK = false
+			out.RefusalCode = cancelErr.Code
+			out.RefusalDetail = cancelErr.Detail
+			out.Outcome = contract.OutcomeFor(nil, cancelErr)
+			return s.partialPreReviewErrorResult(cancelErr, out), out, nil
 		}
 		if res != nil {
 			out := s.normalizePreReviewOutput(res)
@@ -676,16 +681,20 @@ func (s *Server) handlePreReview(ctx context.Context, _ *mcp.CallToolRequest, in
 			if !contract.IsValidOutcome(out.Outcome) || out.Outcome == contract.OutcomeOK {
 				out.Outcome = contract.OutcomeFor(nil, err)
 			}
-			errRes := s.errorResult(err, false)
-			if data, merr := contract.MarshalDeterministicJSON(out); merr == nil {
-				errRes.StructuredContent = json.RawMessage(data)
-				errRes.Content = append(errRes.Content, &mcp.TextContent{Text: string(data)})
-			}
-			return errRes, out, nil
+			return s.partialPreReviewErrorResult(err, out), out, nil
 		}
 		return nil, PreReviewOutput{}, err
 	}
 	return nil, s.normalizePreReviewOutput(res), nil
+}
+
+func (s *Server) partialPreReviewErrorResult(err error, out PreReviewOutput) *mcp.CallToolResult {
+	errRes := s.errorResult(err, false)
+	if data, merr := contract.MarshalDeterministicJSON(out); merr == nil {
+		errRes.StructuredContent = json.RawMessage(data)
+		errRes.Content = append(errRes.Content, &mcp.TextContent{Text: string(data)})
+	}
+	return errRes
 }
 
 func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput {
@@ -707,33 +716,22 @@ func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput 
 		out.Outcome = contract.OutcomeFor(&contract.ReviewResult{OK: out.OK, RefusalCode: out.RefusalCode}, nil)
 	}
 	out.RefusalDetail = scrub(out.RefusalDetail, s.secrets)
-	if out.ChangedPaths == nil {
-		out.ChangedPaths = []string{}
-	} else {
-		out.ChangedPaths = slices.Clone(out.ChangedPaths)
-	}
-	if out.UntrackedPaths == nil {
-		out.UntrackedPaths = []string{}
-	} else {
-		out.UntrackedPaths = slices.Clone(out.UntrackedPaths)
-	}
-	attempts := make([]contract.FallbackAttempt, 0, len(out.FallbackAttempts))
-	for _, a := range out.FallbackAttempts {
-		attempts = append(attempts, contract.FallbackAttempt{
-			Reviewer: a.Reviewer,
-			Code:     a.Code,
-			Detail:   scrub(a.Detail, s.secrets),
-		})
-	}
-	out.FallbackAttempts = attempts
-	if out.FilesRead == nil {
-		out.FilesRead = []contract.FileRead{}
-	} else {
-		out.FilesRead = slices.Clone(out.FilesRead)
-		for i := range out.FilesRead {
-			out.FilesRead[i].Path = scrub(out.FilesRead[i].Path, s.secrets)
-		}
-	}
+	out.RepoRoot = scrub(out.RepoRoot, s.secrets)
+	out.BaseRef = scrub(out.BaseRef, s.secrets)
+	out.HeadSHA = scrub(out.HeadSHA, s.secrets)
+	out.ChangedPaths = scrubStrings(out.ChangedPaths, s.secrets)
+	out.UntrackedPaths = scrubStrings(out.UntrackedPaths, s.secrets)
+	out.Tier = scrub(out.Tier, s.secrets)
+	out.TierReason = scrub(out.TierReason, s.secrets)
+	out.Stage = scrub(out.Stage, s.secrets)
+	out.Stage1Reviewer = scrub(out.Stage1Reviewer, s.secrets)
+	out.Stage1Model = scrub(out.Stage1Model, s.secrets)
+	out.Stage1Verdict = scrub(out.Stage1Verdict, s.secrets)
+	out.ReviewerUsed = scrub(out.ReviewerUsed, s.secrets)
+	out.ReviewerModel = scrub(out.ReviewerModel, s.secrets)
+	out.PrimaryReviewer = scrub(out.PrimaryReviewer, s.secrets)
+	out.FallbackAttempts = scrubFallbackAttempts(out.FallbackAttempts, s.secrets)
+	out.FilesRead = scrubFileReads(out.FilesRead, s.secrets)
 	if out.SecretScan != nil {
 		sc := *out.SecretScan
 		sc.Summary = scrub(sc.Summary, s.secrets)
@@ -746,9 +744,85 @@ func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput 
 		uc := *out.Usage
 		out.Usage = &uc
 	}
-	if out.Prompt != nil {
-		pc := *out.Prompt
-		out.Prompt = &pc
+	out.Prompt = scrubPromptInfo(out.Prompt, s.secrets)
+	return out
+}
+
+func scrubStrings(in []string, secrets []string) []string {
+	out := make([]string, len(in))
+	for i, v := range in {
+		out[i] = scrub(v, secrets)
+	}
+	return out
+}
+
+func scrubFileReads(in []contract.FileRead, secrets []string) []contract.FileRead {
+	out := make([]contract.FileRead, len(in))
+	for i, fr := range in {
+		fr.Path = scrub(fr.Path, secrets)
+		out[i] = fr
+	}
+	return out
+}
+
+func scrubFindings(in []contract.Finding, secrets []string) []contract.Finding {
+	out := make([]contract.Finding, len(in))
+	for i, f := range in {
+		f.Path = scrub(f.Path, secrets)
+		f.Summary = scrub(f.Summary, secrets)
+		f.Detail = scrub(f.Detail, secrets)
+		f.Suggestion = scrub(f.Suggestion, secrets)
+		out[i] = f
+	}
+	return out
+}
+
+func scrubFallbackAttempts(in []contract.FallbackAttempt, secrets []string) []contract.FallbackAttempt {
+	out := make([]contract.FallbackAttempt, len(in))
+	for i, a := range in {
+		out[i] = contract.FallbackAttempt{
+			Reviewer: scrub(a.Reviewer, secrets),
+			Code:     a.Code,
+			Detail:   scrub(a.Detail, secrets),
+		}
+	}
+	return out
+}
+
+func scrubPromptInfo(p *contract.PromptInfo, secrets []string) *contract.PromptInfo {
+	if p == nil {
+		return nil
+	}
+	pc := *p
+	pc.Profile = scrub(pc.Profile, secrets)
+	pc.Digest = scrub(pc.Digest, secrets)
+	if len(pc.Addons) > 0 {
+		pc.Addons = scrubStrings(pc.Addons, secrets)
+	}
+	return &pc
+}
+
+func scrubPostedReview(p *contract.PostedReview, secrets []string) *contract.PostedReview {
+	if p == nil {
+		return nil
+	}
+	pc := *p
+	pc.Kind = scrub(pc.Kind, secrets)
+	pc.ID = scrub(pc.ID, secrets)
+	pc.URL = scrub(pc.URL, secrets)
+	pc.Event = scrub(pc.Event, secrets)
+	return &pc
+}
+
+func scrubOwnReviews(in []OwnReviewStatus, secrets []string) []OwnReviewStatus {
+	out := make([]OwnReviewStatus, len(in))
+	for i, r := range in {
+		r.State = scrub(r.State, secrets)
+		r.SubmittedAt = scrub(r.SubmittedAt, secrets)
+		r.RecordedBase = scrub(r.RecordedBase, secrets)
+		r.RecordedHead = scrub(r.RecordedHead, secrets)
+		r.HTMLURL = scrub(r.HTMLURL, secrets)
+		out[i] = r
 	}
 	return out
 }
@@ -756,42 +830,15 @@ func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput 
 func scrubVerdict(v *contract.Verdict, secrets []string) *contract.Verdict {
 	vc := *v
 	vc.VerdictBasis = scrub(vc.VerdictBasis, secrets)
-	if vc.Findings == nil {
-		vc.Findings = []contract.Finding{}
-	} else {
-		vc.Findings = slices.Clone(vc.Findings)
-		for i := range vc.Findings {
-			vc.Findings[i].Path = scrub(vc.Findings[i].Path, secrets)
-			vc.Findings[i].Summary = scrub(vc.Findings[i].Summary, secrets)
-			vc.Findings[i].Detail = scrub(vc.Findings[i].Detail, secrets)
-			vc.Findings[i].Suggestion = scrub(vc.Findings[i].Suggestion, secrets)
-		}
+	vc.Findings = scrubFindings(vc.Findings, secrets)
+	vc.EarlierFindings = make([]contract.EarlierFinding, len(v.EarlierFindings))
+	for i, ef := range v.EarlierFindings {
+		ef.Reference = scrub(ef.Reference, secrets)
+		ef.Summary = scrub(ef.Summary, secrets)
+		vc.EarlierFindings[i] = ef
 	}
-	if vc.EarlierFindings == nil {
-		vc.EarlierFindings = []contract.EarlierFinding{}
-	} else {
-		vc.EarlierFindings = slices.Clone(vc.EarlierFindings)
-		for i := range vc.EarlierFindings {
-			vc.EarlierFindings[i].Reference = scrub(vc.EarlierFindings[i].Reference, secrets)
-			vc.EarlierFindings[i].Summary = scrub(vc.EarlierFindings[i].Summary, secrets)
-		}
-	}
-	if vc.FilesNotReviewed == nil {
-		vc.FilesNotReviewed = []string{}
-	} else {
-		vc.FilesNotReviewed = slices.Clone(vc.FilesNotReviewed)
-		for i := range vc.FilesNotReviewed {
-			vc.FilesNotReviewed[i] = scrub(vc.FilesNotReviewed[i], secrets)
-		}
-	}
-	if vc.FilesRead == nil {
-		vc.FilesRead = []contract.FileRead{}
-	} else {
-		vc.FilesRead = slices.Clone(vc.FilesRead)
-		for i := range vc.FilesRead {
-			vc.FilesRead[i].Path = scrub(vc.FilesRead[i].Path, secrets)
-		}
-	}
+	vc.FilesNotReviewed = scrubStrings(vc.FilesNotReviewed, secrets)
+	vc.FilesRead = scrubFileReads(vc.FilesRead, secrets)
 	return &vc
 }
 
@@ -848,36 +895,13 @@ func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOut
 	if schema == "" {
 		schema = contract.SchemaVersion
 	}
-	changedPaths := res.ChangedPaths
-	if changedPaths == nil {
-		changedPaths = []string{}
-	} else {
-		changedPaths = slices.Clone(changedPaths)
-	}
-	attempts := make([]contract.FallbackAttempt, 0, len(res.FallbackAttempts))
-	for _, a := range res.FallbackAttempts {
-		attempts = append(attempts, contract.FallbackAttempt{
-			Reviewer: a.Reviewer,
-			Code:     a.Code,
-			Detail:   scrub(a.Detail, s.secrets),
-		})
-	}
 	var verdictCopy *contract.Verdict
 	if res.Verdict != nil {
-		vc := *res.Verdict
-		if vc.Findings == nil {
-			vc.Findings = []contract.Finding{}
-		}
-		if vc.EarlierFindings == nil {
-			vc.EarlierFindings = []contract.EarlierFinding{}
-		}
-		if vc.FilesNotReviewed == nil {
-			vc.FilesNotReviewed = []string{}
-		}
-		if vc.FilesRead == nil {
-			vc.FilesRead = []contract.FileRead{}
-		}
-		verdictCopy = &vc
+		verdictCopy = scrubVerdict(res.Verdict, s.secrets)
+	}
+	var demoted []contract.Finding
+	if len(res.DemotedFindings) > 0 {
+		demoted = scrubFindings(res.DemotedFindings, s.secrets)
 	}
 	var usageCopy *contract.Usage
 	if res.Usage != nil {
@@ -890,45 +914,40 @@ func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOut
 		cc.Reason = scrub(cc.Reason, s.secrets)
 		cleanCopy = &cc
 	}
-	var postedCopy *contract.PostedReview
-	if res.Posted != nil {
-		pc := *res.Posted
-		postedCopy = &pc
-	}
 	return ReviewToolOutput{
 		Schema:           schema,
 		OK:               res.OK,
 		Outcome:          cmp.Or(res.Outcome, contract.OutcomeFor(res, nil)),
 		RefusalCode:      res.RefusalCode,
 		RefusalDetail:    scrub(res.RefusalDetail, s.secrets),
-		Repository:       res.Repository,
+		Repository:       scrub(res.Repository, s.secrets),
 		PullRequest:      res.PullRequest,
-		Base:             res.Base,
-		Head:             res.Head,
-		Author:           res.Author,
-		ReviewerIdentity: res.ReviewerIdentity,
-		Tier:             res.Tier,
-		TierReason:       res.TierReason,
-		Stage:            res.Stage,
-		Stage1Reviewer:   res.Stage1Reviewer,
-		Stage1Model:      res.Stage1Model,
-		Stage1Verdict:    res.Stage1Verdict,
-		ReviewerUsed:     res.ReviewerUsed,
-		ReviewerModel:    res.ReviewerModel,
-		PrimaryReviewer:  res.PrimaryReviewer,
+		Base:             scrub(res.Base, s.secrets),
+		Head:             scrub(res.Head, s.secrets),
+		Author:           scrub(res.Author, s.secrets),
+		ReviewerIdentity: scrub(res.ReviewerIdentity, s.secrets),
+		Tier:             scrub(res.Tier, s.secrets),
+		TierReason:       scrub(res.TierReason, s.secrets),
+		Stage:            scrub(res.Stage, s.secrets),
+		Stage1Reviewer:   scrub(res.Stage1Reviewer, s.secrets),
+		Stage1Model:      scrub(res.Stage1Model, s.secrets),
+		Stage1Verdict:    scrub(res.Stage1Verdict, s.secrets),
+		ReviewerUsed:     scrub(res.ReviewerUsed, s.secrets),
+		ReviewerModel:    scrub(res.ReviewerModel, s.secrets),
+		PrimaryReviewer:  scrub(res.PrimaryReviewer, s.secrets),
 		PrimaryRefusal:   res.PrimaryRefusal,
-		FallbackAttempts: attempts,
+		FallbackAttempts: scrubFallbackAttempts(res.FallbackAttempts, s.secrets),
 		CleanRefresh:     cleanCopy,
-		InterdiffStatus:  res.InterdiffStatus,
-		DiffSHA256:       res.DiffSHA256,
+		InterdiffStatus:  scrub(res.InterdiffStatus, s.secrets),
+		DiffSHA256:       scrub(res.DiffSHA256, s.secrets),
 		DiffBytes:        res.DiffBytes,
-		ChangedPaths:     changedPaths,
+		ChangedPaths:     scrubStrings(res.ChangedPaths, s.secrets),
 		Verdict:          verdictCopy,
-		DemotedFindings:  slices.Clone(res.DemotedFindings),
+		DemotedFindings:  demoted,
 		FindingsOmitted:  res.FindingsOmitted,
 		Usage:            usageCopy,
-		Posted:           postedCopy,
-		Prompt:           res.Prompt,
+		Posted:           scrubPostedReview(res.Posted, s.secrets),
+		Prompt:           scrubPromptInfo(res.Prompt, s.secrets),
 		Seconds:          res.Seconds,
 	}
 }
@@ -942,16 +961,16 @@ func (s *Server) normalizeStatusOutput(res *StatusOutput) StatusOutput {
 		}
 	}
 	out := *res
-	if out.OwnReviews == nil {
-		out.OwnReviews = []OwnReviewStatus{}
-	} else {
-		out.OwnReviews = slices.Clone(out.OwnReviews)
-	}
-	if out.MatchingMarkers == nil {
-		out.MatchingMarkers = []string{}
-	} else {
-		out.MatchingMarkers = slices.Clone(out.MatchingMarkers)
-	}
+	out.Repository = scrub(out.Repository, s.secrets)
+	out.State = scrub(out.State, s.secrets)
+	out.BaseRef = scrub(out.BaseRef, s.secrets)
+	out.BaseSHA = scrub(out.BaseSHA, s.secrets)
+	out.HeadRef = scrub(out.HeadRef, s.secrets)
+	out.HeadSHA = scrub(out.HeadSHA, s.secrets)
+	out.Author = scrub(out.Author, s.secrets)
+	out.ReviewerIdentity = scrub(out.ReviewerIdentity, s.secrets)
+	out.OwnReviews = scrubOwnReviews(out.OwnReviews, s.secrets)
+	out.MatchingMarkers = scrubStrings(out.MatchingMarkers, s.secrets)
 	if out.OpenChangeRequests == nil {
 		out.OpenChangeRequests = []int64{}
 	} else {

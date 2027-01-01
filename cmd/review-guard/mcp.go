@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -268,23 +270,58 @@ func matchesRecordedChange(body, baseSHA, headSHA string) bool {
 	return verdict.NamesHead(body, headSHA, verdict.DefaultLegacyMarkerPrefix)
 }
 
+func isHTTPLoopbackURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
 func collectConfiguredSecrets(cfg *config.Config) []string {
+	// docs/configuration.md permits placeholders for unauthenticated loopback http:// servers;
+	// skip values unique to them so diff paths are not corrupted.
 	var out []string
+	seen := make(map[string]struct{})
 	addEnv := func(name string) {
 		if name == "" {
 			return
 		}
-		if val := os.Getenv(name); val != "" {
-			out = append(out, val)
+		val := os.Getenv(name)
+		if val == "" {
+			return
 		}
+		if _, dup := seen[val]; dup {
+			return
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
 	}
 	addEnv(cfg.Forge.GitHub.PrivateKeyEnv)
 	addEnv(cfg.Forge.Forgejo.TokenEnv)
 	addEnv(cfg.Triggers.WebhookSecretEnv)
-	addEnv(cfg.Classifier.Primary.APIKeyEnv)
-	addEnv(cfg.Classifier.Failover.APIKeyEnv)
+	primaryURL := cfg.Classifier.Primary.URL
+	if primaryURL == "" {
+		primaryURL = cfg.Classifier.PrimaryURL
+	}
+	if !isHTTPLoopbackURL(primaryURL) {
+		addEnv(cfg.Classifier.Primary.APIKeyEnv)
+	}
+	if !isHTTPLoopbackURL(cfg.Classifier.Failover.URL) {
+		addEnv(cfg.Classifier.Failover.APIKeyEnv)
+	}
 	for _, rev := range cfg.Reviewers {
-		addEnv(rev.APIKeyEnv)
+		if !isHTTPLoopbackURL(rev.BaseURL) {
+			addEnv(rev.APIKeyEnv)
+		}
 	}
 	return out
 }

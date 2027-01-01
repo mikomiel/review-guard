@@ -208,3 +208,49 @@ allowed_roots = [%q]
 		t.Fatalf("unexpected MCP structured content: %s err=%v", rawSC, err)
 	}
 }
+
+func TestCollectConfiguredSecrets(t *testing.T) {
+	t.Setenv("TEST_CS_LOOP_ONLY", "a")
+	t.Setenv("TEST_CS_SHARED", "shared-secret")
+	t.Setenv("TEST_CS_DUMMY", "dummy")
+	t.Setenv("TEST_CS_REP", "aaaaaaaa")
+	t.Setenv("TEST_CS_HTTPS_LOOP", "https-loop-secret")
+	t.Setenv("TEST_CS_EMPTY_URL", "cli-secret")
+	t.Setenv("TEST_CS_GH", "gh-key-secret")
+	t.Setenv("TEST_CS_FJ", "fj-tok-secret")
+	t.Setenv("TEST_CS_WH", "wh-hmac-secret")
+
+	cfg := &config.Config{
+		Forge: config.ForgeConfig{
+			GitHub:  config.GitHubConfig{PrivateKeyEnv: "TEST_CS_GH"},
+			Forgejo: config.ForgejoConfig{TokenEnv: "TEST_CS_FJ"},
+		},
+		Triggers: config.TriggersConfig{WebhookSecretEnv: "TEST_CS_WH"},
+		Classifier: config.ClassifierConfig{
+			Primary:  config.ClassifierBackendConfig{URL: "http://127.0.0.1:8080", APIKeyEnv: "TEST_CS_LOOP_ONLY"},
+			Failover: config.ClassifierBackendConfig{URL: "https://classifier.example.test", APIKeyEnv: "TEST_CS_REP"},
+		},
+		Reviewers: map[string]config.ReviewerConfig{
+			"loop-only":  {BaseURL: "http://localhost:11434", APIKeyEnv: "TEST_CS_LOOP_ONLY"},
+			"loop-share": {BaseURL: "http://[::1]:11434", APIKeyEnv: "TEST_CS_SHARED"},
+			"remote":     {BaseURL: "https://api.example.test", APIKeyEnv: "TEST_CS_DUMMY"},
+			"remote-sh":  {BaseURL: "https://api2.example.test", APIKeyEnv: "TEST_CS_SHARED"},
+			"https-loop": {BaseURL: "https://127.0.0.1:8443", APIKeyEnv: "TEST_CS_HTTPS_LOOP"},
+			"cli-empty":  {BaseURL: "", APIKeyEnv: "TEST_CS_EMPTY_URL"},
+		},
+	}
+
+	got := collectConfiguredSecrets(cfg)
+	set := make(map[string]bool, len(got))
+	for _, s := range got {
+		set[s] = true
+	}
+	if set["a"] {
+		t.Fatalf("expected loopback-only placeholder \"a\" to be skipped, got %v", got)
+	}
+	for _, want := range []string{"shared-secret", "dummy", "aaaaaaaa", "https-loop-secret", "cli-secret", "gh-key-secret", "fj-tok-secret", "wh-hmac-secret"} {
+		if !set[want] {
+			t.Fatalf("missing expected secret %q in %v", want, got)
+		}
+	}
+}

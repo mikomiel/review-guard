@@ -703,20 +703,26 @@ func firstText(t *testing.T, res *mcp.CallToolResult) string {
 	return tc.Text
 }
 
-func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
-	const realSecret = "example-prereview-secret-88"
-	const sampleText = "candidate.diff dummy aaaaaaaa 00000000 " + realSecret
+func TestSecretRedactionAcrossFieldsAndPartialPreReview(t *testing.T) {
+	secrets := []string{"dummy", "aaaaaaaa", "00000000", "example-prereview-secret-88"}
+	sampleText := "prefix dummy aaaaaaaa 00000000 example-prereview-secret-88 suffix"
 	absWorkdir := filepath.Join(t.TempDir(), "worktree")
 
 	deps := baseDeps()
 	deps.Review = func(_ context.Context, req ReviewInput) (*contract.ReviewResult, error) {
 		return &contract.ReviewResult{
-			Schema:        contract.SchemaVersion,
-			OK:            true,
-			Repository:    req.Repository,
-			PullRequest:   req.PullRequest,
-			ChangedPaths:  []string{"candidate.diff"},
-			RefusalDetail: sampleText,
+			Schema:           contract.SchemaVersion,
+			OK:               true,
+			Repository:       req.Repository,
+			PullRequest:      req.PullRequest,
+			ReviewerModel:    sampleText,
+			ChangedPaths:     []string{"file-" + sampleText + ".go"},
+			RefusalDetail:    sampleText,
+			DemotedFindings:  []contract.Finding{{Severity: contract.SeverityOptional, Path: sampleText, Summary: sampleText, Detail: sampleText, Suggestion: sampleText}},
+			Prompt:           &contract.PromptInfo{Profile: sampleText, Digest: sampleText, Addons: []string{sampleText}},
+			Posted:           &contract.PostedReview{Kind: "review", ID: sampleText, URL: sampleText, Event: sampleText},
+			Verdict:          &contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: sampleText, Findings: []contract.Finding{{Severity: contract.SeverityOptional, Path: sampleText, Summary: sampleText, Detail: sampleText, Suggestion: sampleText}}},
+			FallbackAttempts: []contract.FallbackAttempt{{Reviewer: sampleText, Code: contract.RefusalReviewerUnavailable, Detail: sampleText}},
 		}, nil
 	}
 	deps.Status = func(_ context.Context, req StatusInput) (*StatusOutput, error) {
@@ -728,6 +734,8 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 			HeadSHA:            strings.Repeat("b", 40),
 			Author:             "octocat",
 			ReviewerIdentity:   "my-reviewer[bot]",
+			OwnReviews:         []OwnReviewStatus{{ID: 1, State: sampleText, SubmittedAt: sampleText, RecordedBase: sampleText, RecordedHead: sampleText, HTMLURL: sampleText}},
+			MatchingMarkers:    []string{sampleText},
 			ExternalVeto:       true,
 			ExternalVetoReason: sampleText,
 		}, nil
@@ -737,51 +745,51 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 			return &PreReviewOutput{
 				OK:           true,
 				Outcome:      contract.OutcomeOK,
-				ChangedPaths: []string{"candidate.diff"},
+				ChangedPaths: []string{"hit-" + sampleText},
 				SecretScan:   &prereview.SecretScanResult{Ran: true, Passed: false, ExitCode: 1, Summary: "hit " + sampleText},
 				Usage:        &contract.Usage{InputTokens: 42},
 			}, contract.NewRefusal(contract.RefusalSecretScanFailed, "scan failed "+sampleText)
 		}
 		return &PreReviewOutput{
-			OK:            true,
-			ChangedPaths:  []string{"candidate.diff"},
-			RefusalDetail: sampleText,
+			OK:             true,
+			RepoRoot:       sampleText,
+			BaseRef:        sampleText,
+			ChangedPaths:   []string{"chg-" + sampleText},
+			UntrackedPaths: []string{"unt-" + sampleText},
+			ReviewerModel:  sampleText,
+			RefusalDetail:  sampleText,
+			Prompt:         &contract.PromptInfo{Profile: sampleText, Digest: sampleText, Addons: []string{sampleText}},
 			Verdict: &contract.Verdict{
 				Verdict:      contract.VerdictApprove,
 				VerdictBasis: sampleText,
 				Findings: []contract.Finding{{
 					Severity:   contract.SeverityOptional,
-					Path:       "candidate.diff",
-					Summary:    "a dummy note",
-					Detail:     "aaaaaaaa",
-					Suggestion: "00000000 " + realSecret,
+					Path:       sampleText,
+					Summary:    sampleText,
+					Detail:     sampleText,
+					Suggestion: sampleText,
 				}},
 			},
 		}, nil
 	}
 
-	session, cleanup := connectInMemory(t, Options{
-		Secrets: []string{"a", "dummy", "aaaaaaaa", "00000000", realSecret},
-	}, deps)
+	session, cleanup := connectInMemory(t, Options{Secrets: secrets}, deps)
 	defer cleanup()
 	ctx := context.Background()
 
-	assertFiltered := func(label, raw string) {
+	assertRedacted := func(label, raw string) {
 		t.Helper()
-		for _, keep := range []string{"candidate.diff", "dummy", "aaaaaaaa", "00000000"} {
-			if !strings.Contains(raw, keep) {
-				t.Fatalf("%s corrupted placeholder %q: %s", label, keep, raw)
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("%s leaked secret %q: %s", label, secret, raw)
 			}
-		}
-		if strings.Contains(raw, realSecret) {
-			t.Fatalf("%s leaked real secret: %s", label, raw)
 		}
 		if !strings.Contains(raw, "[redacted]") {
 			t.Fatalf("%s missing [redacted] marker: %s", label, raw)
 		}
 	}
 
-	// (a) Placeholders are not redacted; real secret is redacted across all 3 tools.
+	// (a) Short, repeated-rune, and standard secrets are all redacted across all 3 tools.
 	rRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "review_pr",
 		Arguments: map[string]any{"repository": "example-org/example-repo", "pull_request": 1},
@@ -793,7 +801,7 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal review_pr: %v", err)
 	}
-	assertFiltered("review_pr", string(rJSON))
+	assertRedacted("review_pr", string(rJSON))
 
 	sRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "review_status",
@@ -806,7 +814,7 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal review_status: %v", err)
 	}
-	assertFiltered("review_status", string(sJSON))
+	assertRedacted("review_status", string(sJSON))
 
 	pRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "pre_review",
@@ -819,7 +827,7 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal pre_review: %v", err)
 	}
-	assertFiltered("pre_review", string(pJSON))
+	assertRedacted("pre_review", string(pJSON))
 
 	// (b) Partial pre_review output survives SECRET_SCAN_FAILED error with IsError=true and redaction.
 	errRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -836,7 +844,7 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 	if !strings.Contains(errText, "SECRET_SCAN_FAILED") {
 		t.Fatalf("partial-error text missing SECRET_SCAN_FAILED: %q", errText)
 	}
-	assertFiltered("pre_review partial text", errText)
+	assertRedacted("pre_review partial text", errText)
 	partJSON, err := json.Marshal(errRes.StructuredContent)
 	if err != nil {
 		t.Fatalf("marshal partial pre_review: %v", err)
@@ -847,5 +855,37 @@ func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
 			t.Fatalf("partial pre_review missing %s: %s", want, partStr)
 		}
 	}
-	assertFiltered("pre_review partial structured", partStr)
+	assertRedacted("pre_review partial structured", partStr)
+
+	// (c) Cancelled pre_review with partial SECRET_SCAN_FAILED output overwrites refusal fields to CANCELLED/canceled.
+	srv, err := New(Options{Secrets: secrets}, deps)
+	if err != nil {
+		t.Fatalf("New cancel srv: %v", err)
+	}
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	cRes, cOut, cErr := srv.handlePreReview(cCtx, nil, PreReviewInput{Workdir: absWorkdir, Focus: "partial-error"})
+	if cErr != nil || cRes == nil || !cRes.IsError {
+		t.Fatalf("cancelled partial pre_review unexpected: res=%+v err=%v", cRes, cErr)
+	}
+	if cRes.Meta[OutcomeMetaKey] != string(contract.OutcomeCanceled) {
+		t.Fatalf("cancelled Meta[%s] = %v, want %q", OutcomeMetaKey, cRes.Meta[OutcomeMetaKey], contract.OutcomeCanceled)
+	}
+	if cOut.OK || cOut.RefusalCode != contract.RefusalCancelled || cOut.RefusalDetail != "request cancelled" || cOut.Outcome != contract.OutcomeCanceled {
+		t.Fatalf("cancelled output fields not overwritten: %+v", cOut)
+	}
+	if !strings.Contains(firstText(t, cRes), "CANCELLED: request cancelled") {
+		t.Fatalf("cancelled text = %q, want CANCELLED: request cancelled", firstText(t, cRes))
+	}
+	cJSON, err := json.Marshal(cRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal cancelled structured: %v", err)
+	}
+	cStr := string(cJSON)
+	for _, want := range []string{`"ok":false`, `"outcome":"canceled"`, `"refusal_code":"CANCELLED"`, `"refusal_detail":"request cancelled"`, `"input_tokens":42`, `"untracked_paths":[]`, `"fallback_attempts":[]`, `"files_read":[]`} {
+		if !strings.Contains(cStr, want) {
+			t.Fatalf("cancelled structured missing %s: %s", want, cStr)
+		}
+	}
+	assertRedacted("cancelled structured", cStr)
 }
