@@ -15,6 +15,7 @@ import (
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/engine"
 	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/review-guard/internal/mcpserver"
 	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
 	"github.com/mikomiel/review-guard/internal/reviewer/cli"
@@ -92,7 +93,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		NoCleanRefresh: *noCleanRefresh,
 	}
 
-	result, err := executeReview(ctx, *cfgPath, *forgeName, *reviewerName, req, stderr)
+	result, secrets, err := executeReview(ctx, *cfgPath, *forgeName, *reviewerName, req, stderr)
 	if result == nil {
 		result = &contract.ReviewResult{
 			Schema:      contract.SchemaVersion,
@@ -106,13 +107,25 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if result.Seconds == 0 {
 		result.Seconds = time.Since(start).Seconds()
 	}
+	result = mcpserver.ScrubReviewResult(result, secrets)
 	if err != nil {
-		return writeVerifyError(stdout, stderr, result, err)
+		result.OK = false
+		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
+			result.RefusalCode = ref.Code
+			result.RefusalDetail = mcpserver.ScrubString(ref.Detail, secrets)
+		} else if result.RefusalDetail == "" {
+			result.RefusalDetail = mcpserver.ScrubString(err.Error(), secrets)
+		}
+		_, _ = fmt.Fprintf(stderr, "%s: %s\n", binaryName, mcpserver.ScrubString(err.Error(), secrets))
+		if wcode := writeJSON(stdout, stderr, result); wcode != contract.ExitOK {
+			return wcode
+		}
+		return contract.ExitCodeFor(err)
 	}
 	return writeJSON(stdout, stderr, result)
 }
 
-func executeReview(ctx context.Context, cfgPath, requestedForge, requestedReviewer string, req engine.RunRequest, stderr io.Writer) (*contract.ReviewResult, error) {
+func executeReview(ctx context.Context, cfgPath, requestedForge, requestedReviewer string, req engine.RunRequest, stderr io.Writer) (*contract.ReviewResult, []string, error) {
 	result := &contract.ReviewResult{
 		Schema:      contract.SchemaVersion,
 		Repository:  req.Repository,
@@ -121,11 +134,12 @@ func executeReview(ctx context.Context, cfgPath, requestedForge, requestedReview
 
 	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
-		return result, err
+		return result, nil, err
 	}
+	secrets := collectConfiguredSecrets(cfg)
 	profile, err := prompt.LoadProfile(cfg.PromptsFile)
 	if err != nil {
-		return result, err
+		return result, secrets, err
 	}
 
 	var maxDiffBytes int64
@@ -135,9 +149,10 @@ func executeReview(ctx context.Context, cfgPath, requestedForge, requestedReview
 
 	sel, err := selectForge(cfg, requestedForge, maxDiffBytes)
 	if err != nil {
-		return result, err
+		return result, secrets, err
 	}
-	return executeReviewWithForge(ctx, cfg, sel, profile, requestedReviewer, req, stderr)
+	res, err := executeReviewWithForge(ctx, cfg, sel, profile, requestedReviewer, req, stderr)
+	return res, secrets, err
 }
 
 func executeReviewWithClient(

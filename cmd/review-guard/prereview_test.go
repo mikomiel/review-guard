@@ -210,7 +210,8 @@ allowed_roots = [%q]
 }
 
 func TestCollectConfiguredSecrets(t *testing.T) {
-	t.Setenv("TEST_CS_LOOP_ONLY", "a")
+	t.Setenv("TEST_CS_SINGLE", "a")
+	t.Setenv("TEST_CS_LOOP_REAL", "loopback-only-secret-99")
 	t.Setenv("TEST_CS_SHARED", "shared-secret")
 	t.Setenv("TEST_CS_DUMMY", "dummy")
 	t.Setenv("TEST_CS_REP", "aaaaaaaa")
@@ -227,30 +228,175 @@ func TestCollectConfiguredSecrets(t *testing.T) {
 		},
 		Triggers: config.TriggersConfig{WebhookSecretEnv: "TEST_CS_WH"},
 		Classifier: config.ClassifierConfig{
-			Primary:  config.ClassifierBackendConfig{URL: "http://127.0.0.1:8080", APIKeyEnv: "TEST_CS_LOOP_ONLY"},
-			Failover: config.ClassifierBackendConfig{URL: "https://classifier.example.test", APIKeyEnv: "TEST_CS_REP"},
+			Primary:  config.ClassifierBackendConfig{URL: "http://127.0.0.1:8080", APIKeyEnv: "TEST_CS_LOOP_REAL"},
+			Failover: config.ClassifierBackendConfig{URL: "http://localhost:8081", APIKeyEnv: "TEST_CS_REP"},
 		},
 		Reviewers: map[string]config.ReviewerConfig{
-			"loop-only":  {BaseURL: "http://localhost:11434", APIKeyEnv: "TEST_CS_LOOP_ONLY"},
-			"loop-share": {BaseURL: "http://[::1]:11434", APIKeyEnv: "TEST_CS_SHARED"},
-			"remote":     {BaseURL: "https://api.example.test", APIKeyEnv: "TEST_CS_DUMMY"},
-			"remote-sh":  {BaseURL: "https://api2.example.test", APIKeyEnv: "TEST_CS_SHARED"},
-			"https-loop": {BaseURL: "https://127.0.0.1:8443", APIKeyEnv: "TEST_CS_HTTPS_LOOP"},
-			"cli-empty":  {BaseURL: "", APIKeyEnv: "TEST_CS_EMPTY_URL"},
+			"loop-single": {BaseURL: "http://localhost:11434", APIKeyEnv: "TEST_CS_SINGLE"},
+			"loop-share":  {BaseURL: "http://[::1]:11434", APIKeyEnv: "TEST_CS_SHARED"},
+			"remote":      {BaseURL: "https://api.example.test", APIKeyEnv: "TEST_CS_DUMMY"},
+			"remote-sh":   {BaseURL: "https://api2.example.test", APIKeyEnv: "TEST_CS_SHARED"},
+			"https-loop":  {BaseURL: "https://127.0.0.1:8443", APIKeyEnv: "TEST_CS_HTTPS_LOOP"},
+			"cli-empty":   {BaseURL: "", APIKeyEnv: "TEST_CS_EMPTY_URL"},
 		},
 	}
 
 	got := collectConfiguredSecrets(cfg)
-	set := make(map[string]bool, len(got))
+	set := make(map[string]int, len(got))
 	for _, s := range got {
-		set[s] = true
+		set[s]++
 	}
-	if set["a"] {
-		t.Fatalf("expected loopback-only placeholder \"a\" to be skipped, got %v", got)
+	wantAll := []string{"a", "loopback-only-secret-99", "shared-secret", "dummy", "aaaaaaaa", "https-loop-secret", "cli-secret", "gh-key-secret", "fj-tok-secret", "wh-hmac-secret"}
+	for _, want := range wantAll {
+		if set[want] != 1 {
+			t.Fatalf("expected secret %q exactly once, got count=%d in %v", want, set[want], got)
+		}
 	}
-	for _, want := range []string{"shared-secret", "dummy", "aaaaaaaa", "https-loop-secret", "cli-secret", "gh-key-secret", "fj-tok-secret", "wh-hmac-secret"} {
-		if !set[want] {
-			t.Fatalf("missing expected secret %q in %v", want, got)
+	if len(got) != len(wantAll) {
+		t.Fatalf("got %d secrets (%v), want %d", len(got), got, len(wantAll))
+	}
+}
+
+func TestCLISecretRedactionPreReviewAndReview(t *testing.T) {
+	const loopSecret = "loopback-only-secret-99"
+	const shortSecret = "tok99"
+	t.Setenv("TEST_CLI_LOOP_SECRET", loopSecret)
+	t.Setenv("TEST_CLI_SHORT_SECRET", shortSecret)
+
+	// (a) CLI pre-review success path redacts loopback-only and short secrets in model, verdict_basis, and filename.
+	repo := t.TempDir()
+	gitCmd := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "core.hooksPath=" + os.DevNull, "-c", "commit.gpgsign=false"}, args...)...)
+		c.Dir = repo
+		if b, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, b)
+		}
+	}
+	gitCmd("init", "--quiet", "--initial-branch=main")
+	leakedName := "file-" + loopSecret + "-" + shortSecret + ".go"
+	if err := os.WriteFile(filepath.Join(repo, leakedName), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd("add", leakedName)
+	gitCmd("commit", "--quiet", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repo, leakedName), []byte("package app // changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var turn atomic.Int32
+	var forceError atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if forceError.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"boom ` + loopSecret + ` ` + shortSecret + `"}}`))
+			return
+		}
+		if turn.Add(1)%2 == 1 {
+			_, _ = w.Write([]byte(`{"model":"m-` + loopSecret + `","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"m-` + loopSecret + `","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"saw ` + loopSecret + ` and ` + shortSecret + `\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgBody := fmt.Sprintf(`[forge.github]
+enabled = false
+
+[forge.forgejo]
+enabled = false
+
+[reviewers.fast]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-test"
+api_key_env = "TEST_CLI_LOOP_SECRET"
+
+[reviewers.backup]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-test"
+api_key_env = "TEST_CLI_SHORT_SECRET"
+
+[routing]
+tier_ordinary_chain = ["fast"]
+
+[pre_review]
+allowed_roots = [%q]
+`, srv.URL, srv.URL, repo)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertClean := func(label, raw string) {
+		t.Helper()
+		for _, secret := range []string{loopSecret, shortSecret} {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("%s leaked %q: %s", label, secret, raw)
+			}
+		}
+		if !strings.Contains(raw, "[redacted]") {
+			t.Fatalf("%s missing [redacted]: %s", label, raw)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"pre-review", "--config", cfgPath, "--dir", repo}, &out, &errBuf); code != contract.ExitOK {
+		t.Fatalf("pre-review success code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	assertClean("pre-review success stdout", out.String())
+
+	// (b) CLI pre-review error path redacts secrets from RefusalDetail.
+	forceError.Store(true)
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"pre-review", "--config", cfgPath, "--dir", repo}, &out, &errBuf); code != contract.ExitRefusal {
+		t.Fatalf("pre-review error code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	assertClean("pre-review error stdout", out.String())
+
+	// (c) CLI review error path redacts secrets from stdout and stderr.
+	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"forge fail ` + loopSecret + ` ` + shortSecret + `"}`))
+	}))
+	defer fjSrv.Close()
+	t.Setenv("TEST_CLI_FJ_TOKEN", loopSecret)
+	revCfgPath := filepath.Join(t.TempDir(), "rev.toml")
+	revCfgBody := fmt.Sprintf(`[forge.github]
+enabled = false
+
+[forge.forgejo]
+enabled = true
+base_url = %q
+identity = "my-reviewer"
+token_env = "TEST_CLI_FJ_TOKEN"
+
+[reviewers.fast]
+kind = "direct"
+api_family = "openai"
+base_url = %q
+model = "gpt-test"
+api_key_env = "TEST_CLI_SHORT_SECRET"
+
+[routing]
+tier_ordinary_chain = ["fast"]
+`, fjSrv.URL, srv.URL)
+	if err := os.WriteFile(revCfgPath, []byte(revCfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(context.Background(), []string{"review", "--config", revCfgPath, "--forge", "forgejo", "--repository", "example-org/example-repo", "--pull-request", "1"}, &out, &errBuf); code != contract.ExitRefusal {
+		t.Fatalf("review error code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	for _, secret := range []string{loopSecret, shortSecret} {
+		if strings.Contains(out.String(), secret) || strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("review error leaked %q: stdout=%s stderr=%s", secret, out.String(), errBuf.String())
 		}
 	}
 }

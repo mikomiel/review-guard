@@ -55,20 +55,19 @@ func runPreReview(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return contract.ExitRefusal
 	}
 
+	var secrets []string
 	writeErr := func(out *mcpserver.PreReviewOutput, err error) int {
-		if out == nil {
-			out = emptyPreReviewOutput()
-		}
-		out.OK = false
-		out.Outcome = contract.OutcomeFor(nil, err)
+		scrubbed := mcpserver.NormalizePreReviewOutput(out, secrets)
+		scrubbed.OK = false
+		scrubbed.Outcome = contract.OutcomeFor(nil, err)
 		if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
-			out.RefusalCode = ref.Code
+			scrubbed.RefusalCode = ref.Code
 		}
-		out.RefusalDetail = err.Error()
-		if out.Seconds == 0 {
-			out.Seconds = time.Since(start).Seconds()
+		scrubbed.RefusalDetail = mcpserver.ScrubString(err.Error(), secrets)
+		if scrubbed.Seconds == 0 {
+			scrubbed.Seconds = time.Since(start).Seconds()
 		}
-		if wcode := writeJSON(stdout, stderr, out); wcode != contract.ExitOK {
+		if wcode := writeJSON(stdout, stderr, &scrubbed); wcode != contract.ExitOK {
 			return wcode
 		}
 		return contract.ExitCodeFor(err)
@@ -82,6 +81,7 @@ func runPreReview(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return writeErr(emptyPreReviewOutput(), err)
 	}
+	secrets = collectConfiguredSecrets(cfg)
 	profile, err := prompt.LoadProfile(cfg.PromptsFile)
 	if err != nil {
 		return writeErr(emptyPreReviewOutput(), err)
@@ -97,7 +97,8 @@ func runPreReview(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return writeErr(out, err)
 	}
-	return writeJSON(stdout, stderr, out)
+	scrubbed := mcpserver.NormalizePreReviewOutput(out, secrets)
+	return writeJSON(stdout, stderr, &scrubbed)
 }
 
 func executePreReview(ctx context.Context, cfg *config.Config, profile prompt.Profile, req mcpserver.PreReviewInput) (*mcpserver.PreReviewOutput, error) {

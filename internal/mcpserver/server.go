@@ -697,7 +697,19 @@ func (s *Server) partialPreReviewErrorResult(err error, out PreReviewOutput) *mc
 	return errRes
 }
 
+// ScrubString removes ANSI sequences, PEM blocks, auth headers, control
+// characters, and configured secrets from s.
+func ScrubString(s string, secrets []string) string {
+	return scrub(s, secrets)
+}
+
 func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput {
+	return NormalizePreReviewOutput(res, s.secrets)
+}
+
+// NormalizePreReviewOutput clones res, initializes nil slice fields to empty
+// slices, computes Outcome when invalid, and scrubs free-form fields.
+func NormalizePreReviewOutput(res *PreReviewOutput, secrets []string) PreReviewOutput {
 	if res == nil {
 		return PreReviewOutput{
 			Schema:           contract.SchemaVersion,
@@ -715,36 +727,36 @@ func (s *Server) normalizePreReviewOutput(res *PreReviewOutput) PreReviewOutput 
 	if !contract.IsValidOutcome(out.Outcome) {
 		out.Outcome = contract.OutcomeFor(&contract.ReviewResult{OK: out.OK, RefusalCode: out.RefusalCode}, nil)
 	}
-	out.RefusalDetail = scrub(out.RefusalDetail, s.secrets)
-	out.RepoRoot = scrub(out.RepoRoot, s.secrets)
-	out.BaseRef = scrub(out.BaseRef, s.secrets)
-	out.HeadSHA = scrub(out.HeadSHA, s.secrets)
-	out.ChangedPaths = scrubStrings(out.ChangedPaths, s.secrets)
-	out.UntrackedPaths = scrubStrings(out.UntrackedPaths, s.secrets)
-	out.Tier = scrub(out.Tier, s.secrets)
-	out.TierReason = scrub(out.TierReason, s.secrets)
-	out.Stage = scrub(out.Stage, s.secrets)
-	out.Stage1Reviewer = scrub(out.Stage1Reviewer, s.secrets)
-	out.Stage1Model = scrub(out.Stage1Model, s.secrets)
-	out.Stage1Verdict = scrub(out.Stage1Verdict, s.secrets)
-	out.ReviewerUsed = scrub(out.ReviewerUsed, s.secrets)
-	out.ReviewerModel = scrub(out.ReviewerModel, s.secrets)
-	out.PrimaryReviewer = scrub(out.PrimaryReviewer, s.secrets)
-	out.FallbackAttempts = scrubFallbackAttempts(out.FallbackAttempts, s.secrets)
-	out.FilesRead = scrubFileReads(out.FilesRead, s.secrets)
+	out.RefusalDetail = scrub(out.RefusalDetail, secrets)
+	out.RepoRoot = scrub(out.RepoRoot, secrets)
+	out.BaseRef = scrub(out.BaseRef, secrets)
+	out.HeadSHA = scrub(out.HeadSHA, secrets)
+	out.ChangedPaths = scrubStrings(out.ChangedPaths, secrets)
+	out.UntrackedPaths = scrubStrings(out.UntrackedPaths, secrets)
+	out.Tier = scrub(out.Tier, secrets)
+	out.TierReason = scrub(out.TierReason, secrets)
+	out.Stage = scrub(out.Stage, secrets)
+	out.Stage1Reviewer = scrub(out.Stage1Reviewer, secrets)
+	out.Stage1Model = scrub(out.Stage1Model, secrets)
+	out.Stage1Verdict = scrub(out.Stage1Verdict, secrets)
+	out.ReviewerUsed = scrub(out.ReviewerUsed, secrets)
+	out.ReviewerModel = scrub(out.ReviewerModel, secrets)
+	out.PrimaryReviewer = scrub(out.PrimaryReviewer, secrets)
+	out.FallbackAttempts = scrubFallbackAttempts(out.FallbackAttempts, secrets)
+	out.FilesRead = scrubFileReads(out.FilesRead, secrets)
 	if out.SecretScan != nil {
 		sc := *out.SecretScan
-		sc.Summary = scrub(sc.Summary, s.secrets)
+		sc.Summary = scrub(sc.Summary, secrets)
 		out.SecretScan = &sc
 	}
 	if out.Verdict != nil {
-		out.Verdict = scrubVerdict(out.Verdict, s.secrets)
+		out.Verdict = scrubVerdict(out.Verdict, secrets)
 	}
 	if out.Usage != nil {
 		uc := *out.Usage
 		out.Usage = &uc
 	}
-	out.Prompt = scrubPromptInfo(out.Prompt, s.secrets)
+	out.Prompt = scrubPromptInfo(out.Prompt, secrets)
 	return out
 }
 
@@ -882,6 +894,56 @@ func (s *Server) validateReviewerSelector(name string) error {
 	return nil
 }
 
+// ScrubReviewResult returns a scrubbed copy of res without mutating the
+// caller's struct or changing slice nil/empty omit semantics.
+func ScrubReviewResult(res *contract.ReviewResult, secrets []string) *contract.ReviewResult {
+	if res == nil {
+		return nil
+	}
+	out := *res
+	out.RefusalDetail = scrub(res.RefusalDetail, secrets)
+	out.Repository = scrub(res.Repository, secrets)
+	out.Base = scrub(res.Base, secrets)
+	out.Head = scrub(res.Head, secrets)
+	out.Author = scrub(res.Author, secrets)
+	out.ReviewerIdentity = scrub(res.ReviewerIdentity, secrets)
+	out.Tier = scrub(res.Tier, secrets)
+	out.TierReason = scrub(res.TierReason, secrets)
+	out.Stage = scrub(res.Stage, secrets)
+	out.Stage1Reviewer = scrub(res.Stage1Reviewer, secrets)
+	out.Stage1Model = scrub(res.Stage1Model, secrets)
+	out.Stage1Verdict = scrub(res.Stage1Verdict, secrets)
+	out.ReviewerUsed = scrub(res.ReviewerUsed, secrets)
+	out.ReviewerModel = scrub(res.ReviewerModel, secrets)
+	out.PrimaryReviewer = scrub(res.PrimaryReviewer, secrets)
+	if res.FallbackAttempts != nil {
+		out.FallbackAttempts = scrubFallbackAttempts(res.FallbackAttempts, secrets)
+	}
+	if res.CleanRefresh != nil {
+		cc := *res.CleanRefresh
+		cc.Reason = scrub(cc.Reason, secrets)
+		out.CleanRefresh = &cc
+	}
+	out.InterdiffStatus = scrub(res.InterdiffStatus, secrets)
+	out.DiffSHA256 = scrub(res.DiffSHA256, secrets)
+	if res.ChangedPaths != nil {
+		out.ChangedPaths = scrubStrings(res.ChangedPaths, secrets)
+	}
+	if res.Verdict != nil {
+		out.Verdict = scrubVerdict(res.Verdict, secrets)
+	}
+	if res.DemotedFindings != nil {
+		out.DemotedFindings = scrubFindings(res.DemotedFindings, secrets)
+	}
+	if res.Usage != nil {
+		uc := *res.Usage
+		out.Usage = &uc
+	}
+	out.Posted = scrubPostedReview(res.Posted, secrets)
+	out.Prompt = scrubPromptInfo(res.Prompt, secrets)
+	return &out
+}
+
 func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOutput {
 	if res == nil {
 		return ReviewToolOutput{
@@ -891,64 +953,58 @@ func (s *Server) normalizeReviewOutput(res *contract.ReviewResult) ReviewToolOut
 			ChangedPaths:     []string{},
 		}
 	}
-	schema := res.Schema
+	sc := ScrubReviewResult(res, s.secrets)
+	schema := sc.Schema
 	if schema == "" {
 		schema = contract.SchemaVersion
 	}
-	var verdictCopy *contract.Verdict
-	if res.Verdict != nil {
-		verdictCopy = scrubVerdict(res.Verdict, s.secrets)
+	attempts := sc.FallbackAttempts
+	if attempts == nil {
+		attempts = []contract.FallbackAttempt{}
+	}
+	changedPaths := sc.ChangedPaths
+	if changedPaths == nil {
+		changedPaths = []string{}
 	}
 	var demoted []contract.Finding
-	if len(res.DemotedFindings) > 0 {
-		demoted = scrubFindings(res.DemotedFindings, s.secrets)
-	}
-	var usageCopy *contract.Usage
-	if res.Usage != nil {
-		uc := *res.Usage
-		usageCopy = &uc
-	}
-	var cleanCopy *contract.CleanRefreshResult
-	if res.CleanRefresh != nil {
-		cc := *res.CleanRefresh
-		cc.Reason = scrub(cc.Reason, s.secrets)
-		cleanCopy = &cc
+	if len(sc.DemotedFindings) > 0 {
+		demoted = sc.DemotedFindings
 	}
 	return ReviewToolOutput{
 		Schema:           schema,
-		OK:               res.OK,
-		Outcome:          cmp.Or(res.Outcome, contract.OutcomeFor(res, nil)),
-		RefusalCode:      res.RefusalCode,
-		RefusalDetail:    scrub(res.RefusalDetail, s.secrets),
-		Repository:       scrub(res.Repository, s.secrets),
-		PullRequest:      res.PullRequest,
-		Base:             scrub(res.Base, s.secrets),
-		Head:             scrub(res.Head, s.secrets),
-		Author:           scrub(res.Author, s.secrets),
-		ReviewerIdentity: scrub(res.ReviewerIdentity, s.secrets),
-		Tier:             scrub(res.Tier, s.secrets),
-		TierReason:       scrub(res.TierReason, s.secrets),
-		Stage:            scrub(res.Stage, s.secrets),
-		Stage1Reviewer:   scrub(res.Stage1Reviewer, s.secrets),
-		Stage1Model:      scrub(res.Stage1Model, s.secrets),
-		Stage1Verdict:    scrub(res.Stage1Verdict, s.secrets),
-		ReviewerUsed:     scrub(res.ReviewerUsed, s.secrets),
-		ReviewerModel:    scrub(res.ReviewerModel, s.secrets),
-		PrimaryReviewer:  scrub(res.PrimaryReviewer, s.secrets),
-		PrimaryRefusal:   res.PrimaryRefusal,
-		FallbackAttempts: scrubFallbackAttempts(res.FallbackAttempts, s.secrets),
-		CleanRefresh:     cleanCopy,
-		InterdiffStatus:  scrub(res.InterdiffStatus, s.secrets),
-		DiffSHA256:       scrub(res.DiffSHA256, s.secrets),
-		DiffBytes:        res.DiffBytes,
-		ChangedPaths:     scrubStrings(res.ChangedPaths, s.secrets),
-		Verdict:          verdictCopy,
+		OK:               sc.OK,
+		Outcome:          cmp.Or(sc.Outcome, contract.OutcomeFor(sc, nil)),
+		RefusalCode:      sc.RefusalCode,
+		RefusalDetail:    sc.RefusalDetail,
+		Repository:       sc.Repository,
+		PullRequest:      sc.PullRequest,
+		Base:             sc.Base,
+		Head:             sc.Head,
+		Author:           sc.Author,
+		ReviewerIdentity: sc.ReviewerIdentity,
+		Tier:             sc.Tier,
+		TierReason:       sc.TierReason,
+		Stage:            sc.Stage,
+		Stage1Reviewer:   sc.Stage1Reviewer,
+		Stage1Model:      sc.Stage1Model,
+		Stage1Verdict:    sc.Stage1Verdict,
+		ReviewerUsed:     sc.ReviewerUsed,
+		ReviewerModel:    sc.ReviewerModel,
+		PrimaryReviewer:  sc.PrimaryReviewer,
+		PrimaryRefusal:   sc.PrimaryRefusal,
+		FallbackAttempts: attempts,
+		CleanRefresh:     sc.CleanRefresh,
+		InterdiffStatus:  sc.InterdiffStatus,
+		DiffSHA256:       sc.DiffSHA256,
+		DiffBytes:        sc.DiffBytes,
+		ChangedPaths:     changedPaths,
+		Verdict:          sc.Verdict,
 		DemotedFindings:  demoted,
-		FindingsOmitted:  res.FindingsOmitted,
-		Usage:            usageCopy,
-		Posted:           scrubPostedReview(res.Posted, s.secrets),
-		Prompt:           scrubPromptInfo(res.Prompt, s.secrets),
-		Seconds:          res.Seconds,
+		FindingsOmitted:  sc.FindingsOmitted,
+		Usage:            sc.Usage,
+		Posted:           sc.Posted,
+		Prompt:           sc.Prompt,
+		Seconds:          sc.Seconds,
 	}
 }
 

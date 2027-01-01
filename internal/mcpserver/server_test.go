@@ -889,3 +889,39 @@ func TestSecretRedactionAcrossFieldsAndPartialPreReview(t *testing.T) {
 	}
 	assertRedacted("cancelled structured", cStr)
 }
+
+func TestScrubReviewResultDoesNotMutateInput(t *testing.T) {
+	secrets := []string{"dummy", "loopback-only-secret-99"}
+	raw := "val dummy loopback-only-secret-99 end"
+	in := &contract.ReviewResult{
+		Schema:          contract.SchemaVersion,
+		OK:              true,
+		RefusalDetail:   raw,
+		ReviewerModel:   raw,
+		ChangedPaths:    []string{raw},
+		DemotedFindings: []contract.Finding{{Severity: contract.SeverityOptional, Path: raw, Summary: raw, Detail: raw, Suggestion: raw}},
+		Verdict:         &contract.Verdict{Verdict: contract.VerdictApprove, VerdictBasis: raw, Findings: []contract.Finding{{Severity: contract.SeverityOptional, Summary: raw}}},
+		Posted:          &contract.PostedReview{Kind: "review", ID: raw, URL: raw, Event: raw},
+		Prompt:          &contract.PromptInfo{Profile: raw, Digest: raw, Addons: []string{raw}},
+	}
+	got := ScrubReviewResult(in, secrets)
+	if in.RefusalDetail != raw || in.ReviewerModel != raw || in.ChangedPaths[0] != raw || in.Verdict.VerdictBasis != raw || in.DemotedFindings[0].Summary != raw || in.Posted.URL != raw || in.Prompt.Profile != raw {
+		t.Fatalf("ScrubReviewResult mutated caller input: %+v", in)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal ScrubReviewResult: %v", err)
+	}
+	s := string(b)
+	for _, secret := range secrets {
+		if strings.Contains(s, secret) {
+			t.Fatalf("ScrubReviewResult leaked %q: %s", secret, s)
+		}
+	}
+	if !strings.Contains(s, "[redacted]") {
+		t.Fatalf("ScrubReviewResult missing [redacted]: %s", s)
+	}
+	if ScrubReviewResult(nil, secrets) != nil {
+		t.Fatal("ScrubReviewResult(nil) must return nil")
+	}
+}

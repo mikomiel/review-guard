@@ -168,7 +168,7 @@ Usage: review-guard pre-review --config PATH [--dir PATH] [options]
 | `--focus TEXT` | `""` | Optional narrow review focus note. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
-Emits deterministic JSON on `stdout` and diagnostics on `stderr`, exiting `0` on success, `2` on refusal or argument validation errors, and `1` on unexpected errors.
+Emits deterministic JSON on `stdout` and diagnostics on `stderr`, exiting `0` on success, `2` on refusal or argument validation errors, and `1` on unexpected errors. All non-empty configured `api_key_env` values are redacted verbatim from CLI and MCP outputs, so use a distinct placeholder (such as `no-key-local`) rather than a single letter for unauthenticated local servers.
 
 ### `review`
 
