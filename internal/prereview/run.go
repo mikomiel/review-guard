@@ -201,8 +201,8 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 	res.Prompt = prof.Info(addons...)
 	userPrompt, err := prompt.BuildPreReviewPrompt(prompt.PreReviewPromptOptions{
 		Profile: prof, Addons: addons, BaseRef: rep.BaseRef, HeadSHA: rep.HeadSHA, UnbornHead: rep.UnbornHead,
-		ChangedPaths: rep.ChangedPaths, UntrackedPaths: rep.UntrackedPaths, DiffStat: rep.DiffStat, DiffText: rep.DiffText,
-		Focus: opts.Focus, HasRepositoryDir: true, RepositoryDir: "repository",
+		ChangedPaths: rep.ChangedPaths, UntrackedPaths: rep.UntrackedPaths, DiffStat: rep.DiffStat,
+		Focus: opts.Focus, HasRepositoryDir: true, RepositoryDir: "repository", HasCandidateDiff: true,
 	})
 	if err != nil {
 		return res, err

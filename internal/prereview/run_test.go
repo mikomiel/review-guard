@@ -316,7 +316,7 @@ func TestRunDirectReviewerReadsCandidateDiff(t *testing.T) {
 		case 1:
 			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
 		case 2:
-			sawReminder = strings.Contains(string(body), "candidate.diff")
+			sawReminder = strings.Contains(string(body), "Unread lines:")
 			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
 		default:
 			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"read candidate.diff\"}"}}]}`))
@@ -387,7 +387,7 @@ func TestRunHardLinkRefusedAndUntrackedCandidateDiff(t *testing.T) {
 			case 1:
 				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
 			case 2:
-				sawReminder = strings.Contains(string(body), "candidate.diff")
+				sawReminder = strings.Contains(string(body), "Unread lines:")
 				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
 			default:
 				sawMarker = strings.Contains(string(body), "UNTRACKED_BODY_MARKER")
@@ -737,5 +737,52 @@ func TestRunRenameFromProtectedPathEscalates(t *testing.T) {
 	}
 	if res.Tier != string(routing.TierProtected) || docsRev.calls != 0 || s1.calls != 1 || s2.calls != 1 {
 		t.Fatalf("rename routing: tier=%q docs=%d s1=%d s2=%d", res.Tier, docsRev.calls, s1.calls, s2.calls)
+	}
+}
+
+func TestRunDirectMaxTurnsTwoReadsCandidateDiff(t *testing.T) {
+	repo := t.TempDir()
+	gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+	writeF(t, repo, "app.go", "package app\n")
+	gitRaw(t, repo, "add", "app.go")
+	gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+	writeF(t, repo, "app.go", "package app // TRACKED_MAXTURNS_MARKER\n")
+
+	var turn atomic.Int32
+	var sawPromptOK, sawEdit bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if turn.Add(1) == 1 {
+			s := string(body)
+			sawPromptOK = strings.Contains(s, "candidate.diff") && !strings.Contains(s, "`local-diff`") && !strings.Contains(s, "BEGIN_UNTRUSTED_local-diff_")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
+			return
+		}
+		sawEdit = strings.Contains(string(body), "TRACKED_MAXTURNS_MARKER")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"read candidate.diff\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	drv, err := direct.New(config.ReviewerConfig{
+		Kind: "direct", APIFamily: "openai", BaseURL: srv.URL, Model: "gpt-test",
+	}, direct.Options{APIKey: "synthetic-test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), RunOptions{
+		Dir: repo, AllowedRoots: []string{repo}, MaxTurns: 2, ReviewerBackend: drv,
+	})
+	if err != nil || turn.Load() != 2 || !sawPromptOK || !sawEdit || res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+		t.Fatalf("max-turns=2 Run: err=%v turns=%d promptOK=%v sawEdit=%v res=%+v", err, turn.Load(), sawPromptOK, sawEdit, res)
+	}
+	foundDiff := false
+	for _, fr := range res.FilesRead {
+		if fr.Path == "candidate.diff" {
+			foundDiff = true
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("expected candidate.diff in FilesRead, got %+v", res.FilesRead)
 	}
 }
