@@ -122,7 +122,7 @@ func TestStripHunkContext(t *testing.T) {
 			t.Fatalf("hunk header leaked %q:\n%s", bad, got)
 		}
 	}
-	if stripHunkContext("@@ -1 +1 @@ trailing") != "@@ -1 +1 @@" || stripHunkContext("@@ -1 +1") != "" {
+	if stripHunkContext("@@ -1 +1 @@ trailing") != "@@ -1 +1 @@" || stripHunkContext("@@ -1 +1") != "" || stripHunkContext("@@ ") != "" {
 		t.Fatal("stripHunkContext returned unexpected result")
 	}
 }

@@ -5,12 +5,12 @@ code review evidence. It produces structured review verdicts and framed GitHub
 reviews without merge authority, completing the AI SDLC triad alongside
 `mikomiel/pr-guard` and `mikomiel/exactmerge`.
 
-> **Status:** GitHub CLI (`init-app`, `config init`, `doctor`, `verify`,
-> `review`), `direct` and CLI reviewer adapters, tiered routing, review
-> receipts and the stop rule, MCP server, poller, webhook server, GitHub Action,
-> and the evaluation runner are implemented on `main`. The Forgejo adapter
-> exists as a package, but no command contacts Forgejo yet. The classifier is planned.
-> Nothing is released until a tagged release says so.
+> **Status:** GitHub and Forgejo CLI (`init-app`, `config init`, `doctor`,
+> `verify`, `review` with `--forge github|forgejo`), `direct` and CLI reviewer
+> adapters, tiered routing, optional external classifiers, local `pre-review`,
+> review receipts and the stop rule, MCP server, poller, webhook server, GitHub
+> Action, and the evaluation runner are implemented on `main`. Nothing is
+> released until a tagged release says so.
 
 ## Install
 
@@ -81,7 +81,7 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 
 - [Quick start](docs/quick-start.md) — fresh-user flow from build to first exact-head review.
 - [GitHub App setup](docs/github-app-setup.md) — least-privilege manifest, tokens, keys, and `--probe`.
-- [Configuration reference](docs/configuration.md) — strict TOML schema, defaults, and planned sections.
+- [Configuration reference](docs/configuration.md) — strict TOML schema and defaults.
 - [Self-hosting](docs/self-hosting.md) — webhook server (`serve`), poller (`poll`), Compose, and systemd.
 - [CLI reference](docs/cli.md) — commands, flags, exit codes, JSON schema, and refusal codes.
 - [Evaluation](docs/evals.md) - test reviewers, models, and stages on your own cases.

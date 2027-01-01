@@ -20,7 +20,7 @@
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented (M4.2) | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
 | Evaluation runner (`review-guard eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
 | Forgejo adapter (`internal/forge/forgejo`) | Implemented (M4.1), wired in `review`, `verify`, `doctor`, and `mcp` | Selected via `--forge github|forgejo` (auto-selected when only one forge is enabled). `eval` uses only its local repository reader. |
-| External classifiers & local `pre-review` | **Planned (M4.3)** | Not yet implemented. |
+| External classifiers & local `pre-review` | Implemented (M4.3) | Optional external HTTP classifiers (`internal/classifier`) and forge-free local worktree pre-review (`internal/prereview`, `review-guard pre-review`, MCP `pre_review`). |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -38,6 +38,7 @@ validateRunRequest
   7. download_tarball &
      build_snapshot          -> 0600 temp file + os.Root confined extraction + pr.json
   8. build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
+     classify_tier           -> optional prose-free classifier escalation (never lowers tier)
   9. run_reviewer &
      validate_verdict        -> direct os.Root toolbox + verdict.ParseAndValidate
      complete_receipt        -> stop-rule decision + durable result (state.dir)

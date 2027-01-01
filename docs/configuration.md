@@ -52,7 +52,7 @@ Two more phases are optional:
 | --- | --- |
 | `[phases.review]` | The first review of a pull request. Required. |
 | `[phases.re_review]` | A review when an earlier head or an open change request of the reviewer is known. |
-| `[phases.pre_review]` | The local `pre-review` command, which is **planned**. The text is checked and is part of the digest, but no command uses it yet. |
+| `[phases.pre_review]` | The local `pre-review` command and MCP `pre_review` tool. The text is checked and included in the prompt digest. |
 
 Each phase holds its own `procedure`. A phase that is left out uses the text of
 `[phases.review]` from the same file. A phase that is present must hold a text.
@@ -112,7 +112,7 @@ name in the prompt file that you measure.
 | Section | Status |
 | --- | --- |
 | `[forge.github]` | **Implemented (M1)** |
-| `[forge.forgejo]` | Adapter package **implemented (M4.1)**; CLI wiring pending |
+| `[forge.forgejo]` | **Implemented (M4.1)** (wired via `--forge github|forgejo` on `review`, `verify`, `doctor`, and `mcp`) |
 | `[reviewers.<name>]` (`kind = "direct"`) | **Implemented (M1)** (`openai` and `anthropic`; `effort` and `max_tokens` added in **M2.1**) |
 | `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
@@ -416,4 +416,4 @@ Configure at most one webhook secret source (setting both returns
 | --- | --- |
 | `webhook_secret_env` | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`; no inline key material. |
 | `webhook_secret_file` | Absolute path without `..`; private file checks apply at runtime. |
-| `skip_labels` | Optional list of up to 20 exact-match hold labels (1-50 chars, no surrounding whitespace, control chars, duplicates, or overlap with `triggers.label`). Polling skips or cancels in-flight runs only when a listed label is applied by an authorized requester other than the pull request author (author-applied, unauthorized, or ambiguous label events are ignored). |
+| `skip_labels` | Optional list of up to 20 exact-match hold labels (1-50 chars, no surrounding whitespace, control chars, duplicates, or overlap with `triggers.label`). Enforced by both `poll` and `serve`: skips or cancels in-flight runs only when a listed label is applied by an authorized requester (`allowed_requesters`) other than the pull request author (author-applied, unauthorized, or ambiguous label events are ignored); `serve` fails closed with HTTP `503` on lookup errors. |
