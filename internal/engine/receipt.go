@@ -36,7 +36,7 @@ func (e *Engine) usesStopRule(req RunRequest) bool {
 // receiptIdentity names one review. Its policy part digests every input that can
 // change the review besides the commits, so that a stored result is reused only
 // for the same question.
-func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.PullRequest, reviews []forge.ReviewRecord) (receipt.Identity, error) {
+func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.PullRequest, reviews []forge.ReviewRecord, escalated bool) (receipt.Identity, error) {
 	// A posted review of this change must not change the identity of the run that
 	// posted it, so only reviews of other changes count as earlier.
 	earlier := slices.DeleteFunc(slices.Clone(reviews), func(r forge.ReviewRecord) bool {
@@ -50,18 +50,27 @@ func (e *Engine) receiptIdentity(req RunRequest, identity string, pr *forge.Pull
 			return receipt.Identity{}, err
 		}
 	}
+	parts := []string{
+		e.forgeURL, string(req.Post), route, strings.TrimSpace(req.Reviewer), req.Focus,
+		sinceHead, earlierReview, pr.Title, pr.Body, e.profile.Digest(),
+		strconv.Itoa(e.maxTurns), e.effort, e.timeout.String(),
+		strconv.FormatBool(e.stopRule.Enabled), strconv.Itoa(e.stopRule.MaxRejections),
+	}
+	if e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
+		if fp := e.classifier.TierReceiptFingerprint(); fp != "" {
+			parts = append(parts, "classifier_tier:"+fp)
+		}
+	}
+	if escalated {
+		parts = append(parts, "classifier_escalated:true")
+	}
 	return receipt.Identity{
 		Repository:  strings.ToLower(req.Repository),
 		PullRequest: req.PullRequest,
 		Base:        pr.BaseSHA,
 		Head:        pr.HeadSHA,
 		Reviewer:    identity,
-		Policy: privfile.Key(
-			e.forgeURL, string(req.Post), route, strings.TrimSpace(req.Reviewer), req.Focus,
-			sinceHead, earlierReview, pr.Title, pr.Body, e.profile.Digest(),
-			strconv.Itoa(e.maxTurns), e.effort, e.timeout.String(),
-			strconv.FormatBool(e.stopRule.Enabled), strconv.Itoa(e.stopRule.MaxRejections),
-		),
+		Policy:      privfile.Key(parts...),
 	}, nil
 }
 
@@ -193,7 +202,8 @@ func failReceipt(attempt *receipt.Attempt, err error, uncalled bool) error {
 
 // completeReceipt applies the stop rule to the validated verdict in result and
 // stores what will be posted. After it, result has exactly the stored findings.
-func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *receipt.Attempt, result *contract.ReviewResult) error {
+// diffRead is the proof of the reviewer that it read the whole diff.
+func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *receipt.Attempt, result *contract.ReviewResult, diffRead bool) error {
 	if e.usesStopRule(req) {
 		policy := e.effectivePolicy()
 		d, err := stoprule.Decide(e.stopRule, e.stateDir, stoprule.Input{
@@ -203,6 +213,7 @@ func (e *Engine) completeReceipt(req RunRequest, id receipt.Identity, attempt *r
 			ChangedPaths:   result.ChangedPaths,
 			Verdict:        result.Verdict,
 			FindingsStatus: receipt.FindingsComplete,
+			DiffRead:       diffRead,
 			Protected:      func(path string) bool { return routing.IsProtected(path, policy) },
 		})
 		if err != nil {

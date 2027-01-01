@@ -1271,22 +1271,26 @@ func TestApproveRequiresFullCandidateDiffRead(t *testing.T) {
 		maxTurns     int
 		wantCode     contract.RefusalCode
 		wantReminder string
+		wantDiffRead bool
 	}{
 		{name: "zero-reads", turns: []scriptedTurn{answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-450"},
 		{name: "first-page-only", turns: []scriptedTurn{{tool: "read", args: `{"path":"candidate.diff"}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "201-450"},
 		{name: "gaps-named", turns: []scriptedTurn{read(2, 100), read(102, 449), answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1, 101, 450"},
-		{name: "two-pages-out-of-order", turns: []scriptedTurn{read(201, 450), read(1, 200), answer(approve)}},
+		{name: "two-pages-out-of-order", turns: []scriptedTurn{read(201, 450), read(1, 200), answer(approve)}, wantDiffRead: true},
 		{name: "grep-only", files: map[string]string{"candidate.diff": "+line\n+line\n"}, turns: []scriptedTurn{{tool: "grep", args: `{"pattern":"line","path":"candidate.diff"}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-2"},
 		{name: "other-file-only", files: map[string]string{"candidate.diff": diff, "since-head.diff": diff}, turns: []scriptedTurn{{tool: "read", args: `{"path":"since-head.diff","end_line":450}`}, answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "1-450"},
-		{name: "full-read", turns: []scriptedTurn{read(1, 450), answer(approve)}},
-		{name: "full-read-unclean-path", turns: []scriptedTurn{{tool: "read", args: `{"path":"./candidate.diff","end_line":450}`}, answer(approve)}},
-		{name: "since-head-unread", files: map[string]string{"candidate.diff": diff, "since-head.diff": diff}, turns: []scriptedTurn{read(1, 450), answer(approve)}},
+		{name: "full-read", turns: []scriptedTurn{read(1, 450), answer(approve)}, wantDiffRead: true},
+		{name: "full-read-unclean-path", turns: []scriptedTurn{{tool: "read", args: `{"path":"./candidate.diff","end_line":450}`}, answer(approve)}, wantDiffRead: true},
+		{name: "since-head-unread", files: map[string]string{"candidate.diff": diff, "since-head.diff": diff}, turns: []scriptedTurn{read(1, 450), answer(approve)}, wantDiffRead: true},
 		{name: "no-final-newline", files: map[string]string{"candidate.diff": "+a\n+b"}, turns: []scriptedTurn{read(1, 1), answer(approve), answer(approve)}, wantCode: contract.RefusalVerdictIncomplete, wantReminder: "2"},
-		{name: "cut-line-counts-as-read", files: map[string]string{"candidate.diff": "+a\n+" + strings.Repeat("x", 100<<10) + "\n+b\n"}, turns: []scriptedTurn{read(1, 1), read(2, 2), read(3, 3), answer(approve)}},
+		{name: "cut-line-counts-as-read", files: map[string]string{"candidate.diff": "+a\n+" + strings.Repeat("x", 100<<10) + "\n+b\n"}, turns: []scriptedTurn{read(1, 1), read(2, 2), read(3, 3), answer(approve)}, wantDiffRead: true},
 		{name: "request-changes-without-read", turns: []scriptedTurn{answer(changes)}},
-		{name: "empty-diff", files: map[string]string{"candidate.diff": ""}, turns: []scriptedTurn{answer(approve)}},
+		{name: "request-changes-after-partial-read", turns: []scriptedTurn{read(1, 449), answer(changes)}},
+		{name: "request-changes-after-full-read", turns: []scriptedTurn{read(1, 200), read(201, 450), answer(changes)}, wantDiffRead: true},
+		{name: "request-changes-missing-diff", files: map[string]string{}, turns: []scriptedTurn{answer(changes)}},
+		{name: "empty-diff", files: map[string]string{"candidate.diff": ""}, turns: []scriptedTurn{answer(approve)}, wantDiffRead: true},
 		{name: "missing-diff", files: map[string]string{}, turns: []scriptedTurn{answer(approve)}, wantCode: contract.RefusalVerdictIncomplete},
-		{name: "reminder-then-full-read", turns: []scriptedTurn{answer(approve), read(1, 450), answer(approve)}, maxTurns: 3, wantReminder: "1-450"},
+		{name: "reminder-then-full-read", turns: []scriptedTurn{answer(approve), read(1, 450), answer(approve)}, maxTurns: 3, wantReminder: "1-450", wantDiffRead: true},
 		{name: "no-reminder-without-two-turns-left", turns: []scriptedTurn{answer(approve)}, maxTurns: 2, wantCode: contract.RefusalVerdictIncomplete},
 	}
 
@@ -1352,7 +1356,10 @@ func TestApproveRequiresFullCandidateDiffRead(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			_, err = r.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review", MaxTurns: tc.maxTurns})
+			res, err := r.Review(context.Background(), reviewer.Request{SnapshotDir: snap, UserPrompt: "review", MaxTurns: tc.maxTurns})
+			if res.DiffRead != tc.wantDiffRead {
+				t.Errorf("DiffRead = %v, want %v", res.DiffRead, tc.wantDiffRead)
+			}
 			if tc.wantCode == "" {
 				if err != nil {
 					t.Fatalf("Review: %v", err)

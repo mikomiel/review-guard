@@ -43,15 +43,15 @@ pull request reviews in CI without granting merge authority.
   `permissions: {}` at top level and grants only `contents: read` and
   `pull-requests: read` to the `review` job.
 
-## Pairing with `merge-guard`
+## Pairing with `exactmerge`
 
-`review-guard` and `merge-guard` have strictly separate responsibilities:
+`review-guard` and `exactmerge` have strictly separate responsibilities:
 
 1. `review-guard` runs as a dedicated GitHub App (for example
    `my-reviewer[bot]`) that never matches the PR author (`IDENTITY_IS_AUTHOR`),
    producing a framed review with `<!-- review-guard:<head> -->`,
    `<!-- review-guard-base:<base> -->`, and a trailing `Reviewed-Head: <head>`.
-2. `merge-guard` evaluates required checks, exact-head approval from the
+2. `exactmerge` evaluates required checks, exact-head approval from the
    configured reviewer App ID, and merge eligibility, and owns the merge action.
 
 Configure your repository's `review-guard.toml` on the default branch (see

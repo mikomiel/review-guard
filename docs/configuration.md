@@ -117,7 +117,7 @@ name in the prompt file that you measure.
 | `[reviewers.<name>]` (`pi`, `vibe`, `claude`, `codex`, `command`) | **Implemented (M2.2)** (external CLI adapters with optional Linux `bwrap` sandbox) |
 | `[routing]` (`default_reviewer`, `tier_*`, `tier_*_chain`) | **Implemented (M2.1)** (single keys and ordered fallback chains, mutually exclusive) |
 | `[policy]` (diff/file limits, budgets, watchdogs, `docs_paths`, `protected_paths`, `docs_forbidden`, `stage1_rejection`, `allow_fork_reviews`, `fork_allowed_reviewers`, `fork_review_repositories`) | **Implemented (M2.1)** |
-| `[classifier]` | Schema validated now; escalation classifier **planned for M4** |
+| `[classifier]` | **Implemented** (optional `tier` escalation and opt-in `severity` advisory; default off) |
 | `[state]` | **Implemented** (private directory for review receipts and rejection streaks) |
 | `[stop_rule]` | **Implemented** (needs `[state]`) |
 | `[triggers]` | **Implemented** for the `poll` and `serve` commands |
@@ -237,15 +237,68 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 | `protected_paths` | `[]` | Pure-Go slash-path globs (`*`, `?`, `**`). Any match classifies as `tier_protected` (`protected_path`). |
 | `docs_forbidden` | `[]` | Every entry must exist in `[reviewers]`. Parse fails with `CONFIG_INVALID` (and runtime routing refuses) if any reviewer in the effective `tier_docs` chain appears in this list. |
 
-## `[classifier]` *(planned for M4)*
+## `[classifier]`
+
+Optional external HTTP classifier integration. Default is off; runtime HTTP
+and classification failures fail open and never block a review, whereas
+configuration and credential-loading errors refuse before the review starts.
+`review-guard eval` with `@routing` refuses an effective tier mode of
+`"escalate_only"` (via `classifier.tier.mode` or legacy `classifier.mode`,
+returning `CONFIG_INVALID`; select explicit `--reviewer`, set
+`classifier.tier.enabled = false`, or use `"off"` or `"shadow"`).
+
+- **Prose-free tier invariant (`S3_no_prose_stat_hunks`):** `tier` requests send
+  only repository/PR numbers, fork flag, diff byte count, file count, commit
+  count, changed paths, and `diff --git` / `@@ ` hunk headers. PR titles,
+  bodies, comments, labels, and branch names are never sent.
+- **Escalation-only guarantee:** `tier` can only elevate `tier_docs` or
+  `tier_ordinary` to `tier_protected` (`classifier_escalated`); it never lowers
+  `tier_protected` or overrides deterministic reasons such as `protected_path`.
+- **Advisory-only severity disclosure:** When `[classifier.severity]` has
+  `enabled = true` (opt-in), the engine sends up to 10 non-blocking findings
+  (`OPTIONAL`, `PRE_EXISTING`, `RUNTIME_ONLY_GAP`) per review together with a
+  bounded (`<= 2 KiB`) code snippet read safely through `os.OpenRoot` from the
+  head snapshot (symlinks, `..`, absolute paths, and non-regular files are
+  rejected; read errors send an empty snippet). Severity responses are logged
+  as content-free telemetry only and never mutate verdicts or severities.
+
+### Top-level keys (legacy shorthand)
 
 | Key | Default | Rules |
 | --- | --- | --- |
-| `mode` | `""` | `""`, `"off"`, `"shadow"`, or `"escalate_only"`. |
-| `primary_url` | — | Required when `shadow`/`escalate_only`. `https://` or loopback `http://`. |
+| `mode` | `""` | `""`, `"off"`, `"shadow"`, `"advise"`, or `"escalate_only"`. |
+| `primary_url` | — | Mutually exclusive with `[classifier.primary].url`. Required when active. `https://` or loopback `http://`. |
 | `threshold` | `0.5` (when active) | Float in `0..1` (no `NaN`/`Inf`). |
-| `max_state_chars` | `16384` (when active) | Positive integer. |
+| `max_state_chars` | `16384` (when legacy `mode` active) | Positive integer; when omitted with task-scoped config, `tier` defaults to `1600` (`S3_no_prose_stat_hunks`) and `severity` defaults to `4096`. |
 | `timeout_seconds` | `10` (when active) | Positive integer. |
+
+### `[classifier.primary]` and `[classifier.failover]`
+
+`[classifier.failover]` requires a primary backend.
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `name` | `"primary"` / `"failover"` | Optional; must match the reviewer name pattern. |
+| `url` | — | `https://` or loopback `http://` (no userinfo). |
+| `model` | `""` | Optional; when set, sent in requests and verified against responses. |
+| `api_key_env` | `""` | Environment variable name; mutually exclusive with `api_key_file`. |
+| `api_key_file` | `""` | Private regular file (mutually exclusive with `api_key_env`, max `64 KiB`). |
+| `health_check` | `false` | Optional `GET <health_path>` probe before classifying. |
+| `health_path` | `"/health"` | Leading `/`; no query, fragment, whitespace, control bytes, or `..`. |
+| `classify_path` | `"/v1/systemone"` | Leading `/`; no query, fragment, whitespace, control bytes, or `..`. |
+| `max_queued` | `3` | Positive integer; health probe treats `queued >= max_queued` as busy. |
+| `health_timeout_seconds` | `2` | Positive integer. |
+| `cooldown_seconds` | `60` | Non-negative integer (`0` disables cooldown after transport/5xx errors). |
+| `timeout_seconds` | `10` | Positive integer. |
+
+### `[classifier.tier]` and `[classifier.severity]`
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `enabled` | `tier`: follows `mode`; `severity`: `false` | Boolean. `severity.enabled = true` is required when `severity.mode` is `"shadow"` or `"advise"`. |
+| `mode` | `""` (`"off"`) | `tier`: `""`, `"off"`, `"shadow"`, `"advise"`, or `"escalate_only"`. `severity`: `""`, `"off"`, `"shadow"`, or `"advise"`. |
+| `threshold` | `0.5` | Float in `0..1` (no `NaN`/`Inf`). |
+| `max_state_chars` | `tier`: `1600`; `severity`: `4096` | Positive integer. |
 
 ## `[state]`
 
@@ -269,8 +322,9 @@ not posted twice. A receipt holds the review result, findings included.
 - A stored result is reused only when these are all unchanged: forge URL,
   repository, pull request, base, head, reviewer identity, post mode,
   `--reviewer`, `--focus`, `--since-head`, the earlier review, the title and body
-  of the pull request, the prompt texts, and the sections `[reviewers]`,
-  `[routing]`, `[policy]`, and `[stop_rule]`.
+  of the pull request, the prompt texts, the effective `[classifier]` escalation
+  settings, and the sections `[reviewers]`, `[routing]`, `[policy]`, and
+  `[stop_rule]`.
 - A failed or interrupted review gets one more attempt. After that the run
   refuses with `RECEIPT_BLOCKED` and names the receipt file. Remove that file to
   permit a new review.
@@ -320,10 +374,11 @@ be cut. When nothing else blocks, the review becomes `APPROVE`.
 
 These are never demoted: a `BLOCKER`, an earlier finding that is `still_present`,
 a finding without a path or on a path that is protected or not changed, and any
-finding in `tier_protected` or in a run with `--reviewer`. Only `--post review`
-counts and demotes. A rejection counts after the forge confirms the posted
-review. A posted approval resets the count; a clean refresh does not change it.
-Each reviewer identity has its own count.
+finding in `tier_protected` or in a run with `--reviewer`. Nothing is demoted when
+the reviewer did not prove that it read the whole diff. Today only the `direct`
+reviewer gives this proof. Only `--post review` counts and demotes. A rejection
+counts after the forge confirms the posted review. A posted approval resets the
+count; a clean refresh does not change it. Each reviewer identity has its own count.
 
 The stop rule does not run for pull requests from forks, because these write no
 receipt: their rejections are not counted, and no finding is demoted.

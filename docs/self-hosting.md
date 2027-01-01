@@ -3,7 +3,7 @@
 `review-guard` supports two self-hosted GitHub automation modes: an HTTP
 webhook server (`review-guard serve`) and a label poller (`review-guard poll`).
 Both reuse one shared GitHub client, emit content-free JSON logs on `stderr`,
-and leave merge decisions to your forge gate (such as `merge-guard`).
+and leave merge decisions to your forge gate (such as `exactmerge`).
 
 ## Choosing `serve` vs `poll`
 

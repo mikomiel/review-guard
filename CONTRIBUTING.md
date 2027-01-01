@@ -16,13 +16,13 @@ Use Go 1.27.5, Python 3.13+, and
 Use a C compiler when running Go's race detector locally (CI always runs
 `-race`).
 
-Once `.github/workflows/merge-guard-merge.yml` and `scripts/check_policy.py`
+Once `.github/workflows/exactmerge-merge.yml` and `scripts/check_policy.py`
 are present, clone the public policy engine at the pinned commit and run the
 offline consumer policy checks:
 
 ```sh
 git clone https://github.com/mikomiel/merge-guard.git .policy-engine
-git -C .policy-engine checkout --detach "$(sed -nE 's/.*uses: mikomiel\/merge-guard@([0-9a-f]{40}).*/\1/p' .github/workflows/merge-guard-merge.yml)"
+git -C .policy-engine checkout --detach "$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge-merge.yml)"
 python3 -I scripts/check_policy.py
 rm -rf .policy-engine
 ```
@@ -90,11 +90,11 @@ not substitute for the App approval, and a historical green status cannot
 authorize a merge. If `main` moves, update your branch and obtain a fresh
 approval.
 
-After each merge, `merge-guard-advance.yml` updates one approved pull request of
+After each merge, `exactmerge-advance.yml` updates one approved pull request of
 this repository that is behind `main`, so that its checks run again. It never
 merges.
 
-Only paths explicitly listed in `.github/merge-guard.toml` (`ordinary`) are
+Only paths explicitly listed in `.github/exactmerge.toml` (`ordinary`) are
 eligible for automatic merge:
 
 - `README.md`
