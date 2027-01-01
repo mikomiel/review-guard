@@ -37,8 +37,8 @@ validateRunRequest
   6. since_head_interdiff    -> optional interdiff (ErrCompareNotAncestor -> not_ancestor)
   7. download_tarball &
      build_snapshot          -> 0600 temp file + os.Root confined extraction + pr.json
-  8. build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
-     classify_tier           -> optional prose-free classifier escalation (never lowers tier)
+  8. classify_tier           -> optional prose-free classifier escalation (never lowers tier)
+     build_prompt            -> 4-step Map/Trace/Refute/Classify + random-hex untrusted fences
   9. run_reviewer &
      validate_verdict        -> direct os.Root toolbox + verdict.ParseAndValidate
      complete_receipt        -> stop-rule decision + durable result (state.dir)
