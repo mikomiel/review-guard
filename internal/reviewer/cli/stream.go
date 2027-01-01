@@ -415,6 +415,13 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 				name := firstString(block, "name", "toolName", "tool_name")
 				if name == "StructuredOutput" {
 					out.sawSchemaAnswer = true
+					if ev["parent_tool_use_id"] == nil {
+						if input := firstMap(block, "input", "args", "arguments"); input != nil {
+							if raw, err := json.Marshal(input); err == nil {
+								out.rejected = out.rejected || verdict.IsRejection(string(raw))
+							}
+						}
+					}
 				}
 				if !isInspectionTool(name) {
 					continue
