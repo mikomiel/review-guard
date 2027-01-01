@@ -86,6 +86,12 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 	writeF(t, repo, "keep.go", "package p\n")
 	writeF(t, repo, "gone.txt", "bye\n")
 	gitRaw(t, repo, "add", "keep.go", "gone.txt")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("/etc/hosts", filepath.Join(repo, "sym.txt")); err != nil {
+			t.Fatal(err)
+		}
+		gitRaw(t, repo, "add", "sym.txt")
+	}
 	gitRaw(t, repo, "commit", "--quiet", "-m", "init")
 	wt := filepath.Join(t.TempDir(), "wt")
 	gitRaw(t, repo, "worktree", "add", "--quiet", "--detach", wt, "HEAD")
@@ -103,11 +109,6 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeF(t, wt, "extra.go", "package p\n")
-	if runtime.GOOS != "windows" {
-		if err := os.Symlink("/etc/hosts", filepath.Join(wt, "sym.txt")); err != nil {
-			t.Fatal(err)
-		}
-	}
 	statusBefore, headBefore := gitRaw(t, wt, "status", "--porcelain"), strings.TrimSpace(gitRaw(t, wt, "rev-parse", "HEAD"))
 
 	prof, err := prompt.DefaultProfile()
@@ -274,6 +275,14 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeF(t, srepo, "main.go", "package p // mod\n")
+		uRev := &captureReviewer{res: approveVerdictResult()}
+		if _, err := Run(context.Background(), RunOptions{Dir: srepo, AllowedRoots: []string{srepo}, ReviewerBackend: uRev}); err == nil || uRev.calls != 0 {
+			t.Fatalf("untracked symlinked dir: err=%v calls=%d", err, uRev.calls)
+		} else {
+			requireRefusal(t, err, contract.RefusalArgumentInvalid)
+		}
+		gitRaw(t, srepo, "rm", "-r", "--cached", "--quiet", "dirlink/inside.txt")
+		gitRaw(t, srepo, "add", "dirlink")
 		var sawMain, sawNoDirLink bool
 		dRev := &captureReviewer{
 			res: approveVerdictResult(),
@@ -285,7 +294,7 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 			},
 		}
 		if _, err := Run(context.Background(), RunOptions{Dir: srepo, AllowedRoots: []string{srepo}, ReviewerBackend: dRev}); err != nil || !sawMain || !sawNoDirLink {
-			t.Fatalf("symlinked dir staging: err=%v main=%v noDirLink=%v", err, sawMain, sawNoDirLink)
+			t.Fatalf("tracked symlinked dir staging: err=%v main=%v noDirLink=%v", err, sawMain, sawNoDirLink)
 		}
 	}
 }
@@ -447,6 +456,116 @@ func TestRunHardLinkRefusedAndUntrackedCandidateDiff(t *testing.T) {
 		}
 		if !strings.Contains(gotDiff, "+package p // mixed") || !strings.Contains(gotDiff, "+untracked-line") {
 			t.Fatalf("candidate.diff missing tracked or untracked content:\n%s", gotDiff)
+		}
+	})
+}
+
+func TestRunUntrackedSafetyModesAndRouting(t *testing.T) {
+	newInit := func(t *testing.T) string {
+		t.Helper()
+		repo := t.TempDir()
+		gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+		writeF(t, repo, "base.go", "package p\n")
+		gitRaw(t, repo, "add", "base.go")
+		gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+		return repo
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("untracked-only-symlink-refused", func(t *testing.T) {
+			repo := newInit(t)
+			if err := os.Symlink("/etc/hosts", filepath.Join(repo, "sym.txt")); err != nil {
+				t.Fatal(err)
+			}
+			rev := &captureReviewer{res: approveVerdictResult()}
+			_, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev})
+			requireRefusal(t, err, contract.RefusalArgumentInvalid)
+			if rev.calls != 0 {
+				t.Fatalf("calls = %d, want 0", rev.calls)
+			}
+		})
+
+		t.Run("mixed-tracked-and-untracked-symlink-refused", func(t *testing.T) {
+			repo := newInit(t)
+			writeF(t, repo, "base.go", "package p // mod\n")
+			if err := os.Symlink("/etc/hosts", filepath.Join(repo, "sym.txt")); err != nil {
+				t.Fatal(err)
+			}
+			rev := &captureReviewer{res: approveVerdictResult()}
+			_, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev})
+			requireRefusal(t, err, contract.RefusalArgumentInvalid)
+			if rev.calls != 0 {
+				t.Fatalf("calls = %d, want 0", rev.calls)
+			}
+		})
+
+		t.Run("executable-untracked-mode-100755", func(t *testing.T) {
+			repo := newInit(t)
+			script := filepath.Join(repo, "run.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var gotDiff string
+			rev := &captureReviewer{
+				res: approveVerdictResult(),
+				seen: func(req reviewer.Request) {
+					b, err := os.ReadFile(filepath.Join(req.SnapshotDir, "candidate.diff"))
+					if err != nil {
+						t.Errorf("read candidate.diff: %v", err)
+						return
+					}
+					gotDiff = string(b)
+				},
+			}
+			if _, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(gotDiff, "new file mode 100755\n") {
+				t.Fatalf("expected 100755 mode in candidate.diff:\n%s", gotDiff)
+			}
+		})
+	}
+
+	t.Run("untracked-oversized-routes-to-protected-tier", func(t *testing.T) {
+		repo := newInit(t)
+		writeF(t, repo, "big.txt", strings.Repeat("x", 2048)+"\n")
+		ordMax := int64(1024)
+		cfg := &config.Config{
+			Reviewers: map[string]config.ReviewerConfig{
+				"ord": {Kind: "direct", Model: "m0"},
+				"s1":  {Kind: "direct", Model: "m1"},
+				"s2":  {Kind: "direct", Model: "m2"},
+			},
+			Routing: config.RoutingConfig{
+				TierOrdinaryChain:        []string{"ord"},
+				TierProtectedStage1Chain: []string{"s1"},
+				TierProtectedStage2Chain: []string{"s2"},
+			},
+			Policy: config.PolicyConfig{OrdinaryMaxDiffBytes: &ordMax},
+		}
+		ord, s1, s2 := &captureReviewer{res: approveVerdictResult()}, &captureReviewer{res: approveVerdictResult()}, &captureReviewer{res: approveVerdictResult()}
+		router, err := routing.NewRouter(cfg, func(name string) (reviewer.Reviewer, error) {
+			switch name {
+			case "ord":
+				return ord, nil
+			case "s1":
+				return s1, nil
+			default:
+				return s2, nil
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, Router: router})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Tier != string(routing.TierProtected) || res.TierReason != "oversized_diff" || ord.calls != 0 || s1.calls != 1 || s2.calls != 1 {
+			t.Fatalf("oversized untracked routing: tier=%q reason=%q ord=%d s1=%d s2=%d", res.Tier, res.TierReason, ord.calls, s1.calls, s2.calls)
+		}
+		if res.Report.DiffBytes <= ordMax {
+			t.Fatalf("expected Report.DiffBytes > %d, got %d", ordMax, res.Report.DiffBytes)
 		}
 	})
 }

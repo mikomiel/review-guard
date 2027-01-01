@@ -176,16 +176,19 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 		return res, err
 	}
 	defer func() { _ = os.RemoveAll(snapDir) }()
-	if err := stageSnapshot(ctx, rep.RepoRoot, filepath.Join(snapDir, "repository"), opts.MaxSnapshotFiles, opts.MaxSnapshotBytes); err != nil {
+	stagedModes, err := stageSnapshot(ctx, rep.RepoRoot, filepath.Join(snapDir, "repository"), opts.MaxSnapshotFiles, opts.MaxSnapshotBytes)
+	if err != nil {
 		return res, err
 	}
 	maxDiff := opts.MaxDiffBytes
 	if maxDiff <= 0 {
 		maxDiff = DefaultMaxDiffBytes
 	}
-	if err := writeCandidateDiff(snapDir, rep.DiffText, rep.UntrackedPaths, maxDiff); err != nil {
+	candidateDiffBytes, err := writeCandidateDiff(snapDir, rep.DiffText, rep.UntrackedPaths, stagedModes, maxDiff)
+	if err != nil {
 		return res, err
 	}
+	rep.DiffBytes = candidateDiffBytes
 
 	allPaths := slices.Concat(rep.ChangedPaths, rep.UntrackedPaths)
 	slices.Sort(allPaths)
@@ -207,7 +210,7 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 
 	if opts.Router != nil {
 		rr, err := opts.Router.Run(ctx, routing.RunRequest{
-			SnapshotDir: snapDir, UserPrompt: userPrompt, ChangedPaths: allPaths, DiffBytes: rep.DiffBytes,
+			SnapshotDir: snapDir, UserPrompt: userPrompt, ChangedPaths: allPaths, DiffBytes: candidateDiffBytes,
 			IsFork: false, OverrideReviewer: opts.Reviewer, MaxTurns: opts.MaxTurns, Effort: opts.Effort, MaxTokens: opts.MaxTokens,
 		})
 		if rr != nil {
@@ -241,45 +244,47 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 	return res, nil
 }
 
-func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, maxDiffBytes int64) error {
+func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, stagedModes map[string]fs.FileMode, maxDiffBytes int64) (int64, error) {
 	if maxDiffBytes <= 0 {
 		maxDiffBytes = DefaultMaxDiffBytes
 	}
 	var buf bytes.Buffer
 	buf.WriteString(diffText)
 	if int64(buf.Len()) > maxDiffBytes {
-		return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+		return 0, contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
 	}
 	if len(untrackedPaths) > 0 {
 		repoRoot, err := os.OpenRoot(filepath.Join(snapDir, "repository"))
 		if err != nil {
-			return err
+			return 0, err
 		}
 		defer func() { _ = repoRoot.Close() }()
 		for _, rel := range untrackedPaths {
-			if !validSnapshotRelPath(rel) {
-				continue
+			mode, ok := stagedModes[rel]
+			if !ok {
+				return 0, contract.NewRefusal(contract.RefusalArgumentInvalid, "untracked path cannot be staged for review: "+rel)
 			}
 			uf, err := repoRoot.Open(filepath.FromSlash(rel))
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
 			if err != nil {
-				return err
+				return 0, err
 			}
 			rem := maxDiffBytes - int64(buf.Len())
 			data, rerr := io.ReadAll(io.LimitReader(uf, rem+1))
 			_ = uf.Close()
 			if rerr != nil {
-				return rerr
+				return 0, rerr
 			}
 			if int64(len(data)) > rem {
-				return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+				return 0, contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
 			}
 			if buf.Len() > 0 && buf.Bytes()[buf.Len()-1] != '\n' {
 				buf.WriteByte('\n')
 			}
-			fmt.Fprintf(&buf, "diff --git a/%s b/%s\nnew file mode 100644\n", rel, rel)
+			fileMode := "100644"
+			if mode&0o111 != 0 {
+				fileMode = "100755"
+			}
+			fmt.Fprintf(&buf, "diff --git a/%s b/%s\nnew file mode %s\n", rel, rel, fileMode)
 			switch {
 			case bytes.IndexByte(data, 0) >= 0:
 				fmt.Fprintf(&buf, "Binary files /dev/null and b/%s differ\n", rel)
@@ -296,26 +301,26 @@ func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, maxDi
 				}
 			}
 			if int64(buf.Len()) > maxDiffBytes {
-				return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+				return 0, contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
 			}
 		}
 	}
 	root, err := os.OpenRoot(snapDir)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = root.Close() }()
 	f, err := root.OpenFile("candidate.diff", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_, werr := f.Write(buf.Bytes())
 	if cerr := f.Close(); werr != nil {
-		return werr
+		return 0, werr
 	} else if cerr != nil {
-		return cerr
+		return 0, cerr
 	}
-	return nil
+	return int64(buf.Len()), nil
 }
 
 func validRepoSlug(repo string) bool {
@@ -335,7 +340,7 @@ func validSnapshotRelPath(rel string) bool {
 	return true
 }
 
-func stageSnapshot(ctx context.Context, repoRoot, dstDir string, maxFiles int, maxBytes int64) error {
+func stageSnapshot(ctx context.Context, repoRoot, dstDir string, maxFiles int, maxBytes int64) (map[string]fs.FileMode, error) {
 	if maxFiles <= 0 {
 		maxFiles = DefaultMaxSnapshotFiles
 	}
@@ -343,49 +348,51 @@ func stageSnapshot(ctx context.Context, repoRoot, dstDir string, maxFiles int, m
 		maxBytes = DefaultMaxSnapshotBytes
 	}
 	if err := os.Mkdir(dstDir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	safeArgs, err := neutralizeGitArgs(ctx, repoRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	listRaw, err := runROGit(ctx, repoRoot, maxListFilesBytes, append(slices.Clone(safeArgs), "ls-files", "-z", "--cached", "--others", "--exclude-standard")...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	srcRoot, err := os.OpenRoot(repoRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = srcRoot.Close() }()
 	dstRoot, err := os.OpenRoot(dstDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = dstRoot.Close() }()
 
+	stagedModes := make(map[string]fs.FileMode)
 	var files int
 	var totalBytes int64
 	for _, rel := range splitSortedNUL(listRaw) {
 		if err := ctx.Err(); err != nil {
-			return contract.WrapRefusal(contract.RefusalCancelled, "snapshot staging cancelled", err)
+			return nil, contract.WrapRefusal(contract.RefusalCancelled, "snapshot staging cancelled", err)
 		}
 		if !validSnapshotRelPath(rel) {
-			return contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("unsafe path in worktree listing: %q", rel))
+			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, fmt.Sprintf("unsafe path in worktree listing: %q", rel))
 		}
-		n, copied, err := copySnapshotFile(srcRoot, dstRoot, rel, maxBytes-totalBytes, files >= maxFiles)
+		n, mode, copied, err := copySnapshotFile(srcRoot, dstRoot, rel, maxBytes-totalBytes, files >= maxFiles)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if copied {
 			files++
 			totalBytes += n
+			stagedModes[rel] = mode
 		}
 	}
-	return nil
+	return stagedModes, nil
 }
 
-func copySnapshotFile(srcRoot, dstRoot *os.Root, rel string, remaining int64, fileLimitHit bool) (int64, bool, error) {
+func copySnapshotFile(srcRoot, dstRoot *os.Root, rel string, remaining int64, fileLimitHit bool) (int64, fs.FileMode, bool, error) {
 	fsPath := filepath.FromSlash(rel)
 	if dir := filepath.Dir(fsPath); dir != "." && dir != "" {
 		cur := ""
@@ -400,63 +407,63 @@ func copySnapshotFile(srcRoot, dstRoot *os.Root, rel string, remaining int64, fi
 			}
 			pinfo, err := srcRoot.Lstat(cur)
 			if errors.Is(err, fs.ErrNotExist) || (err == nil && (pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir())) {
-				return 0, false, nil
+				return 0, 0, false, nil
 			}
 			if err != nil {
-				return 0, false, err
+				return 0, 0, false, err
 			}
 		}
 	}
 	info, err := srcRoot.Lstat(fsPath)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	src, err := srcRoot.Open(fsPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	defer func() { _ = src.Close() }()
 	finfo, err := src.Stat()
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if !finfo.Mode().IsRegular() {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	if err := rejectMultipleHardLinks(src, finfo, rel); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if fileLimitHit {
-		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum file count")
+		return 0, 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum file count")
 	}
 	if finfo.Size() > remaining {
-		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
+		return 0, 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
 	}
 	if err := mkdirAllRoot(dstRoot, filepath.Dir(fsPath)); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	dst, err := dstRoot.OpenFile(fsPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	n, copyErr := io.Copy(dst, io.LimitReader(src, remaining+1))
 	closeErr := dst.Close()
 	if copyErr != nil {
-		return 0, false, copyErr
+		return 0, 0, false, copyErr
 	}
 	if n > remaining {
-		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
+		return 0, 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum byte size")
 	}
 	if closeErr != nil {
-		return 0, false, closeErr
+		return 0, 0, false, closeErr
 	}
-	return n, true, nil
+	return n, finfo.Mode(), true, nil
 }
 
 func mkdirAllRoot(root *os.Root, dir string) error {
