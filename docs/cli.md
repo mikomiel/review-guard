@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll` and `serve` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. External classifiers and local `pre-review` (M4.3) are **planned**.
+- Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll`, `serve`, and `pre-review` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. External classifiers are **planned**.
 
 ## Global Options and Commands
 
@@ -17,6 +17,7 @@ Commands:
   init-app       Generate a least-privilege GitHub App Manifest
   mcp            Run the stdio MCP server
   poll           Poll GitHub pull requests for review labels and clean refreshes
+  pre-review     Review a local Git worktree without contacting a forge
   review         Run an exact-head pull request review
   serve          Run the HTTP webhook server for GitHub pull request events
   verify         Verify forge identity, pull request SHAs, and compare diff
@@ -148,6 +149,26 @@ Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request 
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
 Emits a `review-guard.v1` `ReviewResult` JSON object on `stdout` on both success and refusal.
+
+### `pre-review`
+
+Inspects and reviews a local Git worktree without contacting any forge or mutating the worktree. Requires `[pre_review] allowed_roots` in the configuration; paths outside `allowed_roots` fail closed. Local pre-review never skips pull-request review stages.
+
+```text
+Usage: review-guard pre-review --config PATH [--dir PATH] [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | required | Path to the TOML configuration file (must configure `[pre_review] allowed_roots`). |
+| `--dir PATH` | `.` | Local Git worktree path inside configured `pre_review.allowed_roots` (optional; defaults to current directory). |
+| `--base-ref REF` | `""` | Optional base branch or commit ref for the diff. |
+| `--repository OWNER/NAME` | `""` | Optional repository label in `OWNER/NAME` form. |
+| `--reviewer NAME` | `""` | Optional configured reviewer name from `cfg.Reviewers`. |
+| `--focus TEXT` | `""` | Optional narrow review focus note. |
+| `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
+
+Emits deterministic JSON on `stdout` and diagnostics on `stderr`, exiting `0` on success, `2` on refusal or argument validation errors, and `1` on unexpected errors. All non-empty configured `api_key_env` values are redacted verbatim from CLI and MCP outputs, so use a distinct placeholder (such as `no-key-local`) rather than a single letter for unauthenticated local servers.
 
 ### `review`
 

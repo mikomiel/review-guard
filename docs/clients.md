@@ -89,7 +89,7 @@ Merge [`examples/mcp/opencode.json`](../examples/mcp/opencode.json) into
 | `verify_pr` | Yes | Verifies App identity, `IDENTITY_IS_AUTHOR`, optional SHAs, and compare diff. |
 | `review_status` | Yes | Summarizes base/head SHAs, own reviews/markers, open change requests, and external vetoes. |
 | `review_pr` | When `post = "none"` | Runs exact-head review; `post` defaults to `"none"`, accepts `"comment"` or `"review"`. |
-| `pre_review` | Yes (stub) | Reserved for local worktree pre-review (**planned in M4.3**); returns an explicit unimplemented refusal. |
+| `pre_review` | Yes (no forge) | Inspects and reviews a local Git worktree inside configured `pre_review.allowed_roots`; never contacts a forge and never skips PR review stages. |
 
 ## Agent skill, prompts, and outcome metadata
 
