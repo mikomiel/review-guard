@@ -37,6 +37,7 @@ type PolledPullRequest struct {
 	HeadRepo         string
 	IsFork           bool
 	Labels           []string
+	LabelActors      map[string]string
 	HasTargetLabel   bool
 	LabelActor       string
 	LabeledAt        string
@@ -45,6 +46,26 @@ type PolledPullRequest struct {
 	OwnReviewNodeID  string
 	OwnReviewBody    string
 	OwnReviewAt      string
+}
+
+// PullRequestWatchState holds open/closed state, author, present labels, and
+// unambiguous per-label actor provenance for mid-run polling cancellation.
+type PullRequestWatchState struct {
+	State       string
+	Author      string
+	Labels      []string
+	LabelActors map[string]string
+}
+
+type labeledTimelineNode struct {
+	TypeName  string `json:"__typename"`
+	CreatedAt string `json:"createdAt"`
+	Actor     *struct {
+		Login string `json:"login"`
+	} `json:"actor"`
+	Label *struct {
+		Name string `json:"name"`
+	} `json:"label"`
 }
 
 type pollRepositoryNode struct {
@@ -84,16 +105,7 @@ type pollRepositoryNode struct {
 					HasNextPage     bool `json:"hasNextPage"`
 					HasPreviousPage bool `json:"hasPreviousPage"`
 				} `json:"pageInfo"`
-				Nodes []struct {
-					TypeName  string `json:"__typename"`
-					CreatedAt string `json:"createdAt"`
-					Actor     *struct {
-						Login string `json:"login"`
-					} `json:"actor"`
-					Label *struct {
-						Name string `json:"name"`
-					} `json:"label"`
-				} `json:"nodes"`
+				Nodes []labeledTimelineNode `json:"nodes"`
 			} `json:"timelineItems"`
 			Reviews struct {
 				PageInfo struct {
@@ -318,40 +330,10 @@ func (c *Client) ListPolledPullRequests(ctx context.Context, repos []string, tar
 				}
 			}
 
-			// Find latest LABELED_EVENT matching targetLabel; fail closed (empty actor)
-			// if any matching event has an unparseable timestamp or if multiple matching
-			// events tie at the latest timestamp.
-			var bestTime time.Time
-			hasBest := false
-			tieAtBest := false
-			invalidTimeline := false
-			for _, ev := range pr.TimelineItems.Nodes {
-				if ev.TypeName != "LabeledEvent" || ev.Label == nil || ev.Label.Name != targetLabel {
-					continue
-				}
-				ts, parseErr := time.Parse(time.RFC3339Nano, ev.CreatedAt)
-				if parseErr != nil {
-					invalidTimeline = true
-					continue
-				}
-				actor := ""
-				if ev.Actor != nil {
-					actor = ev.Actor.Login
-				}
-				if !hasBest || ts.Compare(bestTime) > 0 {
-					bestTime = ts
-					hasBest = true
-					tieAtBest = false
-					item.LabelActor = actor
-					item.LabeledAt = ev.CreatedAt
-				} else if ts.Compare(bestTime) == 0 {
-					tieAtBest = true
-				}
-			}
-			if invalidTimeline || tieAtBest {
-				item.LabelActor = ""
-				item.LabeledAt = ""
-			}
+			var labeledAt map[string]string
+			item.LabelActors, labeledAt = resolveLabelActors(item.Labels, pr.TimelineItems.Nodes)
+			item.LabelActor = item.LabelActors[targetLabel]
+			item.LabeledAt = labeledAt[targetLabel]
 
 			// Select the latest decisive review authored by this reviewer identity.
 			for _, rev := range pr.Reviews.Nodes {
@@ -375,6 +357,178 @@ func (c *Client) ListPolledPullRequests(ctx context.Context, repos []string, tar
 		}
 	}
 	return results, nil
+}
+
+func resolveLabelActors(labels []string, events []labeledTimelineNode) (map[string]string, map[string]string) {
+	present := make(map[string]bool, len(labels))
+	for _, lbl := range labels {
+		present[lbl] = true
+	}
+	type best struct {
+		ts      time.Time
+		has     bool
+		tie     bool
+		invalid bool
+		actor   string
+		at      string
+	}
+	state := make(map[string]*best, len(present))
+	for _, ev := range events {
+		if ev.TypeName != "LabeledEvent" || ev.Label == nil || !present[ev.Label.Name] {
+			continue
+		}
+		name := ev.Label.Name
+		b := state[name]
+		if b == nil {
+			b = &best{}
+			state[name] = b
+		}
+		ts, err := time.Parse(time.RFC3339Nano, ev.CreatedAt)
+		if err != nil {
+			b.invalid = true
+			continue
+		}
+		actor := ""
+		if ev.Actor != nil {
+			actor = ev.Actor.Login
+		}
+		if !b.has || ts.Compare(b.ts) > 0 {
+			b.ts, b.has, b.tie, b.actor, b.at = ts, true, false, actor, ev.CreatedAt
+		} else if ts.Compare(b.ts) == 0 {
+			b.tie = true
+		}
+	}
+	actors := make(map[string]string, len(state))
+	labeledAt := make(map[string]string, len(state))
+	for name, b := range state {
+		if b.has && !b.invalid && !b.tie {
+			actors[name] = b.actor
+			labeledAt[name] = b.at
+		}
+	}
+	return actors, labeledAt
+}
+
+// GetPullRequestWatchState fetches live PR state, author, labels, and per-label
+// actor provenance in a single GraphQL query, failing closed on pagination truncation.
+func (c *Client) GetPullRequestWatchState(ctx context.Context, repo string, number int) (*PullRequestWatchState, error) {
+	owner, name, err := validateRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "pull request number must be positive")
+	}
+	token, err := c.InstallationToken(ctx, ReviewTokenPermissions())
+	if err != nil {
+		return nil, err
+	}
+	const query = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state
+      author { login }
+      labels(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { name }
+      }
+      timelineItems(itemTypes: [LABELED_EVENT], last: 100) {
+        pageInfo { hasNextPage hasPreviousPage }
+        nodes {
+          __typename
+          ... on LabeledEvent {
+            createdAt
+            actor { login }
+            label { name }
+          }
+        }
+      }
+    }
+  }
+}`
+	payload, err := contract.MarshalDeterministicJSON(struct {
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
+	}{
+		Query:     query,
+		Variables: map[string]any{"owner": owner, "name": name, "number": number},
+	})
+	if err != nil {
+		return nil, contract.WrapRefusal(contract.RefusalForgeError, "encode GraphQL watch query", err)
+	}
+	req, err := c.newRequest(ctx, http.MethodPost, c.graphQLURL(), bytes.NewReader(payload), token, "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	raw, status, headers, err := c.doAPI(ctx, req, defaultMaxAPIBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, c.classifyHTTPError(status, headers, raw, contract.RefusalForgeError, contract.RefusalForgeError, "GraphQL watch query")
+	}
+	var resp struct {
+		Errors []struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"errors"`
+		Data struct {
+			Repository *struct {
+				PullRequest *struct {
+					State  string `json:"state"`
+					Author *struct {
+						Login string `json:"login"`
+					} `json:"author"`
+					Labels struct {
+						PageInfo struct {
+							HasNextPage bool `json:"hasNextPage"`
+						} `json:"pageInfo"`
+						Nodes []struct {
+							Name string `json:"name"`
+						} `json:"nodes"`
+					} `json:"labels"`
+					TimelineItems struct {
+						PageInfo struct {
+							HasNextPage     bool `json:"hasNextPage"`
+							HasPreviousPage bool `json:"hasPreviousPage"`
+						} `json:"pageInfo"`
+						Nodes []labeledTimelineNode `json:"nodes"`
+					} `json:"timelineItems"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, contract.NewRefusal(contract.RefusalForgeInvalidJSON, "invalid JSON in GraphQL watch response")
+	}
+	if len(resp.Errors) > 0 {
+		for _, gerr := range resp.Errors {
+			if strings.EqualFold(gerr.Type, "RATE_LIMITED") || containsRateLimitText(gerr.Message) {
+				return nil, contract.NewRefusal(contract.RefusalForgeRateLimited, c.redactor.sanitize(gerr.Message))
+			}
+		}
+		return nil, contract.NewRefusal(contract.RefusalForgeError, "GraphQL error: "+c.redactor.sanitize(resp.Errors[0].Message))
+	}
+	if resp.Data.Repository == nil || resp.Data.Repository.PullRequest == nil {
+		return nil, contract.NewRefusal(contract.RefusalForgeError, fmt.Sprintf("GraphQL watch response missing %s#%d", repo, number))
+	}
+	pr := resp.Data.Repository.PullRequest
+	if pr.Labels.PageInfo.HasNextPage {
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("labels for %s#%d exceeded page limit", repo, number))
+	}
+	if pr.TimelineItems.PageInfo.HasNextPage || pr.TimelineItems.PageInfo.HasPreviousPage {
+		return nil, contract.NewRefusal(contract.RefusalHistoryUnreadable, fmt.Sprintf("label timeline events for %s#%d exceeded page limit", repo, number))
+	}
+	out := &PullRequestWatchState{State: pr.State}
+	if pr.Author != nil {
+		out.Author = pr.Author.Login
+	}
+	for _, lbl := range pr.Labels.Nodes {
+		out.Labels = append(out.Labels, lbl.Name)
+	}
+	out.LabelActors, _ = resolveLabelActors(out.Labels, pr.TimelineItems.Nodes)
+	return out, nil
 }
 
 // GetPullRequestState returns the current state ("open", "closed", etc.) of a
