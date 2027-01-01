@@ -20,6 +20,7 @@ Defaults and bounds enforced by `internal/config`:
 | --- | --- | --- |
 | `repositories` | required | Allowlist of `OWNER/NAME` repos (max `25`). Empty fails closed in `serve` and `poll`. |
 | `label` | `""` | Label triggering reviews on `pull_request` `labeled` events and polling. |
+| `skip_labels` | `[]` | Hold labels enforced in `poll` and `serve` only when live provenance shows an authorized non-author actor from `allowed_requesters` applied the label. In `serve`, matching deliveries cancel in-flight jobs and lookup errors fail closed with HTTP `503`. |
 | `allowed_requesters` | `[]` | Required actor allowlist for LLM-triggered reviews (`labeled`, `issue_comment`, and labeled `synchronize`/`reopened`/`ready_for_review` when `auto_refresh_approved = false`). Empty or unauthorized actors fail closed (`403` on webhooks, `refused` in poller). |
 | `allow_drafts` | `false` | Skip draft PRs unless `true`. |
 | `auto_refresh_approved` | `false` | When `true`, `synchronize`/`reopened`/`ready_for_review` webhooks (including unlabeled PRs or unauthorized senders) and unlabeled polled PRs attempt zero-LLM clean-refresh verification without invoking a reviewer; posting still requires a standing approval, zero external vetoes, and verified Git DAG/diff-tree proof. |
@@ -116,6 +117,8 @@ gh attestation verify oci://ghcr.io/mikomiel/review-guard:X.Y.Z \
   commit SHAs or refs.
 - **Per-PR serialization:** `synchronize` cancels stale queued/active jobs for
   older heads; `closed` cancels in-flight work even when worker slots are full;
-  duplicate deliveries are rejected via the bounded FIFO cache.
+  authorized non-author `skip_labels` cancel in-flight jobs (failing closed with
+  `503` if live label provenance cannot be fetched); duplicate deliveries are
+  rejected via the bounded FIFO cache.
 - **Content-free logs:** `stderr` emits structured JSON events without secrets,
   signatures, diffs, PR titles/bodies, or comment text.
