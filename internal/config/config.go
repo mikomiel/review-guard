@@ -89,6 +89,7 @@ type Config struct {
 	StopRule   StopRuleConfig            `toml:"stop_rule"`
 	State      StateConfig               `toml:"state"`
 	Triggers   TriggersConfig            `toml:"triggers"`
+	PreReview  PreReviewConfig           `toml:"pre_review"`
 }
 
 // ForgeConfig groups supported forge adapter configurations.
@@ -332,6 +333,52 @@ type StateConfig struct {
 	Dir string `toml:"dir"`
 }
 
+const maxSecretScanTimeoutSeconds = 300
+
+// PreReviewConfig configures local worktree pre-review execution.
+type PreReviewConfig struct {
+	SecretScanCmd            []string `toml:"secret_scan_cmd"`
+	SecretScanTimeoutSeconds *int     `toml:"secret_scan_timeout_seconds"`
+	AllowedRoots             []string `toml:"allowed_roots"`
+}
+
+func (p *PreReviewConfig) validate() error {
+	if p.SecretScanCmd != nil {
+		if len(p.SecretScanCmd) == 0 || strings.TrimSpace(p.SecretScanCmd[0]) == "" {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, "pre_review.secret_scan_cmd must be non-empty with non-empty argv[0]")
+		}
+		if err := validateBinaryPath(p.SecretScanCmd[0], "pre_review.secret_scan_cmd[0]"); err != nil {
+			return err
+		}
+		for i, arg := range p.SecretScanCmd {
+			if strings.ContainsRune(arg, 0) {
+				return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("pre_review.secret_scan_cmd[%d] contains NUL byte", i))
+			}
+		}
+	}
+	if err := requirePositiveIntIfSet(p.SecretScanTimeoutSeconds, "pre_review.secret_scan_timeout_seconds"); err != nil {
+		return err
+	}
+	if p.SecretScanTimeoutSeconds != nil && *p.SecretScanTimeoutSeconds > maxSecretScanTimeoutSeconds {
+		return contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("pre_review.secret_scan_timeout_seconds must not exceed %d", maxSecretScanTimeoutSeconds))
+	}
+	seen := make(map[string]bool, len(p.AllowedRoots))
+	for i, root := range p.AllowedRoots {
+		field := fmt.Sprintf("pre_review.allowed_roots[%d]", i)
+		if root == "" || strings.TrimSpace(root) != root || strings.ContainsRune(root, 0) {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, field+" must be non-empty without surrounding whitespace or NUL bytes")
+		}
+		if !filepath.IsAbs(root) || hasParentTraversal(root) || filepath.Clean(root) != root {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, field+" must be a clean absolute path without '..'")
+		}
+		if seen[root] {
+			return contract.NewRefusal(contract.RefusalConfigInvalid, field+" duplicates an earlier allowed root")
+		}
+		seen[root] = true
+	}
+	return nil
+}
+
 // TriggersConfig configures webhook secret references and polling triggers.
 type TriggersConfig struct {
 	WebhookSecretEnv    string   `toml:"webhook_secret_env"`
@@ -553,7 +600,10 @@ func (c *Config) validate() error {
 	} else if c.StopRule.Enabled {
 		return contract.NewRefusal(contract.RefusalConfigInvalid, "stop_rule needs state.dir when enabled")
 	}
-	return c.Triggers.validate()
+	if err := c.Triggers.validate(); err != nil {
+		return err
+	}
+	return c.PreReview.validate()
 }
 
 func (g *GitHubConfig) validate() error {

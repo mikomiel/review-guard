@@ -73,6 +73,7 @@ const (
 	RefusalVerdictIncomplete      RefusalCode = "VERDICT_INCOMPLETE"
 	RefusalVerdictInconsistent    RefusalCode = "VERDICT_INCONSISTENT"
 	RefusalVerdictInvalid         RefusalCode = "VERDICT_INVALID"
+	RefusalSecretScanFailed       RefusalCode = "SECRET_SCAN_FAILED"
 	RefusalCancelled              RefusalCode = "CANCELLED"
 )
 
@@ -128,6 +129,7 @@ func IsValidRefusalCode(code RefusalCode) bool {
 		RefusalVerdictIncomplete,
 		RefusalVerdictInconsistent,
 		RefusalVerdictInvalid,
+		RefusalSecretScanFailed,
 		RefusalCancelled:
 		return true
 	default:
