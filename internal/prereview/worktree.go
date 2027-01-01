@@ -215,7 +215,7 @@ func InspectWorktree(ctx context.Context, opts InspectOptions) (*WorktreeReport,
 	var outs [3][]byte
 	for _, extra := range targets {
 		lims := [3]int64{maxDiff - int64(len(outs[0])), maxMetaBytes, maxMetaBytes}
-		for i, flag := range [][]string{nil, {"--stat"}, {"--name-only", "-z"}} {
+		for i, flag := range [][]string{nil, {"--stat"}, {"--no-renames", "--name-only", "-z"}} {
 			args := append(slices.Clone(safeArgs), append(append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, flag...), extra...)...)
 			b, err := runROGit(ctx, rep.RepoRoot, lims[i], args...)
 			if err != nil {
