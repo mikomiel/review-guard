@@ -249,8 +249,16 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 	// Recover an earlier run of this exact review, and keep its receipt locked
 	// until this run ends.
+	var diffRes *forge.CompareResult
+	var forceProtected, tierClassified bool
+	var forceProtectedReason string
 	var attempt *receipt.Attempt
 	var receiptID receipt.Identity
+	defer func() {
+		if attempt != nil {
+			attempt.Close()
+		}
+	}()
 	if e.writesReceipt(req, pr) {
 		// First, so that no decision of this run uses a state that is too old.
 		t = time.Now()
@@ -259,9 +267,8 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 		t = time.Now()
 		resume := false
-		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
+		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, false); err == nil {
 			if attempt, err = e.openReceipt(receiptID); err == nil {
-				defer attempt.Close()
 				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
 				if err == nil && result.Posted == nil {
 					err = e.probeStreak(req, receiptID)
@@ -272,6 +279,66 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		tel.step("receipt", status, time.Since(t), code)
 		if err != nil {
 			return fail(err)
+		}
+		if resume && result.Posted == nil && result.Tier != string(routing.TierProtected) &&
+			e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" &&
+			e.classifier.TierReceiptFingerprint() != "" {
+			t = time.Now()
+			diffRes, err = e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
+			status, code = stepStatus(err)
+			tel.step("compare_diff", status, time.Since(t), code)
+			if err != nil {
+				return fail(err)
+			}
+			decision := routing.Classify(diffRes.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
+			t = time.Now()
+			tierRes := e.classifier.ClassifyTier(ctx, classifier.TierInput{
+				Repository:   req.Repository,
+				PullRequest:  req.PullRequest,
+				IsFork:       pr.IsFork,
+				DiffBytes:    diffRes.DiffBytes,
+				CountedFiles: len(diffRes.ChangedPaths),
+				Commits:      diffRes.TotalCommits,
+				ChangedPaths: diffRes.ChangedPaths,
+				DiffText:     string(diffRes.Diff),
+			}, string(decision.Tier))
+			if tierRes.Telemetry.Mode != "off" {
+				tel.stepAttrs("classify_tier", classifyStepStatus(tierRes.Telemetry.Decision), time.Since(t), "", tierRes.Telemetry.LogAttrs()...)
+			}
+			tierClassified = true
+			if tierRes.Escalate && decision.Tier != routing.TierProtected {
+				forceProtected = true
+				forceProtectedReason = "classifier_escalated"
+				attempt.Close()
+				attempt = nil
+				*result = contract.ReviewResult{
+					Schema:           contract.SchemaVersion,
+					Repository:       req.Repository,
+					PullRequest:      req.PullRequest,
+					Base:             pr.BaseSHA,
+					Head:             pr.HeadSHA,
+					Author:           pr.Author,
+					ReviewerIdentity: identity,
+					DiffSHA256:       diffRes.DiffSHA256,
+					DiffBytes:        diffRes.DiffBytes,
+					ChangedPaths:     diffRes.ChangedPaths,
+				}
+				t = time.Now()
+				resume = false
+				if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, true); err == nil {
+					if attempt, err = e.openReceipt(receiptID); err == nil {
+						resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
+						if err == nil && result.Posted == nil {
+							err = e.probeStreak(req, receiptID)
+						}
+					}
+				}
+				status, code = stepStatus(err)
+				tel.step("receipt", status, time.Since(t), code)
+				if err != nil {
+					return fail(err)
+				}
+			}
 		}
 		if resume {
 			tel.step("run_reviewer", "skipped", 0, "")
@@ -285,12 +352,14 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	}
 
 	// Step 5: compare_diff.
-	t = time.Now()
-	diffRes, err := e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
-	status, code = stepStatus(err)
-	tel.step("compare_diff", status, time.Since(t), code)
-	if err != nil {
-		return fail(err)
+	if diffRes == nil {
+		t = time.Now()
+		diffRes, err = e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
+		status, code = stepStatus(err)
+		tel.step("compare_diff", status, time.Since(t), code)
+		if err != nil {
+			return fail(err)
+		}
 	}
 	result.DiffSHA256 = diffRes.DiffSHA256
 	result.DiffBytes = diffRes.DiffBytes
@@ -394,12 +463,15 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	result.ChangedPaths = snap.ChangedPaths
 
 	// Step 9: build_prompt, run_reviewer, validate_verdict.
-	var promptTier, forceProtectedReason string
-	var forceProtected bool
+	var promptTier string
 	if e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
 		decision := routing.Classify(snap.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
 		promptTier = string(decision.Tier)
-		if e.classifier != nil {
+		if tierClassified {
+			if forceProtected {
+				promptTier = string(routing.TierProtected)
+			}
+		} else if e.classifier != nil {
 			t = time.Now()
 			tierRes := e.classifier.ClassifyTier(ctx, classifier.TierInput{
 				Repository:   req.Repository,
