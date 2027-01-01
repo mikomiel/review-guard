@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,16 +34,18 @@ type Factory func(name string) (reviewer.Reviewer, error)
 
 // RunRequest describes one routed review invocation.
 type RunRequest struct {
-	SnapshotDir      string
-	UserPrompt       string
-	SystemPrompt     string
-	ChangedPaths     []string
-	DiffBytes        int64
-	IsFork           bool
-	OverrideReviewer string
-	MaxTurns         int
-	Effort           string
-	MaxTokens        int
+	SnapshotDir          string
+	UserPrompt           string
+	SystemPrompt         string
+	ChangedPaths         []string
+	DiffBytes            int64
+	IsFork               bool
+	OverrideReviewer     string
+	ForceProtected       bool
+	ForceProtectedReason string
+	MaxTurns             int
+	Effort               string
+	MaxTokens            int
 }
 
 // RunResult summarizes the routed review outcome, fallback history, and stage metadata.
@@ -51,6 +54,7 @@ type RunResult struct {
 	RawOutput        string
 	Usage            contract.Usage
 	FilesRead        []contract.FileRead
+	DiffRead         bool // reviewer.Result.DiffRead of the run that gave Verdict
 	Tier             Tier
 	TierReason       string
 	Stage            string
@@ -119,8 +123,9 @@ func (r *Router) Fingerprint() (string, error) {
 
 // ValidateForkRoute verifies before clean-refresh or model execution that a
 // fork pull request has at least one allowed reviewer in its effective route
-// (and in protected stage 2 when configured).
-func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string) error {
+// (and in protected stage 2 when configured). When forceProtected is true,
+// validation checks the protected tier chains regardless of deterministic tier.
+func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string, forceProtected bool) error {
 	if !isFork {
 		return nil
 	}
@@ -129,6 +134,9 @@ func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFor
 		return err
 	}
 	decision := Classify(changedPaths, diffBytes, r.cfg.Policy)
+	if forceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+	}
 	var rawChain []string
 	switch decision.Tier {
 	case TierDocs:
@@ -298,6 +306,10 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	decision := Classify(req.ChangedPaths, req.DiffBytes, r.cfg.Policy)
+	if req.ForceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+		decision.Reason = cmp.Or(strings.TrimSpace(req.ForceProtectedReason), "classifier_escalated")
+	}
 	out.Tier = decision.Tier
 	out.TierReason = decision.Reason
 
@@ -416,6 +428,7 @@ type chainResult struct {
 	rawOutput       string
 	usage           contract.Usage
 	filesRead       []contract.FileRead
+	diffRead        bool
 	reviewerUsed    string
 	model           string
 	primaryReviewer string
@@ -430,7 +443,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 
 	for i, name := range chain {
 		// Only the usage of an earlier incomplete answer is kept.
-		cr.verdict, cr.rawOutput, cr.filesRead, cr.reviewerUsed, cr.model = nil, "", nil, "", ""
+		cr.verdict, cr.rawOutput, cr.filesRead, cr.diffRead, cr.reviewerUsed, cr.model = nil, "", nil, false, "", ""
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < r.fallbackMargin {
 			return cr, contract.NewRefusal(contract.RefusalReviewerTimeout, fmt.Sprintf("insufficient budget remaining for fallback reviewer %q", name))
@@ -475,6 +488,7 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 			cr.model = res.Model
 			cr.rawOutput = res.RawOutput
 			cr.filesRead = slices.Clone(res.FilesRead)
+			cr.diffRead = res.DiffRead
 			cr.verdict = parsed
 			if err == nil {
 				return cr, nil
@@ -543,6 +557,7 @@ func applyChainMeta(out *RunResult, cr chainResult) {
 	out.RawOutput = cr.rawOutput
 	out.Usage = cr.usage
 	out.FilesRead = cr.filesRead
+	out.DiffRead = cr.diffRead
 	out.ReviewerUsed = cr.reviewerUsed
 	out.ReviewerModel = cr.model
 	out.PrimaryReviewer = cr.primaryReviewer
@@ -555,6 +570,7 @@ func mergeStage2Meta(out *RunResult, s1Usage contract.Usage, s2 chainResult) {
 	out.Verdict = s2.verdict
 	out.RawOutput = s2.rawOutput
 	out.FilesRead = s2.filesRead
+	out.DiffRead = s2.diffRead
 	out.ReviewerUsed = s2.reviewerUsed
 	out.ReviewerModel = s2.model
 	out.Usage = addUsage(s1Usage, s2.usage)

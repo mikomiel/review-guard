@@ -3,7 +3,7 @@
 `review-guard` is a single Apache-2.0 Go 1.27.5 binary for confined, exact-head
 code review evidence. It produces structured review verdicts and framed GitHub
 reviews without merge authority, completing the AI SDLC triad alongside
-`mikomiel/pr-guard` and `mikomiel/merge-guard`.
+`mikomiel/pr-guard` and `mikomiel/exactmerge`.
 
 > **Status:** GitHub CLI (`init-app`, `config init`, `doctor`, `verify`,
 > `review`), `direct` and CLI reviewer adapters, tiered routing, review

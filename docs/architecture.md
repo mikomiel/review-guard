@@ -8,7 +8,7 @@
 |---|---|---|
 | Core contracts, strict TOML config, CLI (`version`, `config init`, `init-app`, `doctor`, `verify`, `review`) | Implemented (M1) | Go stdlib plus `github.com/pelletier/go-toml/v2`. |
 | GitHub App forge client (pure-Go RS256 JWT, cached `GET /app`, downscoped tokens, REST + GraphQL, `Probe`, `GitFetchOptions`) | Implemented (M1) | Pure stdlib; `http.ErrUseLastResponse` on all API calls. |
-| Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `merge-guard`-equivalent invariants, external veto ordering. |
+| Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `exactmerge`-equivalent invariants, external veto ordering. |
 | Snapshot, prompt, verdict (`internal/snapshot`, `internal/prompt`, `internal/verdict`) | Implemented (M1) | `os.Root` extraction, random-hex fences, strict `encoding/json/v2`, canonical framing. |
 | Built-in `direct` reviewer (`internal/reviewer/direct`) | Implemented (M1/M2.1) | OpenAI-compatible and Anthropic Messages wire loops, `os.Root` read-only tools, `REVIEWER_TRUNCATED`, HTTP `402`/`429`/`502`/`503`/`504` -> `REVIEWER_UNAVAILABLE`, `OnProgress`. |
 | Tiered routing, watchdogs, fallback chains, fork confinement (`internal/routing`) | Implemented (M2.1) | 3-tier classification, 2-stage protected escalation, monotonic budget, stall/idle watchdogs, `SingleProviderWarnings`. |
@@ -86,7 +86,7 @@ Before it reads its receipt, a run removes every document that nobody wrote for 
 
 A file is removed only under its exclusive lock, the document first and the lock file last. Another process can still have the removed lock file open. Therefore each lock counts only after a check that the name still refers to the locked file; if not, the process opens the file again. The directory is read in batches. There is no limit for the time of one cleanup: it looks only at the age of a recent file, and the rule itself keeps the number of files small.
 
-**Stop rule:** the decision is made after the verdict is valid and before it is stored, so the receipt holds exactly what will be posted. The new streak is committed after the forge confirmed the review and before the receipt becomes `published`. A crash between these steps leaves an uncertain receipt, and the next run of the same change finishes both. If the pull request gets a new base or head first, that one rejection is not counted. A streak that was removed after 30 days starts again at zero. In both cases the rule demotes later, never earlier.
+**Stop rule:** the decision is made after the verdict is valid and before it is stored, so the receipt holds exactly what will be posted. Without the proof that the reviewer read the whole diff, the rule demotes nothing, and the rejection still counts. The new streak is committed after the forge confirmed the review and before the receipt becomes `published`. A crash between these steps leaves an uncertain receipt, and the next run of the same change finishes both. If the pull request gets a new base or head first, that one rejection is not counted. A streak that was removed after 30 days starts again at zero. In both cases the rule demotes later, never earlier.
 
 ### 4. `compare_diff`
 

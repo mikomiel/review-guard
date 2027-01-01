@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/forge"
@@ -36,7 +39,10 @@ const (
 	PostComment PostMode = "comment"
 	PostNone    PostMode = "none"
 
-	maxFocusBytes = 2000
+	maxFocusBytes           = 2000
+	maxSeverityFindings     = 10
+	maxSeveritySnippetBytes = 2 << 10
+	maxSeverityFileBytes    = 1 << 20
 )
 
 var (
@@ -56,6 +62,7 @@ type Options struct {
 	Reviewer             reviewer.Reviewer
 	ReviewerName         string
 	Router               *routing.Router
+	Classifier           *classifier.Client
 	Policy               *config.PolicyConfig
 	GitFetch             GitFetchOptionsProvider
 	ProveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
@@ -103,6 +110,7 @@ type Engine struct {
 	reviewer             reviewer.Reviewer
 	reviewerName         string
 	router               *routing.Router
+	classifier           *classifier.Client
 	policy               *config.PolicyConfig
 	gitFetch             GitFetchOptionsProvider
 	proveCleanRefresh    func(ctx context.Context, repo, reviewedBase, reviewedHead, base, head string) contract.CleanRefreshResult
@@ -156,6 +164,7 @@ func New(opts Options) (*Engine, error) {
 		reviewer:             opts.Reviewer,
 		reviewerName:         opts.ReviewerName,
 		router:               opts.Router,
+		classifier:           opts.Classifier,
 		policy:               opts.Policy,
 		gitFetch:             opts.GitFetch,
 		proveCleanRefresh:    opts.ProveCleanRefresh,
@@ -240,8 +249,17 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 	// Recover an earlier run of this exact review, and keep its receipt locked
 	// until this run ends.
+	var diffRes *forge.CompareResult
+	var forceProtected, tierClassified bool
+	var forceProtectedReason string
 	var attempt *receipt.Attempt
 	var receiptID receipt.Identity
+	escActive := e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" && e.classifier.TierReceiptFingerprint() != ""
+	defer func() {
+		if attempt != nil {
+			attempt.Close()
+		}
+	}()
 	if e.writesReceipt(req, pr) {
 		// First, so that no decision of this run uses a state that is too old.
 		t = time.Now()
@@ -250,19 +268,56 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 		t = time.Now()
 		resume := false
-		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews); err == nil {
-			if attempt, err = e.openReceipt(receiptID); err == nil {
-				defer attempt.Close()
-				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
-				if err == nil && result.Posted == nil {
-					err = e.probeStreak(req, receiptID)
-				}
+		if escActive {
+			var escID receipt.Identity
+			var escStatus receipt.Status
+			escID, err = e.receiptIdentity(req, identity, pr, reviews, true)
+			if err == nil {
+				escStatus, err = receipt.ReadStatus(e.stateDir, escID)
+			}
+			if err == nil && (escStatus.State != receipt.StateNone || escStatus.LockHeld) {
+				receiptID, forceProtected, forceProtectedReason, tierClassified = escID, true, "classifier_escalated", true
+				attempt, resume, err = e.openAndRecover(ctx, req, escID, duplicate, result)
+			}
+		}
+		if err == nil && !tierClassified {
+			if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, false); err == nil {
+				attempt, resume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
 			}
 		}
 		status, code = stepStatus(err)
 		tel.step("receipt", status, time.Since(t), code)
 		if err != nil {
 			return fail(err)
+		}
+		if resume && !tierClassified && result.Posted == nil && result.Tier != string(routing.TierProtected) && escActive {
+			t = time.Now()
+			diffRes, err = e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
+			status, code = stepStatus(err)
+			tel.step("compare_diff", status, time.Since(t), code)
+			if err != nil {
+				return fail(err)
+			}
+			decision := routing.Classify(diffRes.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
+			escalated := e.classifyTier(ctx, req, pr, diffRes.ChangedPaths, diffRes.DiffBytes, diffRes.TotalCommits, diffRes.Diff, decision.Tier, tel)
+			tierClassified = true
+			if escalated {
+				forceProtected = true
+				forceProtectedReason = "classifier_escalated"
+				attempt.Close()
+				attempt = nil
+				*result = resetReviewResult(req, pr, identity, diffRes.DiffSHA256, diffRes.DiffBytes, diffRes.ChangedPaths, "")
+				t = time.Now()
+				resume = false
+				if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, true); err == nil {
+					attempt, resume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
+				}
+				status, code = stepStatus(err)
+				tel.step("receipt", status, time.Since(t), code)
+				if err != nil {
+					return fail(err)
+				}
+			}
 		}
 		if resume {
 			tel.step("run_reviewer", "skipped", 0, "")
@@ -271,24 +326,38 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 				result.OK = true
 				return result, nil
 			}
-			return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail)
+			return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail, forceProtected)
 		}
 	}
 
 	// Step 5: compare_diff.
-	t = time.Now()
-	diffRes, err := e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
-	status, code = stepStatus(err)
-	tel.step("compare_diff", status, time.Since(t), code)
-	if err != nil {
-		return fail(err)
+	if diffRes == nil {
+		t = time.Now()
+		diffRes, err = e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
+		status, code = stepStatus(err)
+		tel.step("compare_diff", status, time.Since(t), code)
+		if err != nil {
+			return fail(err)
+		}
 	}
 	result.DiffSHA256 = diffRes.DiffSHA256
 	result.DiffBytes = diffRes.DiffBytes
 	result.ChangedPaths = diffRes.ChangedPaths
 
 	if pr.IsFork && e.router != nil {
-		if err := e.router.ValidateForkRoute(diffRes.ChangedPaths, diffRes.DiffBytes, true, req.Reviewer); err != nil {
+		err := e.router.ValidateForkRoute(diffRes.ChangedPaths, diffRes.DiffBytes, true, req.Reviewer, forceProtected)
+		if err != nil && !req.RefreshOnly && !tierClassified && strings.TrimSpace(req.Reviewer) == "" &&
+			e.classifier != nil && e.classifier.TierReceiptFingerprint() != "" {
+			decision := routing.Classify(diffRes.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
+			escalated := e.classifyTier(ctx, req, pr, diffRes.ChangedPaths, diffRes.DiffBytes, diffRes.TotalCommits, diffRes.Diff, decision.Tier, tel)
+			tierClassified = true
+			if escalated {
+				forceProtected = true
+				forceProtectedReason = "classifier_escalated"
+				err = e.router.ValidateForkRoute(diffRes.ChangedPaths, diffRes.DiffBytes, true, req.Reviewer, true)
+			}
+		}
+		if err != nil {
 			return fail(err)
 		}
 	}
@@ -296,7 +365,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	// Step 6: clean_refresh (only on PostReview without Focus/NoCleanRefresh).
 	if wantCleanRefresh {
 		t = time.Now()
-		posted, refreshErr := e.tryCleanRefresh(ctx, req, identity, pr, reviews, issueComments, result)
+		posted, refreshErr := e.tryCleanRefresh(ctx, req, identity, pr, reviews, issueComments, result, forceProtected)
 		if refreshErr != nil {
 			status, code = stepStatus(refreshErr)
 			tel.step("clean_refresh", status, time.Since(t), code)
@@ -389,6 +458,43 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	if e.router != nil && strings.TrimSpace(req.Reviewer) == "" {
 		decision := routing.Classify(snap.ChangedPaths, diffRes.DiffBytes, e.effectivePolicy())
 		promptTier = string(decision.Tier)
+		if tierClassified {
+			if forceProtected {
+				promptTier = string(routing.TierProtected)
+			}
+		} else if e.classifier != nil {
+			if e.classifyTier(ctx, req, pr, snap.ChangedPaths, diffRes.DiffBytes, diffRes.TotalCommits, diffRes.Diff, decision.Tier, tel) {
+				forceProtected = true
+				forceProtectedReason = "classifier_escalated"
+				promptTier = string(routing.TierProtected)
+				if attempt != nil && escActive {
+					attempt.Close()
+					attempt = nil
+					prevCleanRefresh := result.CleanRefresh
+					*result = resetReviewResult(req, pr, identity, diffRes.DiffSHA256, diffRes.DiffBytes, snap.ChangedPaths, string(interdiffStatus))
+					t = time.Now()
+					var escResume bool
+					if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, true); err == nil {
+						attempt, escResume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
+					}
+					status, code = stepStatus(err)
+					tel.step("receipt", status, time.Since(t), code)
+					if err != nil {
+						return fail(err)
+					}
+					if escResume {
+						tel.step("run_reviewer", "skipped", 0, "")
+						if result.Posted != nil {
+							tel.step("post_review", "skipped", 0, "")
+							result.OK = true
+							return result, nil
+						}
+						return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail, forceProtected)
+					}
+					result.CleanRefresh = prevCleanRefresh
+				}
+			}
+		}
 	}
 
 	t = time.Now()
@@ -432,17 +538,20 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	}
 
 	var parsed *contract.Verdict
+	diffRead := false // proven for the reviewer that gave the verdict
 	if e.router != nil {
 		t = time.Now()
 		runRes, rerr := e.router.Run(ctx, routing.RunRequest{
-			SnapshotDir:      snap.Dir,
-			UserPrompt:       userPrompt,
-			ChangedPaths:     snap.ChangedPaths,
-			DiffBytes:        diffRes.DiffBytes,
-			IsFork:           pr.IsFork,
-			OverrideReviewer: req.Reviewer,
-			MaxTurns:         e.maxTurns,
-			Effort:           e.effort,
+			SnapshotDir:          snap.Dir,
+			UserPrompt:           userPrompt,
+			ChangedPaths:         snap.ChangedPaths,
+			DiffBytes:            diffRes.DiffBytes,
+			IsFork:               pr.IsFork,
+			OverrideReviewer:     req.Reviewer,
+			ForceProtected:       forceProtected,
+			ForceProtectedReason: forceProtectedReason,
+			MaxTurns:             e.maxTurns,
+			Effort:               e.effort,
 		})
 		status, code = stepStatus(rerr)
 		tel.step("run_reviewer", status, time.Since(t), code)
@@ -463,6 +572,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 			usage := runRes.Usage
 			result.Usage = &usage
 			parsed = runRes.Verdict
+			diffRead = runRes.DiffRead
 		}
 		if rerr != nil {
 			uncalled = runRes != nil && runRes.NoModelCall
@@ -512,6 +622,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		usage := revRes.Usage
 		result.Usage = &usage
 		result.ReviewerModel = revRes.Model
+		diffRead = revRes.DiffRead
 
 		t = time.Now()
 		parsed, err = validateReviewerVerdict(revRes)
@@ -528,9 +639,13 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		}
 	}
 
+	if parsed != nil && e.classifier != nil {
+		e.classifyAdvisorySeverities(ctx, req.Repository, snap.RepositoryDir, parsed, tel)
+	}
+
 	if attempt != nil {
 		t = time.Now()
-		err := e.completeReceipt(req, receiptID, attempt, result)
+		err := e.completeReceipt(req, receiptID, attempt, result, diffRead)
 		status, code = stepStatus(err)
 		tel.step("complete_receipt", status, time.Since(t), code)
 		if err != nil {
@@ -545,14 +660,14 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		result.OK = true
 		return result, nil
 	}
-	return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail)
+	return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail, forceProtected)
 }
 
 // postResult posts the verdict in result. On an error result.Posted is set only
 // when the forge confirmed the review and a later local step failed.
-func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult, tel *telemetry, fail func(error) (*contract.ReviewResult, error)) (*contract.ReviewResult, error) {
+func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult, tel *telemetry, fail func(error) (*contract.ReviewResult, error), forceProtected bool) (*contract.ReviewResult, error) {
 	t := time.Now()
-	posted, err := e.postVerdict(ctx, req, identity, pr, attempt, result)
+	posted, err := e.postVerdict(ctx, req, identity, pr, attempt, result, forceProtected)
 	status, code := stepStatus(err)
 	tel.step("post_review", status, time.Since(t), code)
 	result.Posted = posted
@@ -561,6 +676,165 @@ func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string
 	}
 	result.OK = true
 	return result, nil
+}
+
+func (e *Engine) openAndRecover(ctx context.Context, req RunRequest, id receipt.Identity, duplicate bool, result *contract.ReviewResult) (*receipt.Attempt, bool, error) {
+	att, err := e.openReceipt(id)
+	if err != nil {
+		return nil, false, err
+	}
+	resume, err := e.recoverReceipt(ctx, req, id, att, duplicate, result)
+	if err == nil && result.Posted == nil {
+		err = e.probeStreak(req, id)
+	}
+	if err != nil {
+		att.Close()
+		return nil, false, err
+	}
+	return att, resume, nil
+}
+
+func resetReviewResult(req RunRequest, pr *forge.PullRequest, identity, diffSHA string, diffBytes int64, paths []string, interdiffStatus string) contract.ReviewResult {
+	return contract.ReviewResult{
+		Schema:           contract.SchemaVersion,
+		Repository:       req.Repository,
+		PullRequest:      req.PullRequest,
+		Base:             pr.BaseSHA,
+		Head:             pr.HeadSHA,
+		Author:           pr.Author,
+		ReviewerIdentity: identity,
+		DiffSHA256:       diffSHA,
+		DiffBytes:        diffBytes,
+		ChangedPaths:     paths,
+		InterdiffStatus:  interdiffStatus,
+	}
+}
+
+func (e *Engine) classifyTier(ctx context.Context, req RunRequest, pr *forge.PullRequest, paths []string, diffBytes int64, totalCommits int, diff []byte, baseTier routing.Tier, tel *telemetry) bool {
+	t := time.Now()
+	tierRes := e.classifier.ClassifyTier(ctx, classifier.TierInput{
+		Repository:   req.Repository,
+		PullRequest:  req.PullRequest,
+		IsFork:       pr.IsFork,
+		DiffBytes:    diffBytes,
+		CountedFiles: len(paths),
+		Commits:      totalCommits,
+		ChangedPaths: paths,
+		DiffText:     string(diff),
+	}, string(baseTier))
+	if tierRes.Telemetry.Mode != "off" {
+		tel.stepAttrs("classify_tier", classifyStepStatus(tierRes.Telemetry.Decision), time.Since(t), "", tierRes.Telemetry.LogAttrs()...)
+	}
+	return tierRes.Escalate && baseTier != routing.TierProtected
+}
+
+func classifyStepStatus(decision string) string {
+	switch decision {
+	case "fail_open":
+		return "fail_open"
+	case "already_protected", "off":
+		return "skipped"
+	default:
+		return "ok"
+	}
+}
+
+func (e *Engine) classifyAdvisorySeverities(ctx context.Context, repo, repoDir string, v *contract.Verdict, tel *telemetry) {
+	checked := 0
+	for _, f := range v.Findings {
+		if ctx.Err() != nil {
+			return
+		}
+		if checked >= maxSeverityFindings {
+			break
+		}
+		switch f.Severity {
+		case contract.SeverityOptional, contract.SeverityPreExisting, contract.SeverityRuntimeOnlyGap:
+		default:
+			continue
+		}
+		checked++
+		snippet := readBoundedSnippet(repoDir, f.Path, f.Line, maxSeveritySnippetBytes)
+		t := time.Now()
+		res := e.classifier.ClassifySeverity(ctx, classifier.SeverityInput{
+			Repository:   repo,
+			FindingPath:  f.Path,
+			FindingLine:  f.Line,
+			Severity:     string(f.Severity),
+			Summary:      f.Summary,
+			Detail:       f.Detail,
+			CodeFragment: snippet,
+		})
+		if res.Telemetry.Mode == "off" {
+			break
+		}
+		tel.stepAttrs("classify_severity", classifyStepStatus(res.Telemetry.Decision), time.Since(t), "", res.Telemetry.LogAttrs()...)
+	}
+}
+
+func readBoundedSnippet(repoDir, rawPath string, line, maxBytes int) string {
+	if repoDir == "" || maxBytes <= 0 || rawPath == "" || strings.ContainsRune(rawPath, 0) || strings.ContainsRune(rawPath, '\\') {
+		return ""
+	}
+	if strings.HasPrefix(rawPath, "/") || (len(rawPath) >= 2 && ((rawPath[0] >= 'A' && rawPath[0] <= 'Z') || (rawPath[0] >= 'a' && rawPath[0] <= 'z')) && rawPath[1] == ':') {
+		return ""
+	}
+	parts := strings.Split(rawPath, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return ""
+		}
+	}
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		info, err := root.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return ""
+		}
+	}
+	f, err := root.Open(rawPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSeverityFileBytes))
+	if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		return ""
+	}
+	if line <= 0 {
+		return truncateUTF8(string(data), maxBytes)
+	}
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+	lines := strings.Split(trimmed, "\n")
+	if line > len(lines) {
+		return ""
+	}
+	return truncateUTF8(strings.Join(lines[max(0, line-11):min(len(lines), line+10)], "\n"), maxBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func validateRunRequest(req *RunRequest) error {
@@ -664,7 +938,7 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	if hasOpenMergeConflict(&prCopy) {
 		return nil, contract.NewRefusal(contract.RefusalMergeConflict, mergeConflictDetail(&prCopy))
 	}
-	if err := e.checkForkAccess(req.Repository, &prCopy, req.Reviewer, nil, 0, false); err != nil {
+	if err := e.checkForkAccess(req.Repository, &prCopy, req.Reviewer, nil, 0, false, false); err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(identity, prCopy.Author) {
@@ -673,7 +947,7 @@ func (e *Engine) verifyPR(ctx context.Context, req RunRequest, identity string, 
 	return &prCopy, nil
 }
 
-func (e *Engine) checkForkAccess(repo string, pr *forge.PullRequest, overrideReviewer string, changedPaths []string, diffBytes int64, checkRoute bool) error {
+func (e *Engine) checkForkAccess(repo string, pr *forge.PullRequest, overrideReviewer string, changedPaths []string, diffBytes int64, checkRoute, forceProtected bool) error {
 	if pr == nil || !pr.IsFork {
 		return nil
 	}
@@ -702,7 +976,7 @@ func (e *Engine) checkForkAccess(repo string, pr *forge.PullRequest, overrideRev
 		}
 	}
 	if checkRoute {
-		return e.router.ValidateForkRoute(changedPaths, diffBytes, true, overrideReviewer)
+		return e.router.ValidateForkRoute(changedPaths, diffBytes, true, overrideReviewer, forceProtected)
 	}
 	return nil
 }
@@ -847,6 +1121,7 @@ func (e *Engine) tryCleanRefresh(
 	reviews []forge.ReviewRecord,
 	comments []forge.CommentRecord,
 	result *contract.ReviewResult,
+	forceProtected bool,
 ) (*contract.PostedReview, error) {
 	cand, ok := e.evaluateRefreshCandidate(ctx, reviews, comments, identity)
 	if !ok {
@@ -913,7 +1188,7 @@ func (e *Engine) tryCleanRefresh(
 		ReviewedHead: cand.reviewedHead,
 		ReviewID:     cand.elig.ReviewID,
 	})
-	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
+	posted, err := e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, "", result.ChangedPaths, result.DiffBytes, req.RequireOpen, req.DisallowDraft, forceProtected, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1098,7 +1373,7 @@ func reviewBody(base, head string, result *contract.ReviewResult) string {
 	})
 }
 
-func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult) (*contract.PostedReview, error) {
+func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, attempt *receipt.Attempt, result *contract.ReviewResult, forceProtected bool) (*contract.PostedReview, error) {
 	v, changedPaths, diffBytes := result.Verdict, result.ChangedPaths, result.DiffBytes
 	body := reviewBody(pr.BaseSHA, pr.HeadSHA, result)
 	ownBody := ""
@@ -1123,19 +1398,19 @@ func (e *Engine) postVerdict(ctx context.Context, req RunRequest, identity strin
 	// A refusal here keeps the receipt completed. Inside publish, where
 	// postAndRecover checks again, it would leave the receipt uncertain.
 	if attempt != nil {
-		if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft); err != nil {
+		if err := e.verifyUnmoved(ctx, req.Repository, req.PullRequest, pr, identity, req.Reviewer, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, forceProtected); err != nil {
 			return nil, err
 		}
 	}
 
 	return e.publish(req, identity, pr.HeadSHA, attempt, v, func() (*contract.PostedReview, error) {
-		return e.postBody(ctx, req, identity, pr, string(v.Verdict), body, ownBody, changedPaths, diffBytes)
+		return e.postBody(ctx, req, identity, pr, string(v.Verdict), body, ownBody, changedPaths, diffBytes, forceProtected)
 	})
 }
 
-func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body, ownBody string, changedPaths []string, diffBytes int64) (*contract.PostedReview, error) {
+func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, pr *forge.PullRequest, event, body, ownBody string, changedPaths []string, diffBytes int64, forceProtected bool) (*contract.PostedReview, error) {
 	if req.Post == PostComment {
-		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
+		return e.postAndRecover(ctx, PostComment, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, forceProtected, func() (*contract.PostedReview, error) {
 			return e.forge.PostComment(ctx, forge.PostCommentRequest{
 				Repository:  req.Repository,
 				PullRequest: req.PullRequest,
@@ -1144,7 +1419,7 @@ func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, 
 		})
 	}
 
-	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, func() (*contract.PostedReview, error) {
+	return e.postAndRecover(ctx, PostReview, req.Repository, req.PullRequest, pr, identity, req.Reviewer, ownBody, changedPaths, diffBytes, req.RequireOpen, req.DisallowDraft, forceProtected, func() (*contract.PostedReview, error) {
 		return e.forge.PostReview(ctx, forge.PostReviewRequest{
 			Repository:  req.Repository,
 			PullRequest: req.PullRequest,
@@ -1155,7 +1430,7 @@ func (e *Engine) postBody(ctx context.Context, req RunRequest, identity string, 
 	})
 }
 
-func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64, requireOpen, disallowDraft bool) error {
+func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig *forge.PullRequest, identity, overrideReviewer string, changedPaths []string, diffBytes int64, requireOpen, disallowDraft, forceProtected bool) error {
 	cur, err := e.forge.GetPullRequest(ctx, repo, prNum)
 	if err != nil {
 		return err
@@ -1180,7 +1455,7 @@ func (e *Engine) verifyUnmoved(ctx context.Context, repo string, prNum int, orig
 	if hasOpenMergeConflict(cur) {
 		return contract.NewRefusal(contract.RefusalMergeConflict, mergeConflictDetail(cur))
 	}
-	if err := e.checkForkAccess(repo, cur, overrideReviewer, changedPaths, diffBytes, true); err != nil {
+	if err := e.checkForkAccess(repo, cur, overrideReviewer, changedPaths, diffBytes, true, forceProtected); err != nil {
 		return err
 	}
 	if strings.EqualFold(identity, cur.Author) {
@@ -1202,9 +1477,10 @@ func (e *Engine) postAndRecover(
 	diffBytes int64,
 	requireOpen bool,
 	disallowDraft bool,
+	forceProtected bool,
 	doPost func() (*contract.PostedReview, error),
 ) (*contract.PostedReview, error) {
-	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft, forceProtected); moveErr != nil {
 		return nil, moveErr
 	}
 	posted, err := doPost()
@@ -1234,7 +1510,7 @@ func (e *Engine) postAndRecover(
 	if ref.Code == contract.RefusalForgeInvalidJSON {
 		return nil, err
 	}
-	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft); moveErr != nil {
+	if moveErr := e.verifyUnmoved(ctx, repo, prNum, pr, identity, overrideReviewer, changedPaths, diffBytes, requireOpen, disallowDraft, forceProtected); moveErr != nil {
 		return nil, moveErr
 	}
 	return doPost()
