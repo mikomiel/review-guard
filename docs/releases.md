@@ -66,7 +66,7 @@ Each tagged release publishes a multi-arch (`linux/amd64`, `linux/arm64`)
 minimal `scratch` image to `ghcr.io/mikomiel/review-guard` (`X.Y.Z` and
 `latest`) with non-root user `65532:65532`, `git`, CA certificates, and no
 shell. Releases include an SBOM, build provenance attestation, and an anonymous
-pull check performed by `mikomiel/merge-guard/actions/release-image`:
+pull check performed by `mikomiel/exactmerge/actions/release-image`:
 
 ```bash
 gh attestation verify oci://ghcr.io/mikomiel/review-guard:<VERSION> \
@@ -79,12 +79,12 @@ See [Self-hosting](self-hosting.md) for hardened Compose and systemd setups.
 
 Releases are automated by `.github/workflows/release.yml` on `push` of `v*.*.*` tags (and `workflow_dispatch` on an existing tag to resume a partially failed release). The workflow runs with empty default permissions (`permissions: {}`) and serializes concurrent runs per ref (`cancel-in-progress: false`).
 
-1. **`verify`** (`ubuntu-24.04`, `contents: read`): validates the release tag and exports `version` via `mikomiel/merge-guard/actions/release-verify`.
-2. **`binaries`** (`ubuntu-24.04`, `contents: read`): checks out the tag with full history (`fetch-depth: 0`, `persist-credentials: false`), installs the exact Go toolchain from `go.mod`, builds all five archives via `mikomiel/merge-guard/actions/release-go`, **uploads the `release-binaries` artifact before running the built binary**, and then extracts and executes `review-guard --version` checking `.name == "review-guard"` and `.version == $VERSION`.
+1. **`verify`** (`ubuntu-24.04`, `contents: read`): validates the release tag and exports `version` via `mikomiel/exactmerge/actions/release-verify`.
+2. **`binaries`** (`ubuntu-24.04`, `contents: read`): checks out the tag with full history (`fetch-depth: 0`, `persist-credentials: false`), installs the exact Go toolchain from `go.mod`, builds all five archives via `mikomiel/exactmerge/actions/release-go`, **uploads the `release-binaries` artifact before running the built binary**, and then extracts and executes `review-guard --version` checking `.name == "review-guard"` and `.version == $VERSION`.
 3. **`windows`** (`windows-2025`, `permissions: {}`): downloads `release-binaries`, extracts the Windows archive, and runs `review-guard.exe --version` to verify the cross-built Windows executable starts cleanly and reports the exact release version.
 4. **`wheels`** (`ubuntu-24.04`, `contents: read`): builds the 5-platform wheels via `scripts/build_wheels.py`, uploads `release-wheels` before execution, and smoke-tests `review-guard --version` from the `linux/amd64` wheel in a clean venv.
-5. **`image`** (`ubuntu-24.04`, `contents: read`, `packages: write`, `id-token: write`, `attestations: write`): builds, pushes, signs/attests, generates an SBOM for, and verifies anonymous pull of `ghcr.io/mikomiel/review-guard` via `mikomiel/merge-guard/actions/release-image`.
+5. **`image`** (`ubuntu-24.04`, `contents: read`, `packages: write`, `id-token: write`, `attestations: write`): builds, pushes, signs/attests, generates an SBOM for, and verifies anonymous pull of `ghcr.io/mikomiel/review-guard` via `mikomiel/exactmerge/actions/release-image`.
 6. **`pypi`** (`ubuntu-24.04`, `environment: pypi`, `id-token: write`): waits for `verify`, `binaries`, `windows`, `wheels`, and `image`, then publishes wheels via OIDC trusted publishing (`skip-existing: true`).
-7. **`finalize`** (`ubuntu-24.04`, `contents: write`, `id-token: write`, `attestations: write`): waits for `verify`, `binaries`, `windows`, `wheels`, `image`, and `pypi`, then publishes release archives, `SHA256SUMS`, and attestations via `mikomiel/merge-guard/actions/release-finalize`.
+7. **`finalize`** (`ubuntu-24.04`, `contents: write`, `id-token: write`, `attestations: write`): waits for `verify`, `binaries`, `windows`, `wheels`, `image`, and `pypi`, then publishes release archives, `SHA256SUMS`, and attestations via `mikomiel/exactmerge/actions/release-finalize`.
 
 Release versions and tags follow the repository's Release Please workflow as documented in `CONTRIBUTING.md`. All reusable actions in `.github/workflows/release.yml` are pinned by full commit SHA.

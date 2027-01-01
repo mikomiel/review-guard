@@ -8,7 +8,7 @@
 |---|---|---|
 | Core contracts, strict TOML config, CLI (`version`, `config init`, `init-app`, `doctor`, `verify`, `review`) | Implemented (M1) | Go stdlib plus `github.com/pelletier/go-toml/v2`. |
 | GitHub App forge client (pure-Go RS256 JWT, cached `GET /app`, downscoped tokens, REST + GraphQL, `Probe`, `GitFetchOptions`) | Implemented (M1) | Pure stdlib; `http.ErrUseLastResponse` on all API calls. |
-| Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `merge-guard`-equivalent invariants, external veto ordering. |
+| Clean-refresh Git DAG proof (`internal/gitproof`) | Implemented (M1) | Blobless bare fetch, `exactmerge`-equivalent invariants, external veto ordering. |
 | Snapshot, prompt, verdict (`internal/snapshot`, `internal/prompt`, `internal/verdict`) | Implemented (M1) | `os.Root` extraction, random-hex fences, strict `encoding/json/v2`, canonical framing. |
 | Built-in `direct` reviewer (`internal/reviewer/direct`) | Implemented (M1/M2.1) | OpenAI-compatible and Anthropic Messages wire loops, `os.Root` read-only tools, `REVIEWER_TRUNCATED`, HTTP `402`/`429`/`502`/`503`/`504` -> `REVIEWER_UNAVAILABLE`, `OnProgress`. |
 | Tiered routing, watchdogs, fallback chains, fork confinement (`internal/routing`) | Implemented (M2.1) | 3-tier classification, 2-stage protected escalation, monotonic budget, stall/idle watchdogs, `SingleProviderWarnings`. |
