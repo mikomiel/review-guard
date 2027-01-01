@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,20 +41,21 @@ const (
 
 // StepTelemetry records strictly content-free classification telemetry.
 type StepTelemetry struct {
-	Backend      string   `json:"backend"`
-	Model        string   `json:"model,omitzero"`
-	Task         string   `json:"task"`
-	Mode         string   `json:"mode"`
-	Decision     string   `json:"decision"`
-	Noul         *float64 `json:"noul,omitzero"`
-	LatencyMS    int64    `json:"latency_ms"`
-	FallbackUsed bool     `json:"fallback_used"`
+	Backend         string   `json:"backend"`
+	Model           string   `json:"model,omitzero"`
+	Task            string   `json:"task"`
+	Mode            string   `json:"mode"`
+	Decision        string   `json:"decision"`
+	Noul            *float64 `json:"noul,omitzero"`
+	LatencyMS       int64    `json:"latency_ms"`
+	FallbackUsed    bool     `json:"fallback_used"`
+	modelFromConfig bool
 }
 
 // LogAttrs returns structured slog attributes without prose or secrets.
 func (t StepTelemetry) LogAttrs() []any {
 	a := []any{"backend", t.Backend, "task", t.Task, "mode", t.Mode, "decision", t.Decision, "latency_ms", t.LatencyMS, "fallback_used", t.FallbackUsed}
-	if t.Model != "" {
+	if t.modelFromConfig && t.Model != "" {
 		a = append(a, "model", t.Model)
 	}
 	if t.Noul != nil {
@@ -97,10 +101,10 @@ func WithNow(now func() time.Time) Option {
 }
 
 type backend struct {
-	name, baseURL, model, apiKey, healthPath, classifyPath string
-	healthCheck                                            bool
-	maxQueued                                              int
-	healthTimeout, cooldown, timeout                       time.Duration
+	name, baseURL, model, apiKey, apiKeyEnv, apiKeyFile, apiKeyDigest, healthPath, classifyPath string
+	healthCheck                                                                                 bool
+	maxQueued                                                                                   int
+	healthTimeout, cooldown, timeout                                                            time.Duration
 }
 
 // Client invokes optional primary and failover external classifier endpoints.
@@ -138,8 +142,14 @@ func NewClient(cfg config.ClassifierConfig, opts ...Option) (*Client, error) {
 		if key != "" {
 			c.secrets = append(c.secrets, key)
 		}
+		var keyDigest string
+		if key != "" {
+			sum := sha256.Sum256([]byte("review-guard-classifier-key-v1:" + key))
+			keyDigest = hex.EncodeToString(sum[:])
+		}
 		b := &backend{
 			name: cmp.Or(bc.Name, defName), baseURL: bc.URL, model: bc.Model, apiKey: key,
+			apiKeyEnv: bc.APIKeyEnv, apiKeyFile: bc.APIKeyFile, apiKeyDigest: keyDigest,
 			healthCheck: bc.HealthCheck != nil && *bc.HealthCheck,
 			healthPath:  cmp.Or(bc.HealthPath, defHealthPath), classifyPath: cmp.Or(bc.ClassifyPath, defClassifyPath),
 			maxQueued: defMaxQueued, healthTimeout: defHealthTimeout, cooldown: defCooldown, timeout: defReqTimeout,
@@ -218,6 +228,63 @@ func loadBackendKey(cfg config.ClassifierBackendConfig) (string, error) {
 	return "", contract.NewRefusal(contract.RefusalAppKeyInvalid, "classifier key file is empty")
 }
 
+// TierReceiptFingerprint digests the effective escalate_only tier classifier
+// settings without raw secrets (key material is domain-separated SHA-256
+// digested alongside its credential reference). It returns "" when tier
+// escalation is inactive.
+func (c *Client) TierReceiptFingerprint() string {
+	if c == nil || c.cfg.EffectiveTierMode() != "escalate_only" {
+		return ""
+	}
+	type backendFP struct {
+		Name          string `json:"name"`
+		URL           string `json:"url"`
+		Model         string `json:"model"`
+		APIKeyEnv     string `json:"api_key_env"`
+		APIKeyFile    string `json:"api_key_file"`
+		APIKeyDigest  string `json:"api_key_digest"`
+		ClassifyPath  string `json:"classify_path"`
+		HealthCheck   bool   `json:"health_check"`
+		HealthPath    string `json:"health_path"`
+		MaxQueued     int    `json:"max_queued"`
+		HealthTimeout string `json:"health_timeout"`
+		Cooldown      string `json:"cooldown"`
+		Timeout       string `json:"timeout"`
+	}
+	fpOf := func(b *backend) *backendFP {
+		if b == nil {
+			return nil
+		}
+		return &backendFP{
+			Name: b.name, URL: b.baseURL, Model: b.model,
+			APIKeyEnv: b.apiKeyEnv, APIKeyFile: b.apiKeyFile, APIKeyDigest: b.apiKeyDigest,
+			ClassifyPath: b.classifyPath, HealthCheck: b.healthCheck,
+			HealthPath: b.healthPath, MaxQueued: b.maxQueued,
+			HealthTimeout: b.healthTimeout.String(), Cooldown: b.cooldown.String(), Timeout: b.timeout.String(),
+		}
+	}
+	mc := posOr(c.cfg.Tier.MaxStateChars, posOr(c.cfg.MaxStateChars, DefaultTierMaxChars))
+	th := floatOr(c.cfg.Tier.Threshold, floatOr(c.cfg.Threshold, defThreshold))
+	data, err := contract.MarshalDeterministicJSON(struct {
+		Mode          string     `json:"mode"`
+		Threshold     string     `json:"threshold"`
+		MaxStateChars int        `json:"max_state_chars"`
+		Primary       *backendFP `json:"primary"`
+		Failover      *backendFP `json:"failover,omitzero"`
+	}{
+		Mode:          "escalate_only",
+		Threshold:     strconv.FormatFloat(th, 'g', -1, 64),
+		MaxStateChars: mc,
+		Primary:       fpOf(c.primary),
+		Failover:      fpOf(c.failover),
+	})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 // ClassifyTier evaluates whether a PR warrants deep audit review; failures fail open.
 func (c *Client) ClassifyTier(ctx context.Context, in TierInput, currentTier string) TierResult {
 	mode := c.cfg.EffectiveTierMode()
@@ -292,7 +359,7 @@ func (c *Client) classifyTask(ctx context.Context, task, mode, state, qName, ins
 	var lastAttempted *backend
 	finishFailOpen := func(reason string) (StepTelemetry, bool, bool, string) {
 		if lastAttempted != nil {
-			tel.Backend, tel.Model = lastAttempted.name, c.scrub(lastAttempted.model)
+			tel.Backend, tel.Model, tel.modelFromConfig = lastAttempted.name, c.scrub(lastAttempted.model), lastAttempted.model != ""
 		}
 		tel.Decision, tel.LatencyMS, tel.FallbackUsed = "fail_open", c.now().Sub(start).Milliseconds(), attemptedFailover
 		return tel, false, false, c.scrub(reason)
@@ -324,7 +391,7 @@ func (c *Client) classifyTask(ctx context.Context, task, mode, state, qName, ins
 			return finishFailOpen("cancelled")
 		}
 		if ok {
-			tel.Backend, tel.Model, tel.Noul, tel.LatencyMS, tel.FallbackUsed = b.name, c.scrub(model), &noul, c.now().Sub(start).Milliseconds(), attemptedFailover
+			tel.Backend, tel.Model, tel.modelFromConfig, tel.Noul, tel.LatencyMS, tel.FallbackUsed = b.name, c.scrub(model), b.model != "", &noul, c.now().Sub(start).Milliseconds(), attemptedFailover
 			return tel, noul >= thresh, true, ""
 		}
 		last = r
