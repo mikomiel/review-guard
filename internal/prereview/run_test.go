@@ -569,3 +569,107 @@ func TestRunUntrackedSafetyModesAndRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatDiffPath(t *testing.T) {
+	cases := []struct {
+		prefix, rel, want string
+	}{
+		{"a/", "dir/file.go", "a/dir/file.go"},
+		{"b/", "my dir/my file.txt", "b/my dir/my file.txt"},
+		{"b/", "a\nb\rc\td", `"b/a\nb\rc\td"`},
+		{"a/", "q\"s\\e", `"a/q\"s\\e"`},
+		{"b/", "ctl\x01end", `"b/ctl\001end"`},
+		{"b/", "caf\u00e9.txt", `"b/caf\303\251.txt"`},
+	}
+	for _, tc := range cases {
+		if got := formatDiffPath(tc.prefix, tc.rel); got != tc.want {
+			t.Errorf("formatDiffPath(%q, %q) = %q, want %q", tc.prefix, tc.rel, got, tc.want)
+		}
+	}
+}
+
+func TestRunUntrackedQuotedAndNoTrailingNewline(t *testing.T) {
+	newInit := func(t *testing.T) string {
+		t.Helper()
+		repo := t.TempDir()
+		gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+		writeF(t, repo, "base.go", "package p\n")
+		gitRaw(t, repo, "add", "base.go")
+		gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+		return repo
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("quoted-header-prevents-injection", func(t *testing.T) {
+			repo := newInit(t)
+			name := "evil\t\"q\"\ndiff --git fake.txt"
+			writeF(t, repo, name, "hello\n")
+			var gotDiff string
+			rev := &captureReviewer{
+				res: approveVerdictResult(),
+				seen: func(req reviewer.Request) {
+					b, err := os.ReadFile(filepath.Join(req.SnapshotDir, "candidate.diff"))
+					if err != nil {
+						t.Errorf("read candidate.diff: %v", err)
+						return
+					}
+					gotDiff = string(b)
+				},
+			}
+			if _, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev}); err != nil {
+				t.Fatal(err)
+			}
+			wantHeader := "diff --git " + formatDiffPath("a/", name) + " " + formatDiffPath("b/", name) + "\n"
+			if !strings.Contains(gotDiff, wantHeader) || !strings.Contains(gotDiff, "+++ "+formatDiffPath("b/", name)+"\n") {
+				t.Fatalf("expected C-quoted header %q in:\n%s", wantHeader, gotDiff)
+			}
+			var diffHeaders, plusHeaders int
+			for line := range strings.SplitSeq(gotDiff, "\n") {
+				if strings.HasPrefix(line, "diff --git ") {
+					diffHeaders++
+				}
+				if strings.HasPrefix(line, "+++ ") {
+					plusHeaders++
+				}
+			}
+			if diffHeaders != 1 || plusHeaders != 1 {
+				t.Fatalf("unexpected header counts (diff=%d plus=%d):\n%s", diffHeaders, plusHeaders, gotDiff)
+			}
+		})
+	}
+
+	t.Run("no-trailing-newline-marker-and-budget", func(t *testing.T) {
+		repo := newInit(t)
+		writeF(t, repo, "notrail.txt", "line1\nline2")
+		var gotDiff string
+		rev := &captureReviewer{
+			res: approveVerdictResult(),
+			seen: func(req reviewer.Request) {
+				b, err := os.ReadFile(filepath.Join(req.SnapshotDir, "candidate.diff"))
+				if err != nil {
+					t.Errorf("read candidate.diff: %v", err)
+					return
+				}
+				gotDiff = string(b)
+			},
+		}
+		res, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(gotDiff, "+line1\n+line2\n\\ No newline at end of file\n") {
+			t.Fatalf("missing no-newline marker in:\n%s", gotDiff)
+		}
+		if res.Report.DiffBytes != int64(len(gotDiff)) {
+			t.Fatalf("Report.DiffBytes = %d, want %d", res.Report.DiffBytes, len(gotDiff))
+		}
+		tightRev := &captureReviewer{res: approveVerdictResult()}
+		_, err = Run(context.Background(), RunOptions{
+			Dir: repo, AllowedRoots: []string{repo}, MaxDiffBytes: int64(len(gotDiff)) - 1, ReviewerBackend: tightRev,
+		})
+		requireRefusal(t, err, contract.RefusalDiffTooLarge)
+		if tightRev.calls != 0 {
+			t.Fatalf("tight maxDiffBytes calls = %d, want 0", tightRev.calls)
+		}
+	})
+}

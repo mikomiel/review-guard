@@ -284,20 +284,25 @@ func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, stage
 			if mode&0o111 != 0 {
 				fileMode = "100755"
 			}
-			fmt.Fprintf(&buf, "diff --git a/%s b/%s\nnew file mode %s\n", rel, rel, fileMode)
+			aPath, bPath := formatDiffPath("a/", rel), formatDiffPath("b/", rel)
+			fmt.Fprintf(&buf, "diff --git %s %s\nnew file mode %s\n", aPath, bPath, fileMode)
 			switch {
 			case bytes.IndexByte(data, 0) >= 0:
-				fmt.Fprintf(&buf, "Binary files /dev/null and b/%s differ\n", rel)
+				fmt.Fprintf(&buf, "Binary files /dev/null and %s differ\n", bPath)
 			case len(data) > 0:
+				hasTrailingNewline := data[len(data)-1] == '\n'
 				lines := strings.Split(string(data), "\n")
-				if data[len(data)-1] == '\n' {
+				if hasTrailingNewline {
 					lines = lines[:len(lines)-1]
 				}
-				fmt.Fprintf(&buf, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", rel, len(lines))
+				fmt.Fprintf(&buf, "--- /dev/null\n+++ %s\n@@ -0,0 +1,%d @@\n", bPath, len(lines))
 				for _, line := range lines {
 					buf.WriteByte('+')
 					buf.WriteString(line)
 					buf.WriteByte('\n')
+				}
+				if !hasTrailingNewline {
+					buf.WriteString("\\ No newline at end of file\n")
 				}
 			}
 			if int64(buf.Len()) > maxDiffBytes {
@@ -321,6 +326,54 @@ func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, stage
 		return 0, cerr
 	}
 	return int64(buf.Len()), nil
+}
+
+func formatDiffPath(prefix, rel string) string {
+	s := prefix + rel
+	needsQuote := false
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteByte('"')
+	for i := range len(s) {
+		switch c := s[i]; c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\v':
+			b.WriteString(`\v`)
+		default:
+			if c < 0x20 || c >= 0x7f {
+				fmt.Fprintf(&b, `\%03o`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func validRepoSlug(repo string) bool {
