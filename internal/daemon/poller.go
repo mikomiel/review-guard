@@ -502,26 +502,34 @@ func matchesOwnReviewChange(body, baseSHA, headSHA string, legacyPrefixes []stri
 }
 
 func (p *Poller) authorizedSkipLabel(author string, labels []string, labelActors map[string]string) string {
+	return authorizedSkipLabel(p.cfg.SkipLabels, p.cfg.AllowedRequesters, author, labels, labelActors)
+}
+
+func (p *Poller) isAuthorizedRequester(actor string) bool {
+	return isAuthorizedRequester(p.cfg.AllowedRequesters, actor)
+}
+
+func authorizedSkipLabel(skipLabels, allowedRequesters []string, author string, labels []string, labelActors map[string]string) string {
 	for _, lbl := range labels {
-		if !slices.Contains(p.cfg.SkipLabels, lbl) {
+		if !slices.Contains(skipLabels, lbl) {
 			continue
 		}
 		actor := strings.TrimSpace(labelActors[lbl])
 		if actor == "" || strings.TrimSpace(author) == "" || strings.EqualFold(actor, author) {
 			continue
 		}
-		if p.isAuthorizedRequester(actor) {
+		if isAuthorizedRequester(allowedRequesters, actor) {
 			return lbl
 		}
 	}
 	return ""
 }
 
-func (p *Poller) isAuthorizedRequester(actor string) bool {
-	if strings.TrimSpace(actor) == "" || len(p.cfg.AllowedRequesters) == 0 {
+func isAuthorizedRequester(allowedRequesters []string, actor string) bool {
+	if strings.TrimSpace(actor) == "" || len(allowedRequesters) == 0 {
 		return false
 	}
-	for _, allowed := range p.cfg.AllowedRequesters {
+	for _, allowed := range allowedRequesters {
 		if strings.EqualFold(allowed, actor) {
 			return true
 		}

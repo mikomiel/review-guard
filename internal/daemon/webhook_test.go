@@ -1646,3 +1646,261 @@ func FuzzWebhookVerify(f *testing.F) {
 		}
 	})
 }
+
+func TestWebhookSkipLabels(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-hmac-skip")
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	mkCfg := func() config.TriggersConfig {
+		c := baseWebhookTriggers()
+		c.SkipLabels = []string{"pr-guard:hold"}
+		return c
+	}
+	mkLabeled := func(num int, label string) []byte {
+		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":%q},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, label, num, base, head))
+	}
+	mkSync := func(num int) []byte {
+		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"contributor"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, num, base, head))
+	}
+	mkCmd := func(num int) []byte {
+		return []byte(fmt.Sprintf(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":%d,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`, num))
+	}
+
+	t.Run("requires_fetch_pr_state", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewWebhookServer(WebhookOptions{
+			Triggers: mkCfg(),
+			Secret:   secret,
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalConfigInvalid {
+			t.Fatalf("err = %v, want CONFIG_INVALID", err)
+		}
+	})
+
+	t.Run("authorized_skip_label_blocks_enqueue_all_triggers", func(t *testing.T) {
+		t.Parallel()
+		var reviewCalls, refreshCalls atomic.Int32
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: mkCfg(),
+			Secret:   secret,
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				return &LivePRState{
+					State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head,
+					Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
+				}, nil
+			},
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				reviewCalls.Add(1)
+				return &contract.ReviewResult{OK: true}, nil
+			},
+			RefreshPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				refreshCalls.Add(1)
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		cases := []struct {
+			id, event string
+			body      []byte
+		}{
+			{"sl-lbl", "pull_request", mkLabeled(1, "review-guard")},
+			{"sl-sync", "pull_request", mkSync(1)},
+			{"sl-cmd", "issue_comment", mkCmd(1)},
+		}
+		for _, tc := range cases {
+			rr := postWebhook(t, ws.Handler(), tc.event, tc.id, signWebhook(secret, tc.body), tc.body)
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"status":"ignored"`) || !strings.Contains(rr.Body.String(), `"skip label present"`) {
+				t.Fatalf("%s: got %d %s, want 200 ignored skip label present", tc.id, rr.Code, rr.Body.String())
+			}
+		}
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if reviewCalls.Load() != 0 || refreshCalls.Load() != 0 {
+			t.Fatalf("calls review=%d refresh=%d, want 0/0", reviewCalls.Load(), refreshCalls.Load())
+		}
+	})
+
+	t.Run("authorized_skip_label_cancels_in_flight_job", func(t *testing.T) {
+		t.Parallel()
+		var hold atomic.Bool
+		var logs bytes.Buffer
+		started := make(chan struct{}, 1)
+		cancelled := make(chan error, 1)
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: mkCfg(),
+			Secret:   secret,
+			Logger:   slog.New(slog.NewJSONHandler(&logs, nil)),
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				st := &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}}
+				if hold.Load() {
+					st.Labels = append(st.Labels, "pr-guard:hold")
+					st.LabelActors = map[string]string{"pr-guard:hold": "maintainer"}
+				}
+				return st, nil
+			},
+			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				cancelled <- context.Cause(ctx)
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		bStart := mkLabeled(2, "review-guard")
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-run", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
+			t.Fatalf("start = %d %s, want 202", rr.Code, rr.Body.String())
+		}
+		<-started
+
+		hold.Store(true)
+		bHold := mkLabeled(2, "pr-guard:hold")
+		rr := postWebhook(t, ws.Handler(), "pull_request", "sl-hold", signWebhook(secret, bHold), bHold)
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"status":"cancelled"`) || !strings.Contains(rr.Body.String(), `"skip label present"`) {
+			t.Fatalf("hold = %d %s, want 200 cancelled skip label present", rr.Code, rr.Body.String())
+		}
+		select {
+		case cause := <-cancelled:
+			if !errors.Is(cause, errPRSkipLabel) {
+				t.Fatalf("cause = %v, want errPRSkipLabel", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for errPRSkipLabel")
+		}
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		logText := logs.String()
+		if !strings.Contains(logText, `"delivery_id":"sl-run"`) || !strings.Contains(logText, `"status":"cancelled"`) {
+			t.Fatalf("expected cancelled job log:\n%s", logText)
+		}
+	})
+
+	t.Run("author_or_unauthorized_skip_label_ignored", func(t *testing.T) {
+		t.Parallel()
+		for _, actor := range []string{"contrib", "outsider"} {
+			t.Run(actor, func(t *testing.T) {
+				t.Parallel()
+				started := make(chan struct{}, 1)
+				release := make(chan struct{})
+				var cancelled atomic.Bool
+				ws, err := NewWebhookServer(WebhookOptions{
+					Triggers: mkCfg(),
+					Secret:   secret,
+					FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+						return &LivePRState{
+							State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head,
+							Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor},
+						}, nil
+					},
+					ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+						started <- struct{}{}
+						select {
+						case <-ctx.Done():
+							cancelled.Store(true)
+							return nil, ctx.Err()
+						case <-release:
+							return &contract.ReviewResult{OK: true}, nil
+						}
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewWebhookServer: %v", err)
+				}
+				bStart := mkLabeled(3, "review-guard")
+				if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-allow", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
+					t.Fatalf("review-guard with unverified hold = %d %s, want 202", rr.Code, rr.Body.String())
+				}
+				<-started
+				bHold := mkLabeled(3, "pr-guard:hold")
+				if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-unverified", signWebhook(secret, bHold), bHold); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"status":"ignored"`) {
+					t.Fatalf("unverified hold = %d %s, want 200 ignored", rr.Code, rr.Body.String())
+				}
+				close(release)
+				if err := ws.Shutdown(context.Background()); err != nil {
+					t.Fatalf("Shutdown: %v", err)
+				}
+				if cancelled.Load() {
+					t.Fatalf("actor=%s skip label must not cancel active job", actor)
+				}
+			})
+		}
+	})
+
+	t.Run("stale_skip_label_delivery_does_not_cancel", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var cancelled atomic.Bool
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: mkCfg(),
+			Secret:   secret,
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				return &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}}, nil
+			},
+			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
+				started <- struct{}{}
+				select {
+				case <-ctx.Done():
+					cancelled.Store(true)
+					return nil, ctx.Err()
+				case <-release:
+					return &contract.ReviewResult{OK: true}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		bStart := mkLabeled(4, "review-guard")
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-live", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
+			t.Fatalf("start = %d %s, want 202", rr.Code, rr.Body.String())
+		}
+		<-started
+		bStale := mkLabeled(4, "pr-guard:hold")
+		if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-stale", signWebhook(secret, bStale), bStale); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"status":"ignored"`) {
+			t.Fatalf("stale hold = %d %s, want 200 ignored", rr.Code, rr.Body.String())
+		}
+		close(release)
+		if err := ws.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if cancelled.Load() {
+			t.Fatal("stale skip-label delivery must not cancel active job")
+		}
+	})
+
+	t.Run("fetch_error_fails_closed_503", func(t *testing.T) {
+		t.Parallel()
+		ws, err := NewWebhookServer(WebhookOptions{
+			Triggers: mkCfg(),
+			Secret:   secret,
+			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
+				return nil, errors.New("forge unavailable")
+			},
+			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
+				return &contract.ReviewResult{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookServer: %v", err)
+		}
+		defer func() { _ = ws.Shutdown(context.Background()) }()
+
+		b := mkLabeled(5, "review-guard")
+		rr := postWebhook(t, ws.Handler(), "pull_request", "sl-err", signWebhook(secret, b), b)
+		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"status":"unavailable"`) {
+			t.Fatalf("fetch error = %d %s, want 503 unavailable", rr.Code, rr.Body.String())
+		}
+	})
+}
