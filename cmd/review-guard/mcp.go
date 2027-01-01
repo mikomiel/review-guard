@@ -118,6 +118,9 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Status: func(callCtx context.Context, req mcpserver.StatusInput) (*mcpserver.StatusOutput, error) {
 			return executeStatusWithForge(callCtx, sel.client, req)
 		},
+		PreReview: func(callCtx context.Context, req mcpserver.PreReviewInput) (*mcpserver.PreReviewOutput, error) {
+			return executePreReview(callCtx, cfg, profile, req)
+		},
 	}
 
 	srv, err := mcpserver.New(mcpserver.Options{
@@ -267,13 +270,20 @@ func matchesRecordedChange(body, baseSHA, headSHA string) bool {
 
 func collectConfiguredSecrets(cfg *config.Config) []string {
 	var out []string
+	seen := make(map[string]struct{})
 	addEnv := func(name string) {
 		if name == "" {
 			return
 		}
-		if val := os.Getenv(name); val != "" {
-			out = append(out, val)
+		val := os.Getenv(name)
+		if val == "" {
+			return
 		}
+		if _, dup := seen[val]; dup {
+			return
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
 	}
 	addEnv(cfg.Forge.GitHub.PrivateKeyEnv)
 	addEnv(cfg.Forge.Forgejo.TokenEnv)
