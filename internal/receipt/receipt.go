@@ -16,13 +16,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 // Schema identifies the stored receipt format.
-const Schema = "review-guard.receipt.v1"
+const Schema = "vethead.receipt.v1"
 
 // Bounds of a stored receipt. Findings past either findings bound are dropped.
 const (

@@ -16,12 +16,12 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const (
 	// CorpusSchema identifies the corpus file format.
-	CorpusSchema = "review-guard.eval-corpus.v1"
+	CorpusSchema = "vethead.eval-corpus.v1"
 
 	maxCorpusBytes = 64 << 20
 )

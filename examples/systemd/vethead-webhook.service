@@ -1,12 +1,12 @@
 [Unit]
-Description=review-guard GitHub webhook server
+Description=vethead GitHub webhook server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=review-guard
-Group=review-guard
+User=vethead
+Group=vethead
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM
@@ -24,9 +24,9 @@ LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
-EnvironmentFile=/etc/review-guard/env
-ReadOnlyPaths=/etc/review-guard
-ExecStart=/usr/local/bin/review-guard serve --config /etc/review-guard/review-guard.toml
+EnvironmentFile=/etc/vethead/env
+ReadOnlyPaths=/etc/vethead
+ExecStart=/usr/local/bin/vethead serve --config /etc/vethead/vethead.toml
 StandardOutput=journal
 StandardError=journal
 

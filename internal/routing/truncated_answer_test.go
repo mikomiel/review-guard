@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/reviewer/direct"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/reviewer/direct"
 )
 
 // A cut answer with text can be a rejection, so it stops the chain. A cut turn
@@ -60,7 +60,7 @@ func TestTruncatedAnswerReachesTheNextReviewerOnlyWithoutText(t *testing.T) {
 			r, err := NewRouter(baseTestConfig(), func(name string) (reviewer.Reviewer, error) {
 				if name == "primary" {
 					return direct.New(config.ReviewerConfig{Kind: "direct", APIFamily: tc.family, BaseURL: srv.URL, Model: "m-1",
-						APIKeyEnv: "REVIEW_GUARD_TEST_KEY"}, direct.Options{APIKey: "example-key"})
+						APIKeyEnv: "VETHEAD_TEST_KEY"}, direct.Options{APIKey: "example-key"})
 				}
 				second++
 				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {

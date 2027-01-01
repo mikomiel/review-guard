@@ -1,6 +1,6 @@
 # Why we won't do it
 
-This file records ideas that review-guard deliberately does not follow.
+This file records ideas that vethead (formerly review-guard) deliberately does not follow.
 Read it before you change one of these decisions. Its counterpart is [Why we do it](WHY-WE-DO-IT.md).
 An agent proposes an entry and the maintainer decides.
 An entry is never rewritten: a new entry supersedes it.
@@ -30,7 +30,7 @@ If you have the result that "Revisit when" names, open an issue with the numbers
 - **Rejected:** not recorded
 - **Evidence:** [architecture](../architecture.md),
   [SECURITY.md](../../SECURITY.md#trust-boundaries),
-  [skill](../../skills/review-guard/SKILL.md)
+  [skill](../../skills/vethead/SKILL.md)
 - **Revisit when:** not recorded
 
 ## WONT-003: No classifier decides a verdict alone

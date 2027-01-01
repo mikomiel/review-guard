@@ -22,9 +22,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 	defaultMaxSnapshotFiles  = 20_000
 	defaultMaxSnapshotBytes  = int64(128 << 20)
 	defaultGitTimeout        = 60 * time.Second
-	userAgentHeader          = "review-guard/1"
+	userAgentHeader          = "vethead/1"
 )
 
 var (

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
 )
 
 // Attempt is the exclusive handle on one receipt. It has the lock from Acquire

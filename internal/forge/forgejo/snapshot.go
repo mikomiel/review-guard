@@ -20,11 +20,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/gitproof"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/gitproof"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const (
@@ -287,7 +287,7 @@ func (c *Client) MaterializeSnapshot(ctx context.Context, opts SnapshotOptions) 
 		}
 	}
 
-	snapDir, err := os.MkdirTemp(opts.TempBaseDir, "review-guard-forgejo-*")
+	snapDir, err := os.MkdirTemp(opts.TempBaseDir, "vethead-forgejo-*")
 	if err != nil {
 		return nil, fmt.Errorf("create Forgejo snapshot dir: %w", err)
 	}

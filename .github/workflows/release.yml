@@ -45,7 +45,7 @@ jobs:
         uses: mikomiel/exactmerge/actions/release-go@c92905601bb107239283df82f80e90e0147e2d93 # v0.27.0
         with:
           version: ${{ needs.verify.outputs.version }}
-          packages: ./cmd/review-guard
+          packages: ./cmd/vethead
           targets: |
             linux/amd64
             linux/arm64
@@ -66,9 +66,9 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
           ARCHIVES: ${{ runner.temp }}/archives
         run: |
-          tar --extract --gzip --file "$ARCHIVES/review-guard_${VERSION}_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
-          "$RUNNER_TEMP/review-guard_${VERSION}_linux_amd64/review-guard" --version | tee /dev/stderr |
-            jq --exit-status --arg version "$VERSION" '.name == "review-guard" and .version == $version'
+          tar --extract --gzip --file "$ARCHIVES/vethead_${VERSION}_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
+          "$RUNNER_TEMP/vethead_${VERSION}_linux_amd64/vethead" --version | tee /dev/stderr |
+            jq --exit-status --arg version "$VERSION" '.name == "vethead" and .version == $version'
 
   # Only a program that starts proves that Windows accepts the cross-built archive.
   windows:
@@ -85,11 +85,11 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          name="review-guard_${VERSION}_windows_amd64"
+          name="vethead_${VERSION}_windows_amd64"
           tar -xzf "$name.tar.gz"
-          bin="./$name/review-guard.exe"
+          bin="./$name/vethead.exe"
           output="$($bin --version)"
-          python -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["name"] == "review-guard" and d["version"] == sys.argv[2]' "$output" "$VERSION"
+          python -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["name"] == "vethead" and d["version"] == sys.argv[2]' "$output" "$VERSION"
 
   wheels:
     needs: verify
@@ -127,8 +127,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check --no-index \
             "$RUNNER_TEMP"/dist/*-manylinux_*_x86_64.whl
-          "$RUNNER_TEMP/venv/bin/review-guard" --version | tee /dev/stderr |
-            jq --exit-status --arg version "$VERSION" '.name == "review-guard" and .version == $version'
+          "$RUNNER_TEMP/venv/bin/vethead" --version | tee /dev/stderr |
+            jq --exit-status --arg version "$VERSION" '.name == "vethead" and .version == $version'
 
   image:
     needs: verify
@@ -142,7 +142,7 @@ jobs:
     steps:
       - uses: mikomiel/exactmerge/actions/release-image@c92905601bb107239283df82f80e90e0147e2d93 # v0.27.0
         with:
-          image: ghcr.io/mikomiel/review-guard
+          image: ghcr.io/mikomiel/vethead
           file: Containerfile
 
   # PyPI trusts this file name, so this job cannot move to a shared workflow or
@@ -177,4 +177,4 @@ jobs:
     steps:
       - uses: mikomiel/exactmerge/actions/release-finalize@c92905601bb107239283df82f80e90e0147e2d93 # v0.27.0
         with:
-          pypi-project: review-guard
+          pypi-project: vethead

@@ -1,14 +1,14 @@
 # CLI Reference
 
-`review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
+`vethead` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
-- Schema version: `review-guard.v1`
+- Schema version: `vethead.v1`
 - Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, optional external classifiers, the MCP server, the composite GitHub Action, the `poll`, `serve`, and `pre-review` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. Nothing is released until a tagged release says so.
 
 ## Global Options and Commands
 
 ```text
-Usage: review-guard [options] [command]
+Usage: vethead [options] [command]
 
 Commands:
   config init    Write a starter TOML configuration
@@ -28,7 +28,7 @@ Options:
   -h, --help             Print this usage message
 ```
 
-Running `review-guard` with no arguments writes usage to `stderr` and exits `2`. Passing unknown flags, unknown commands, or unexpected positional arguments writes an error to `stderr` and exits `2`. Passing `-h` or `--help` writes usage to `stdout` and exits `0`.
+Running `vethead` with no arguments writes usage to `stderr` and exits `2`. Passing unknown flags, unknown commands, or unexpected positional arguments writes an error to `stderr` and exits `2`. Passing `-h` or `--help` writes usage to `stdout` and exits `0`.
 
 ## Exit Codes
 
@@ -45,7 +45,7 @@ Running `review-guard` with no arguments writes usage to `stderr` and exits `2`.
 Prints the binary name and build version as a single-line deterministic JSON object on `stdout`:
 
 ```json
-{"name":"review-guard","version":"dev"}
+{"name":"vethead","version":"dev"}
 ```
 
 Leading `v` prefixes are stripped from tagged build versions; empty or `(devel)` build info maps to `"dev"`. Extra positional arguments exit `2`.
@@ -55,12 +55,12 @@ Leading `v` prefixes are stripped from tagged build versions; empty or `(devel)`
 Writes a starter TOML configuration file atomically (or to `stdout` when `--output -`).
 
 ```text
-Usage: review-guard config init [--output PATH] [--tiered] [--force]
+Usage: vethead config init [--output PATH] [--tiered] [--force]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--output PATH` | `review-guard.toml` | Destination file path, or `-` to print raw TOML to `stdout`. Must not be empty. |
+| `--output PATH` | `vethead.toml` | Destination file path, or `-` to print raw TOML to `stdout`. Must not be empty. |
 | `--tiered` | `false` | Emit the tiered multi-reviewer starter configuration. |
 | `--force` | `false` | Overwrite an existing destination file via temp-file rename. When `false`, refuses existing files via hard-link creation and exits `2`. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
@@ -68,7 +68,7 @@ Usage: review-guard config init [--output PATH] [--tiered] [--force]
 When writing to a file, `stdout` receives:
 
 ```json
-{"ok":true,"path":"review-guard.toml","tiered":false}
+{"ok":true,"path":"vethead.toml","tiered":false}
 ```
 
 ### `init-app`
@@ -76,17 +76,17 @@ When writing to a file, `stdout` receives:
 Generates a least-privilege GitHub App Manifest and optional setup instructions.
 
 ```text
-Usage: review-guard init-app [--name NAME] [--url URL] [--redirect-url URL] [--webhook-url URL] [--public] [--format json|manifest]
+Usage: vethead init-app [--name NAME] [--url URL] [--redirect-url URL] [--webhook-url URL] [--public] [--format json|manifest]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--name NAME` | `""` (`"review-guard"` in manifest) | GitHub App name (1–34 printable runes, no surrounding whitespace or control characters). |
-| `--url URL` | `""` (`"https://example.test/review-guard"` in manifest) | GitHub App homepage URL (`https://` only, no userinfo, fragment, or control characters). |
+| `--name NAME` | `""` (`"vethead"` in manifest) | GitHub App name (1–34 printable runes, no surrounding whitespace or control characters). |
+| `--url URL` | `""` (`"https://example.test/vethead"` in manifest) | GitHub App homepage URL (`https://` only, no userinfo, fragment, or control characters). |
 | `--redirect-url URL` | `""` | Optional manifest creation redirect URL (`https://` or loopback `http://`, no userinfo, fragment, or control characters). |
 | `--webhook-url URL` | `""` | Optional `https://` webhook URL. Setting this enables `hook_attributes.active: true` and `default_events: ["pull_request", "issue_comment"]`; omitting it keeps webhooks disabled. |
 | `--public` | `false` | Mark the GitHub App as public. |
-| `--format FORMAT` | `json` | `json` emits `{"schema":"review-guard.v1","ok":true,"manifest":{...},"instructions":"..."}`; `manifest` emits the raw GitHub App Manifest JSON alone. |
+| `--format FORMAT` | `json` | `json` emits `{"schema":"vethead.v1","ok":true,"manifest":{...},"instructions":"..."}`; `manifest` emits the raw GitHub App Manifest JSON alone. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
 Default permissions in the generated manifest are `contents: read`, `pull_requests: write`, `issues: write`, `metadata: read`, and `checks: read`.
@@ -96,7 +96,7 @@ Default permissions in the generated manifest are `contents: read`, `pull_reques
 Validates the TOML configuration, private-key file permissions, local `git` availability, and (with `--probe`) GitHub App identity, downscoped installation token minting, and REST/GraphQL rate-limit headroom.
 
 ```text
-Usage: review-guard doctor --config PATH [--forge NAME] [--probe]
+Usage: vethead doctor --config PATH [--forge NAME] [--probe]
 ```
 
 | Flag | Default | Description |
@@ -110,7 +110,7 @@ Usage: review-guard doctor --config PATH [--forge NAME] [--probe]
 
 | Field | Type | Description |
 |---|---|---|
-| `schema` | `string` | Always `"review-guard.v1"`. |
+| `schema` | `string` | Always `"vethead.v1"`. |
 | `ok` | `bool` | `true` only when config validation succeeds, `git` is available, and `--probe` (if enabled) passes. |
 | `config_valid` | `bool` | `true` when the configuration and its `prompts_file` are valid. |
 | `github_enabled` | `bool` | `true` when `forge.github` is enabled and `app_id > 0`. |
@@ -135,7 +135,7 @@ If `git` is unavailable after config/probe checks succeed, `doctor` writes the r
 Verifies forge identity, pull-request author separation (`IDENTITY_IS_AUTHOR`), optional expected base/head SHAs, and the SHA-addressed compare diff without running a reviewer or posting anything.
 
 ```text
-Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request N [--forge NAME] [--expected-base SHA] [--expected-head SHA]
+Usage: vethead verify --config PATH --repository OWNER/NAME --pull-request N [--forge NAME] [--expected-base SHA] [--expected-head SHA]
 ```
 
 | Flag | Default | Description |
@@ -148,14 +148,14 @@ Usage: review-guard verify --config PATH --repository OWNER/NAME --pull-request 
 | `--expected-head SHA` | `""` | Optional full 40- or 64-character hex commit SHA; fails with `HEAD_MISMATCH` on mismatch. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
-Emits a `review-guard.v1` `ReviewResult` JSON object on `stdout` on both success and refusal.
+Emits a `vethead.v1` `ReviewResult` JSON object on `stdout` on both success and refusal.
 
 ### `pre-review`
 
 Inspects and reviews a local Git worktree without contacting any forge or mutating the worktree. Requires `[pre_review] allowed_roots` in the configuration; paths outside `allowed_roots` fail closed. Local pre-review never skips pull-request review stages.
 
 ```text
-Usage: review-guard pre-review --config PATH [--dir PATH] [options]
+Usage: vethead pre-review --config PATH [--dir PATH] [options]
 ```
 
 | Flag | Default | Description |
@@ -175,7 +175,7 @@ Emits deterministic JSON on `stdout` and diagnostics on `stderr`, exiting `0` on
 Runs the full exact-head review lifecycle and optionally posts a framed review or comment.
 
 ```text
-Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request N [options]
+Usage: vethead review --config PATH --repository OWNER/NAME --pull-request N [options]
 ```
 
 | Flag | Default | Description |
@@ -193,15 +193,15 @@ Usage: review-guard review --config PATH --repository OWNER/NAME --pull-request 
 | `--no-clean-refresh` | `false` | Disable the zero-LLM clean-refresh approval shortcut. |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
-CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `review-guard.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
+CLI flag/argument validation errors (missing `--config`, invalid `--post`, unknown flags, or unexpected positional arguments) write diagnostics to `stderr` and exit `2` with no JSON on `stdout`. Once validation passes, `review` always writes a deterministic `vethead.v1` `ReviewResult` JSON object to `stdout` on both success and refusal and returns the exit code from `contract.ExitCodeFor(err)`.
 
 ### `eval`
 
 Runs configured reviewers on a local corpus and scores the results. It never contacts a forge. See [Test reviewers on your own cases](evals.md).
 
 ```text
-Usage: review-guard eval --corpus FILE --config FILE [options]
-       review-guard eval compare A.json[#reviewer] B.json[#reviewer]
+Usage: vethead eval --corpus FILE --config FILE [options]
+       vethead eval compare A.json[#reviewer] B.json[#reviewer]
 ```
 
 | Flag | Default | Description |
@@ -227,7 +227,7 @@ The plan and the JSON report have `corpus_sha256`, `config_sha256`, and `prompt`
 Runs the stdio MCP server against the selected forge:
 
 ```text
-Usage: review-guard mcp --config PATH [--forge NAME]
+Usage: vethead mcp --config PATH [--forge NAME]
 ```
 
 | Flag | Default | Description |
@@ -236,13 +236,13 @@ Usage: review-guard mcp --config PATH [--forge NAME]
 | `--forge NAME` | auto | Forge adapter: `github` or `forgejo` (auto-selected when only one is enabled). |
 | `-h`, `--help` | `false` | Print usage to `stdout` and exit `0`. |
 
-## `review-guard.v1` Result Schema
+## `vethead.v1` Result Schema
 
 Top-level fields of `contract.ReviewResult` (fields tagged `omitzero` are omitted when empty/zero):
 
 | Field | Type | Description |
 |---|---|---|
-| `schema` | `string` | Always `"review-guard.v1"`. |
+| `schema` | `string` | Always `"vethead.v1"`. |
 | `ok` | `bool` | `true` on success, `false` on refusal or error. |
 | `refusal_code` | `string` | Closed `RefusalCode` when `ok` is `false`. |
 | `refusal_detail` | `string` | Diagnostic refusal detail (scrubbed of secrets and ANSI sequences). |

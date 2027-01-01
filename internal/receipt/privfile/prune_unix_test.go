@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
 )
 
 const pruneHelperEnv = "PRIVFILE_TEST_PRUNE_ROOT"

@@ -18,10 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const (
@@ -150,7 +150,7 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		defer cancel()
 	}
 
-	runDir, err := os.MkdirTemp(a.tempBaseDir, "review-guard-cli-*")
+	runDir, err := os.MkdirTemp(a.tempBaseDir, "vethead-cli-*")
 	if err != nil {
 		return reviewer.Result{}, contract.WrapRefusal(contract.RefusalReviewerNotStarted, "create isolated CLI temp dir", err)
 	}
@@ -481,9 +481,9 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		stdin = strings.NewReader(sysPrompt + "\n\n" + req.UserPrompt)
 
 	case "command":
-		extraEnv["REVIEW_GUARD_SNAPSHOT_DIR"] = cleanSnap
-		extraEnv["REVIEW_GUARD_SYSTEM_PROMPT_FILE"] = sysPath
-		extraEnv["REVIEW_GUARD_USER_PROMPT_FILE"] = userPath
+		extraEnv["VETHEAD_SNAPSHOT_DIR"] = cleanSnap
+		extraEnv["VETHEAD_SYSTEM_PROMPT_FILE"] = sysPath
+		extraEnv["VETHEAD_USER_PROMPT_FILE"] = userPath
 		args = slices.Clone(a.cfg.Args)
 		stdin = strings.NewReader(req.UserPrompt)
 		streamFn = readRawVerdictStream

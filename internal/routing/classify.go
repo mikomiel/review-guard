@@ -1,6 +1,6 @@
 package routing
 
-import "github.com/mikomiel/review-guard/internal/config"
+import "github.com/mikomiel/vethead/internal/config"
 
 // Tier identifies the risk tier assigned to a pull request.
 type Tier string

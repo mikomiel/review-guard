@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
 )
 
 const (
@@ -53,7 +53,7 @@ func runHelperProcess(mode string, args []string) {
 		os.Exit(0)
 
 	case "spawn-grandchild":
-		marker := os.Getenv("RG_TEST_MARKER")
+		marker := os.Getenv("VH_TEST_MARKER")
 		if len(args) > 0 {
 			marker = args[len(args)-1]
 		}
@@ -124,9 +124,9 @@ func runHelperProcess(mode string, args []string) {
 		rec := map[string]any{
 			"args":          args,
 			"unlisted_set":  os.Getenv("UNLISTED_SECRET") != "",
-			"snapshot_dir":  os.Getenv("REVIEW_GUARD_SNAPSHOT_DIR"),
-			"system_prompt": os.Getenv("REVIEW_GUARD_SYSTEM_PROMPT_FILE"),
-			"user_prompt":   os.Getenv("REVIEW_GUARD_USER_PROMPT_FILE"),
+			"snapshot_dir":  os.Getenv("VETHEAD_SNAPSHOT_DIR"),
+			"system_prompt": os.Getenv("VETHEAD_SYSTEM_PROMPT_FILE"),
+			"user_prompt":   os.Getenv("VETHEAD_USER_PROMPT_FILE"),
 		}
 		data, _ := json.Marshal(rec)
 		v := contract.Verdict{Verdict: contract.VerdictRequestChanges, VerdictBasis: string(data), Findings: blocker}

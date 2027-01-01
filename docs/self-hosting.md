@@ -1,7 +1,7 @@
 # Self-Hosting Guide
 
-`review-guard` supports two self-hosted GitHub automation modes: an HTTP
-webhook server (`review-guard serve`) and a label poller (`review-guard poll`).
+`vethead` supports two self-hosted GitHub automation modes: an HTTP
+webhook server (`vethead serve`) and a label poller (`vethead poll`).
 Both reuse one shared GitHub client, emit content-free JSON logs on `stderr`,
 and leave merge decisions to your forge gate (such as `exactmerge`).
 
@@ -9,8 +9,8 @@ and leave merge decisions to your forge gate (such as `exactmerge`).
 
 | Mode | Best fit | Notes |
 | --- | --- | --- |
-| `review-guard serve` | Low-latency event-driven reviews | Listens on `GET /healthz` and `POST /webhook` behind a TLS-terminating reverse proxy. Supports `pull_request` and optional `issue_comment` commands. |
-| `review-guard poll` | Hosts without inbound HTTPS | Runs batched variable-bound GraphQL polling (max `25` repos). Use `--once` with a systemd timer or run continuously without `--once`. |
+| `vethead serve` | Low-latency event-driven reviews | Listens on `GET /healthz` and `POST /webhook` behind a TLS-terminating reverse proxy. Supports `pull_request` and optional `issue_comment` commands. |
+| `vethead poll` | Hosts without inbound HTTPS | Runs batched variable-bound GraphQL polling (max `25` repos). Use `--once` with a systemd timer or run continuously without `--once`. |
 
 ## `[triggers]` configuration
 
@@ -39,7 +39,7 @@ Defaults and bounds enforced by `internal/config`:
 ## GitHub App webhook setup
 
 1. Terminate TLS at a reverse proxy (Caddy, nginx, or Traefik) forwarding to
-   loopback `127.0.0.1:8080`. Do not expose `review-guard serve` directly to
+   loopback `127.0.0.1:8080`. Do not expose `vethead serve` directly to
    the internet without TLS.
 2. Configure the GitHub App webhook URL (for example
    `https://example.test/webhook`), content type `application/json`, and a
@@ -65,11 +65,11 @@ runs as non-root `65532:65532` with a read-only root filesystem, a `512m`
 `noexec,nosuid` `/tmp` tmpfs default, all Linux capabilities dropped, and no
 shell. Size `/tmp` to at least `max_concurrent * 256m` (`64 MiB` tarball +
 `128 MiB` extracted snapshot + headroom; the default `max_concurrent = 2` needs
-`512m`). The compose file mounts `/etc/review-guard:/etc/review-guard:ro` so
-`review-guard.toml`, any `private_key_file`, and any `webhook_secret_file` under
-`/etc/review-guard/` are available inside the container. Ensure secret files
+`512m`). The compose file mounts `/etc/vethead:/etc/vethead:ro` so
+`vethead.toml`, any `private_key_file`, and any `webhook_secret_file` under
+`/etc/vethead/` are available inside the container. Ensure secret files
 (`private_key_file` and `webhook_secret_file`) are owned by UID `65532` with
-mode `0600` on Unix, and `review-guard.toml` is readable by UID `65532`.
+mode `0600` on Unix, and `vethead.toml` is readable by UID `65532`.
 
 ```sh
 docker compose -f examples/docker-compose.yml up -d
@@ -79,20 +79,20 @@ curl -fsS http://127.0.0.1:8080/healthz
 Verify the published GHCR image before deploying:
 
 ```sh
-gh attestation verify oci://ghcr.io/mikomiel/review-guard:X.Y.Z \
-  --repo mikomiel/review-guard
+gh attestation verify oci://ghcr.io/mikomiel/vethead:X.Y.Z \
+  --repo mikomiel/vethead
 ```
 
 ## systemd
 
 - **Webhook server:** install
-  [`examples/systemd/review-guard-webhook.service`](../examples/systemd/review-guard-webhook.service)
-  with a dedicated `review-guard` user, `/etc/review-guard/env`, and `0600`
-  credential files under `/etc/review-guard/`.
+  [`examples/systemd/vethead-webhook.service`](../examples/systemd/vethead-webhook.service)
+  with a dedicated `vethead` user, `/etc/vethead/env`, and `0600`
+  credential files under `/etc/vethead/`.
 - **Poller:** install
-  [`examples/systemd/review-guard-poll.service`](../examples/systemd/review-guard-poll.service)
-  and [`examples/systemd/review-guard-poll.timer`](../examples/systemd/review-guard-poll.timer).
-  Switch from `DynamicUser=yes` to a dedicated `User=review-guard` (and
+  [`examples/systemd/vethead-poll.service`](../examples/systemd/vethead-poll.service)
+  and [`examples/systemd/vethead-poll.timer`](../examples/systemd/vethead-poll.timer).
+  Switch from `DynamicUser=yes` to a dedicated `User=vethead` (and
   `PrivateTmp=false` or a shared lock root) if you need shared host-local
   `flock` locks or `0600` key-file reads.
 

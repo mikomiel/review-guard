@@ -17,18 +17,18 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/classifier"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/gitproof"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/receipt"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/snapshot"
-	"github.com/mikomiel/review-guard/internal/stoprule"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/classifier"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/gitproof"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/receipt"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/snapshot"
+	"github.com/mikomiel/vethead/internal/stoprule"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 // PostMode selects how a completed review result is published.
@@ -1321,7 +1321,7 @@ func (e *Engine) fetchInterdiff(ctx context.Context, repo, sinceHead, headSHA st
 }
 
 func (e *Engine) downloadTarballTemp(ctx context.Context, repo, ref string) (*os.File, string, error) {
-	f, err := os.CreateTemp(e.tempBaseDir, "review-guard-tarball-*")
+	f, err := os.CreateTemp(e.tempBaseDir, "vethead-tarball-*")
 	if err != nil {
 		return nil, "", contract.WrapRefusal(contract.RefusalForgeError, "create tarball temp file", err)
 	}
@@ -1594,7 +1594,7 @@ func commentRecordsReviewHead(body string, legacyPrefixes []string) bool {
 	if strings.HasPrefix(first, verdict.DefaultMarkerPrefix) {
 		return true
 	}
-	for _, p := range legacyPrefixes {
+	for _, p := range append([]string{verdict.FormerMarkerPrefix}, legacyPrefixes...) {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue

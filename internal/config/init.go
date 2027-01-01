@@ -1,6 +1,6 @@
 package config
 
-const starterMinimalTOML = `# review-guard starter configuration (synthetic example values only).
+const starterMinimalTOML = `# vethead starter configuration (synthetic example values only).
 # Replace app_id, installation_id, identity, and environment variable names
 # for your deployment. Never place private keys or API tokens inline.
 
@@ -43,14 +43,14 @@ mode = "off"
 
 # A private directory (0700) turns on review receipts. The stop rule needs it.
 # [state]
-# dir = "/var/lib/review-guard/state"
+# dir = "/var/lib/vethead/state"
 
 [stop_rule]
 enabled = false
 max_rejections = 3
 `
 
-const starterTieredTOML = `# review-guard tiered starter configuration (synthetic example values only).
+const starterTieredTOML = `# vethead tiered starter configuration (synthetic example values only).
 # Replace app_id, installation_id, identity, and environment variable names
 # for your deployment. Never place private keys or API tokens inline.
 
@@ -123,7 +123,7 @@ mode = "off"
 
 # A private directory (0700) turns on review receipts. The stop rule needs it.
 # [state]
-# dir = "/var/lib/review-guard/state"
+# dir = "/var/lib/vethead/state"
 
 [stop_rule]
 enabled = false

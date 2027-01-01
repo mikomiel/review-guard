@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
 )
 
 const completeVerdict = `{"verdict":"APPROVE","verdict_basis":"No defect found.","earlier_findings":[],"findings":[],"files_not_reviewed":[],"files_read":[]}`
@@ -148,7 +148,7 @@ func completionsSSE(n int, turn scriptedTurn) string {
 // The program gets an empty home and talks to the scripted model only.
 func installedReviewer(t *testing.T, kind string, turns []scriptedTurn) (*Adapter, func() []map[string]any) {
 	t.Helper()
-	name := "REVIEW_GUARD_TEST_" + strings.ToUpper(kind)
+	name := "VETHEAD_TEST_" + strings.ToUpper(kind)
 	binary := os.Getenv(name)
 	if binary == "" {
 		t.Skipf("%s does not name an installed program", name)
@@ -191,7 +191,7 @@ func installedReviewer(t *testing.T, kind string, turns []scriptedTurn) (*Adapte
 // runs an installed program without a real model, so that we can see it. Name
 // the program itself, not a wrapper that changes its environment:
 //
-//	REVIEW_GUARD_TEST_PI=/usr/bin/pi go test -run Installed ./internal/reviewer/cli
+//	VETHEAD_TEST_PI=/usr/bin/pi go test -run Installed ./internal/reviewer/cli
 func TestInstalledProgramGivesAVerdict(t *testing.T) {
 	rejection := strings.NewReplacer(`"APPROVE"`, `"REQUEST_CHANGES"`, `"findings":[]`,
 		`"findings":[{"severity":"BLOCKER","path":"a.txt","line":1,"summary":"s","detail":"","suggestion":""}]`).Replace(completeVerdict)

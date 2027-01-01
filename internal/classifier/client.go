@@ -21,8 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const (
@@ -144,7 +144,7 @@ func NewClient(cfg config.ClassifierConfig, opts ...Option) (*Client, error) {
 		}
 		var keyDigest string
 		if key != "" {
-			sum := sha256.Sum256([]byte("review-guard-classifier-key-v1:" + key))
+			sum := sha256.Sum256([]byte("vethead-classifier-key-v1:" + key))
 			keyDigest = hex.EncodeToString(sum[:])
 		}
 		b := &backend{

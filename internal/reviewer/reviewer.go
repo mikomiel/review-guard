@@ -1,12 +1,12 @@
 // Package reviewer defines the common interface and result types shared by
-// review-guard reviewer backends.
+// vethead reviewer backends.
 package reviewer
 
 import (
 	"context"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // Reviewer runs one confined code review and returns a validated verdict.

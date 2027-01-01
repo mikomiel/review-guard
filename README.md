@@ -1,6 +1,6 @@
-# review-guard
+# vethead
 
-`review-guard` is a single Apache-2.0 Go 1.27.5 binary for confined, exact-head
+`vethead` is a single Apache-2.0 Go 1.27.5 binary for confined, exact-head
 code review evidence. It produces structured review verdicts and framed GitHub
 reviews without merge authority, completing the AI SDLC triad alongside
 `mikomiel/pr-guard` and `mikomiel/exactmerge`.
@@ -17,13 +17,13 @@ reviews without merge authority, completing the AI SDLC triad alongside
 Once a tagged release is published, install with Go 1.27.5+:
 
 ```sh
-go install github.com/mikomiel/review-guard/cmd/review-guard@latest
+go install github.com/mikomiel/vethead/cmd/vethead@latest
 ```
 
 To build from source today:
 
 ```sh
-go build ./cmd/review-guard
+go build ./cmd/vethead
 ```
 
 ## Quickstart
@@ -31,19 +31,19 @@ go build ./cmd/review-guard
 Generate a least-privilege GitHub App manifest and a starter configuration:
 
 ```sh
-./review-guard init-app --name my-reviewer --url https://example.test/my-reviewer
-./review-guard config init --output review-guard.toml
+./vethead init-app --name my-reviewer --url https://example.test/my-reviewer
+./vethead config init --output vethead.toml
 ```
 
 After creating the GitHub App, storing its private key in a `0600` file (or
-environment variable), editing `review-guard.toml`, and exporting your reviewer
+environment variable), editing `vethead.toml`, and exporting your reviewer
 API key variable, run health checks, verify the pull request, and run a review:
 
 ```sh
-./review-guard doctor --config review-guard.toml --probe
-./review-guard verify --config review-guard.toml --repository example-org/example-repo --pull-request 42
-./review-guard review --config review-guard.toml --repository example-org/example-repo --pull-request 42 --post none
-./review-guard review --config review-guard.toml --repository example-org/example-repo --pull-request 42 --post review
+./vethead doctor --config vethead.toml --probe
+./vethead verify --config vethead.toml --repository example-org/example-repo --pull-request 42
+./vethead review --config vethead.toml --repository example-org/example-repo --pull-request 42 --post none
+./vethead review --config vethead.toml --repository example-org/example-repo --pull-request 42 --post review
 ```
 
 See the [Quick start](docs/quick-start.md) for the complete walkthrough.
@@ -96,4 +96,4 @@ See the [Quick start](docs/quick-start.md) for the complete walkthrough.
 - [Security](SECURITY.md) — private vulnerability reporting and trust boundaries.
 - [Code of conduct](CODE_OF_CONDUCT.md) — participation standards.
 - [License](LICENSE) — Apache-2.0.
-- [GitHub Issues](https://github.com/mikomiel/review-guard/issues) — bug reports and feature requests.
+- [GitHub Issues](https://github.com/mikomiel/vethead/issues) — bug reports and feature requests.

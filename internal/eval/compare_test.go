@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // testReport has one reviewer "r" with n defect cases d0.. and n clean cases
@@ -227,7 +227,7 @@ func TestCompareRefusals(t *testing.T) {
 		}
 	}
 	path := save(t, testReport(1, 1, func(string, int) string { return "" }))
-	if err := os.WriteFile(path, []byte(`{"schema":"review-guard.eval.v1","hint":1}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"schema":"vethead.eval.v1","hint":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{path: "invalid JSON", filepath.Dir(path): "regular file"} {

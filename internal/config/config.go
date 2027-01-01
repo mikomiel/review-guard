@@ -1,4 +1,4 @@
-// Package config parses and validates strict TOML configuration for review-guard.
+// Package config parses and validates strict TOML configuration for vethead.
 package config
 
 import (
@@ -19,8 +19,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/stoprule"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/stoprule"
 )
 
 const (
@@ -77,7 +77,7 @@ var (
 	effortRe       = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 )
 
-// Config is the validated top-level configuration for review-guard.
+// Config is the validated top-level configuration for vethead.
 type Config struct {
 	PromptsFile string `toml:"prompts_file"`
 

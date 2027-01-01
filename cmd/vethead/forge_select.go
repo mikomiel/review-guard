@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/engine"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/forge/forgejo"
-	"github.com/mikomiel/review-guard/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/engine"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/forge/forgejo"
+	"github.com/mikomiel/vethead/internal/forge/github"
 )
 
 type forgeSelection struct {

@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 func TestEndpointResolution(t *testing.T) {
@@ -52,7 +52,7 @@ func TestEndpointResolution(t *testing.T) {
 				APIFamily: tc.family,
 				BaseURL:   tc.base,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}
 			c, err := NewClient(cfg, "", nil, 0, 0)
 			if err != nil {
@@ -95,7 +95,7 @@ func TestEndpointURLValidation(t *testing.T) {
 				APIFamily: "openai",
 				BaseURL:   tc.baseURL,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, "", nil, 0, 0)
 			if tc.wantOK && err != nil {
 				t.Fatalf("NewClient(%q) unexpected error: %v", tc.baseURL, err)
@@ -196,7 +196,7 @@ func TestOpenAIMultiTurnReviewLoop(t *testing.T) {
 		APIFamily: "openai",
 		BaseURL:   srv.URL + "/",
 		Model:     "gpt-test",
-		APIKeyEnv: "REVIEW_GUARD_OPENAI_KEY",
+		APIKeyEnv: "VETHEAD_OPENAI_KEY",
 		MaxTurns:  5,
 	}, Options{APIKey: testAuth})
 	if err != nil {
@@ -314,7 +314,7 @@ func TestAnthropicMultiTurnReviewLoop(t *testing.T) {
 		APIFamily: "anthropic",
 		BaseURL:   srv.URL + "/v1",
 		Model:     "claude-test",
-		APIKeyEnv: "REVIEW_GUARD_ANTHROPIC_KEY",
+		APIKeyEnv: "VETHEAD_ANTHROPIC_KEY",
 		MaxTurns:  5,
 	}, Options{APIKey: testAuth})
 	if err != nil {
@@ -367,7 +367,7 @@ func TestRedirectRefused(t *testing.T) {
 		APIFamily: "openai",
 		BaseURL:   redirector.URL,
 		Model:     "test-model",
-		APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		APIKeyEnv: "VETHEAD_TEST_KEY",
 	}, Options{APIKey: "synthetic-key"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -396,7 +396,7 @@ func TestOversizedResponseRefused(t *testing.T) {
 		APIFamily: "openai",
 		BaseURL:   srv.URL,
 		Model:     "test-model",
-		APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		APIKeyEnv: "VETHEAD_TEST_KEY",
 	}, Options{MaxResponseBytes: 128})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -428,7 +428,7 @@ func TestMaxTurnsExhausted(t *testing.T) {
 		APIFamily: "openai",
 		BaseURL:   srv.URL,
 		Model:     "test-model",
-		APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+		APIKeyEnv: "VETHEAD_TEST_KEY",
 		MaxTurns:  2,
 	}, Options{})
 	if err != nil {
@@ -454,7 +454,7 @@ func TestContextCancellationAndTimeout(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   "http://127.0.0.1:1",
 			Model:     "test-model",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -485,7 +485,7 @@ func TestContextCancellationAndTimeout(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "test-model",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -520,7 +520,7 @@ func TestContextCancellationAndTimeout(t *testing.T) {
 			APIFamily: "anthropic",
 			BaseURL:   srv.URL,
 			Model:     "test-model",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -563,7 +563,7 @@ func TestAPIKeyAndANSIRedaction(t *testing.T) {
 				APIFamily: tc.family,
 				BaseURL:   srv.URL,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, Options{APIKey: rawKey})
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -632,7 +632,7 @@ func TestVerdictErrorDoesNotLeakAPIKey(t *testing.T) {
 				APIFamily: "openai",
 				BaseURL:   srv.URL,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, Options{APIKey: testKey})
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -731,7 +731,7 @@ func TestReviewVerdictIncompleteAndFenced(t *testing.T) {
 				APIFamily: "openai",
 				BaseURL:   srv.URL,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, Options{APIKey: "example-key-three"})
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -754,7 +754,7 @@ func TestNewValidationAndEnvKeyLookup(t *testing.T) {
 		assertRefusalCode(t, err, contract.RefusalConfigInvalid)
 	}
 
-	const envName = "REVIEW_GUARD_DIRECT_ENV_TEST"
+	const envName = "VETHEAD_DIRECT_ENV_TEST"
 	const envVal = "synthetic-env-key-123"
 	t.Setenv(envName, envVal)
 	r, err := New(config.ReviewerConfig{
@@ -791,7 +791,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -816,7 +816,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			APIFamily: "anthropic",
 			BaseURL:   srv.URL,
 			Model:     "claude-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -843,7 +843,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 				APIFamily: "openai",
 				BaseURL:   srv.URL,
 				Model:     "gpt-test",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, Options{})
 			if err != nil {
 				srv.Close()
@@ -906,7 +906,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 			Effort:    "high",
 			MaxTokens: 2048,
 		}, Options{})
@@ -961,7 +961,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			APIFamily: "anthropic",
 			BaseURL:   srv.URL,
 			Model:     "claude-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 			MaxTokens: 1024,
 		}, Options{MaxTokens: 2048})
 		if err != nil {
@@ -1005,7 +1005,7 @@ func TestTruncationUnavailableProgressAndConfigOverrides(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1041,7 +1041,7 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{HTTPClient: &http.Client{Timeout: 25 * time.Millisecond}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1092,7 +1092,7 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   srv.URL,
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1140,7 +1140,7 @@ func TestTransportTimeoutOnTurnStartAndDefaultHTTPClient(t *testing.T) {
 			APIFamily: "openai",
 			BaseURL:   "https://api.example.test",
 			Model:     "gpt-test",
-			APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+			APIKeyEnv: "VETHEAD_TEST_KEY",
 		}, "", &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				gotDeadline, hasDeadline = r.Context().Deadline()
@@ -1351,7 +1351,7 @@ func TestApproveRequiresFullCandidateDiffRead(t *testing.T) {
 				APIFamily: "openai",
 				BaseURL:   srv.URL,
 				Model:     "test-model",
-				APIKeyEnv: "REVIEW_GUARD_TEST_KEY",
+				APIKeyEnv: "VETHEAD_TEST_KEY",
 			}, Options{})
 			if err != nil {
 				t.Fatalf("New: %v", err)

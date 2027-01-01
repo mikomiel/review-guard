@@ -10,13 +10,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/routing"
 )
 
 const (
 	// ReportSchema identifies the evaluation output format.
-	ReportSchema = "review-guard.eval.v1"
+	ReportSchema = "vethead.eval.v1"
 
 	// nearLines is how far outside the expected range a finding still counts.
 	nearLines = 5

@@ -10,7 +10,7 @@ from exactmerge import policy
 from exactmerge.cli import read_policy
 
 rules = read_policy(".github/exactmerge.toml")
-assert rules.repository == "mikomiel/review-guard" and rules.base_branch == "main"
+assert rules.repository == "mikomiel/vethead" and rules.base_branch == "main"
 assert rules.forge == "github"
 assert rules.reviewer_id == 351676210
 assert rules.reviewer_login == "ecomwizards-gandalf[bot]"
@@ -33,7 +33,7 @@ expected_ordinary = {
     "docs/*.md",
     "examples/*.toml",
     "examples/*.json",
-    "skills/review-guard/SKILL.md",
+    "skills/vethead/SKILL.md",
 }
 assert set(rules.ordinary_paths) == expected_ordinary
 
@@ -41,15 +41,15 @@ for path in (
     "README.md",
     "CHANGELOG.md",
     "docs/architecture.md",
-    "examples/review-guard.toml",
+    "examples/vethead.toml",
     "examples/eval-corpus.json",
-    "skills/review-guard/SKILL.md",
+    "skills/vethead/SKILL.md",
 ):
     assert policy.ordinary(path, rules), path
 
 for path in (
-    "cmd/review-guard/main.go",
-    "cmd/review-guard/main_test.go",
+    "cmd/vethead/main.go",
+    "cmd/vethead/main_test.go",
     "internal/buildinfo/version.go",
     "internal/buildinfo/version_test.go",
     "scripts/check_policy.py",
@@ -79,7 +79,7 @@ for path in (
     ".release-please-manifest.json",
     "docs/nested/a.md",
     "examples/mcp/claude.json",
-    "examples/systemd/review-guard.service",
+    "examples/systemd/vethead.service",
     "unknown",
 ):
     assert not policy.ordinary(path, rules), path
@@ -238,7 +238,7 @@ for updated in (
     assert policy.review_plan([updated], rules)[head][0] != "success"
     assert not decision(updated)[0]
 
-fork = dict(pr, head=dict(pr["head"], repo={"full_name": "someone/review-guard"}))
+fork = dict(pr, head=dict(pr["head"], repo={"full_name": "someone/vethead"}))
 assert decision(fork) == (False, "pull_request_from_fork")
 
 closed = dict(pr, state="closed")

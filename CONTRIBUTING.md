@@ -1,8 +1,8 @@
-# Contributing to review-guard
+# Contributing to vethead
 
 We welcome reproducible bug reports, documentation fixes, and focused changes
 for confined, exact-head code review evidence. Start a
-[discussion in an issue](https://github.com/mikomiel/review-guard/issues/new/choose)
+[discussion in an issue](https://github.com/mikomiel/vethead/issues/new/choose)
 before adding a new dependency or expanding the runtime trust boundary. Read
 [why we do it](docs/decisions/WHY-WE-DO-IT.md) and
 [why we won't do it](docs/decisions/WHY-WE-WONT-DO-IT.md) first, and add an entry when
@@ -39,7 +39,7 @@ go mod verify
 go vet ./...
 go test -race -shuffle=on -timeout 120s ./...
 for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-  GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/review-guard
+  GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/vethead
 done
 ```
 
@@ -102,10 +102,10 @@ eligible for automatic merge:
 - `docs/*.md`
 - `examples/*.toml`
 - `examples/*.json`
-- `skills/review-guard/SKILL.md`
+- `skills/vethead/SKILL.md`
 
 Everything else requires a human maintainer merge, including
-`cmd/review-guard/**`, `internal/**`, `scripts/**`, `.github/**`, `go.mod`,
+`cmd/vethead/**`, `internal/**`, `scripts/**`, `.github/**`, `go.mod`,
 `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `LICENSE`,
 `release-please*`, every release PR, and every PR from a fork.
 

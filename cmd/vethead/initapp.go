@@ -8,8 +8,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/initapp"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/initapp"
 )
 
 type initAppOutput struct {
@@ -28,7 +28,7 @@ func runInitApp(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	fs := flag.NewFlagSet(binaryName+" init-app", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
-	name := fs.String("name", "", "GitHub App name (default review-guard)")
+	name := fs.String("name", "", "GitHub App name (default vethead)")
 	appURL := fs.String("url", "", "GitHub App homepage URL (https:// only)")
 	redirectURL := fs.String("redirect-url", "", "optional manifest creation redirect URL")
 	webhookURL := fs.String("webhook-url", "", "optional https:// webhook URL (enables webhooks)")
@@ -84,7 +84,7 @@ func writeInitAppUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
 		"Usage: %s init-app [--name NAME] [--url URL] [--redirect-url URL] [--webhook-url URL] [--public] [--format json|manifest]\n\n"+
 			"Options:\n"+
-			"  --name NAME            GitHub App name (default review-guard)\n"+
+			"  --name NAME            GitHub App name (default vethead)\n"+
 			"  --url URL              GitHub App homepage URL (https:// only)\n"+
 			"  --redirect-url URL     Optional manifest creation redirect URL\n"+
 			"  --webhook-url URL      Optional https:// webhook URL (enables webhooks)\n"+

@@ -22,32 +22,32 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/initapp"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/initapp"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const smokeBinaryTimeout = 30 * time.Second
 
 func resolveSmokeBinary(t *testing.T) string {
 	t.Helper()
-	bin := os.Getenv("REVIEW_GUARD_SMOKE_BIN")
+	bin := os.Getenv("VETHEAD_SMOKE_BIN")
 	if bin == "" {
 		return ""
 	}
 	info, err := os.Lstat(bin)
 	if err != nil {
-		t.Fatalf("lstat REVIEW_GUARD_SMOKE_BIN %q: %v", bin, err)
+		t.Fatalf("lstat VETHEAD_SMOKE_BIN %q: %v", bin, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("REVIEW_GUARD_SMOKE_BIN %q must not be a symlink", bin)
+		t.Fatalf("VETHEAD_SMOKE_BIN %q must not be a symlink", bin)
 	}
 	if !info.Mode().IsRegular() {
-		t.Fatalf("REVIEW_GUARD_SMOKE_BIN %q must be a regular file", bin)
+		t.Fatalf("VETHEAD_SMOKE_BIN %q must be a regular file", bin)
 	}
 	abs, err := filepath.Abs(bin)
 	if err != nil {
-		t.Fatalf("resolve REVIEW_GUARD_SMOKE_BIN %q: %v", bin, err)
+		t.Fatalf("resolve VETHEAD_SMOKE_BIN %q: %v", bin, err)
 	}
 	return abs
 }
@@ -74,7 +74,7 @@ func runSmokeCLI(t *testing.T, smokeBin string, args []string, stdout, stderr *b
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return exitErr.ExitCode()
 	}
-	t.Fatalf("exec REVIEW_GUARD_SMOKE_BIN %q %v failed: %v (stderr=%q)", smokeBin, args, err, stderr.String())
+	t.Fatalf("exec VETHEAD_SMOKE_BIN %q %v failed: %v (stderr=%q)", smokeBin, args, err, stderr.String())
 	return -1
 }
 
@@ -86,7 +86,7 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 		baseSHA        = "1111111111111111111111111111111111111111"
 		headSHA        = "2222222222222222222222222222222222222222"
 		botIdentity    = "my-reviewer[bot]"
-		apiKeyEnv      = "REVIEW_GUARD_SMOKE_OPENAI_KEY"
+		apiKeyEnv      = "VETHEAD_SMOKE_OPENAI_KEY"
 		secretTitle    = "SECRET-TITLE-SENTINEL"
 		secretBody     = "SECRET-BODY-SENTINEL"
 		secretDiffText = "SECRET-DIFF-SENTINEL"
@@ -338,7 +338,7 @@ func TestQuickstartLoopbackSmoke(t *testing.T) {
 	defer openAISrv.Close()
 
 	// 3. Write loopback TOML config referencing the 0600 RSA key file.
-	cfgPath := filepath.Join(dir, "review-guard.toml")
+	cfgPath := filepath.Join(dir, "vethead.toml")
 	cfgTOML := fmt.Sprintf(`
 [forge.github]
 enabled = true
@@ -484,7 +484,7 @@ func TestReviewForkReviewerRefused(t *testing.T) {
 		baseSHA     = "1111111111111111111111111111111111111111"
 		headSHA     = "2222222222222222222222222222222222222222"
 		botIdentity = "my-reviewer[bot]"
-		apiKeyEnv   = "REVIEW_GUARD_FORK_TEST_OPENAI_KEY"
+		apiKeyEnv   = "VETHEAD_FORK_TEST_OPENAI_KEY"
 	)
 
 	installToken := "test-fork-install-" + "tok-01"
@@ -651,8 +651,8 @@ func TestReviewTieredFallback(t *testing.T) {
 		baseSHA     = "1111111111111111111111111111111111111111"
 		headSHA     = "2222222222222222222222222222222222222222"
 		botIdentity = "my-reviewer[bot]"
-		primaryEnv  = "REVIEW_GUARD_TIER_PRIMARY_KEY"
-		secondEnv   = "REVIEW_GUARD_TIER_SECOND_KEY"
+		primaryEnv  = "VETHEAD_TIER_PRIMARY_KEY"
+		secondEnv   = "VETHEAD_TIER_SECOND_KEY"
 	)
 
 	installToken := "test-tier-install-" + "tok-01"

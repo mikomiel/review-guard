@@ -25,13 +25,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/buildinfo"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge/github"
-	"github.com/mikomiel/review-guard/internal/mcpserver"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/buildinfo"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/mcpserver"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 type failingWriter struct {
@@ -45,7 +45,7 @@ func (f failingWriter) Write([]byte) (int, error) {
 func TestRun(t *testing.T) {
 	t.Parallel()
 
-	wantVersionLine := `{"name":"review-guard","version":"` + buildinfo.Version() + "\"}\n"
+	wantVersionLine := `{"name":"vethead","version":"` + buildinfo.Version() + "\"}\n"
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -95,7 +95,7 @@ func TestRun(t *testing.T) {
 			name:          "version short help",
 			args:          []string{"version", "-h"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard version",
+			wantStdoutHas: "Usage: vethead version",
 		},
 		{
 			name:          "version extra arg",
@@ -125,7 +125,7 @@ func TestRun(t *testing.T) {
 			name:          "doctor help flag",
 			args:          []string{"doctor", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard doctor",
+			wantStdoutHas: "Usage: vethead doctor",
 		},
 		{
 			name:          "doctor missing config",
@@ -137,7 +137,7 @@ func TestRun(t *testing.T) {
 			name:          "init-app help flag",
 			args:          []string{"init-app", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard init-app",
+			wantStdoutHas: "Usage: vethead init-app",
 		},
 		{
 			name:          "init-app invalid format",
@@ -149,7 +149,7 @@ func TestRun(t *testing.T) {
 			name:          "mcp help flag",
 			args:          []string{"mcp", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard mcp",
+			wantStdoutHas: "Usage: vethead mcp",
 		},
 		{
 			name:          "mcp missing config",
@@ -173,7 +173,7 @@ func TestRun(t *testing.T) {
 			name:          "poll help flag",
 			args:          []string{"poll", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard poll",
+			wantStdoutHas: "Usage: vethead poll",
 		},
 		{
 			name:          "poll missing config",
@@ -191,7 +191,7 @@ func TestRun(t *testing.T) {
 			name:          "review help flag",
 			args:          []string{"review", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard review",
+			wantStdoutHas: "Usage: vethead review",
 		},
 		{
 			name:          "review missing config",
@@ -209,7 +209,7 @@ func TestRun(t *testing.T) {
 			name:          "serve help flag",
 			args:          []string{"serve", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard serve",
+			wantStdoutHas: "Usage: vethead serve",
 		},
 		{
 			name:          "serve missing config",
@@ -233,13 +233,13 @@ func TestRun(t *testing.T) {
 			name:          "no arguments prints usage to stderr",
 			args:          nil,
 			wantCode:      2,
-			wantStderrHas: "Usage: review-guard [options] [command]",
+			wantStderrHas: "Usage: vethead [options] [command]",
 		},
 		{
 			name:          "version=false with no command prints usage to stderr",
 			args:          []string{"--version=false"},
 			wantCode:      2,
-			wantStderrHas: "Usage: review-guard [options] [command]",
+			wantStderrHas: "Usage: vethead [options] [command]",
 		},
 		{
 			name:          "unknown flag",
@@ -269,13 +269,13 @@ func TestRun(t *testing.T) {
 			name:          "config without subcommand",
 			args:          []string{"config"},
 			wantCode:      2,
-			wantStderrHas: "Usage: review-guard config <subcommand>",
+			wantStderrHas: "Usage: vethead config <subcommand>",
 		},
 		{
 			name:          "config help",
 			args:          []string{"config", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard config <subcommand>",
+			wantStdoutHas: "Usage: vethead config <subcommand>",
 		},
 		{
 			name:          "config unknown subcommand",
@@ -287,7 +287,7 @@ func TestRun(t *testing.T) {
 			name:          "config init help",
 			args:          []string{"config", "init", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard config init",
+			wantStdoutHas: "Usage: vethead config init",
 		},
 		{
 			name:          "config init extra positional argument",
@@ -392,7 +392,7 @@ func TestConfigInitFiles(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	minPath := filepath.Join(dir, "review-guard.toml")
+	minPath := filepath.Join(dir, "vethead.toml")
 	tieredPath := filepath.Join(dir, "tiered.toml")
 
 	// Initial minimal write succeeds and emits deterministic JSON confirmation.
@@ -496,7 +496,7 @@ func assertNoInitTempFiles(t *testing.T, dir string) {
 		t.Fatalf("readdir %q: %v", dir, err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".review-guard-init-") {
+		if strings.HasPrefix(entry.Name(), ".vethead-init-") {
 			t.Fatalf("leftover temp file found: %q", entry.Name())
 		}
 	}
@@ -508,7 +508,7 @@ func TestVerifyCLI(t *testing.T) {
 		headSHA = "2222222222222222222222222222222222222222"
 		other   = "3333333333333333333333333333333333333333"
 		repo    = "example-org/example-repo"
-		envKey  = "REVIEW_GUARD_VERIFY_TEST_KEY"
+		envKey  = "VETHEAD_VERIFY_TEST_KEY"
 	)
 
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -602,7 +602,7 @@ func TestVerifyCLI(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "review-guard.toml")
+	cfgPath := filepath.Join(dir, "vethead.toml")
 	cfgTOML := fmt.Sprintf(`
 [forge.github]
 enabled = true
@@ -660,7 +660,7 @@ default_reviewer = "primary"
 			name:          "help prints usage",
 			args:          []string{"verify", "--help"},
 			wantCode:      0,
-			wantStdoutHas: "Usage: review-guard verify",
+			wantStdoutHas: "Usage: vethead verify",
 		},
 		{
 			name:          "missing config flag",
@@ -879,14 +879,14 @@ kind = "direct"
 api_family = "openai"
 base_url = "https://api.example.test/v1"
 model = "model-a"
-api_key_env = "REVIEW_GUARD_DOC_KEY_A"
+api_key_env = "VETHEAD_DOC_KEY_A"
 
 [reviewers.secondary]
 kind = "direct"
 api_family = "openai"
 base_url = "https://api.example.test/v1"
 model = "model-b"
-api_key_env = "REVIEW_GUARD_DOC_KEY_B"
+api_key_env = "VETHEAD_DOC_KEY_B"
 
 [routing]
 default_reviewer = "primary"
@@ -937,7 +937,7 @@ func newTestGitHubKeyEnv(t *testing.T, envName string) {
 }
 
 func TestMCPSharedClientCachesIdentityAndToken(t *testing.T) {
-	const keyEnv = "REVIEW_GUARD_MCP_TEST_KEY"
+	const keyEnv = "VETHEAD_MCP_TEST_KEY"
 	newTestGitHubKeyEnv(t, keyEnv)
 
 	baseSHA := strings.Repeat("a", 40)
@@ -981,7 +981,7 @@ func TestMCPSharedClientCachesIdentityAndToken(t *testing.T) {
 			}
 			_, _ = fmt.Fprintf(w, `{"status":"ahead","merge_base_commit":{"sha":%q},"ahead_by":1,"behind_by":0,"total_commits":1,"files":[{"filename":"a.go"}]}`, baseSHA)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/pulls/7/reviews":
-			_, _ = w.Write([]byte(`[{"id":11,"user":{"login":"my-reviewer[bot]"},"state":"APPROVED","body":"<!-- review-guard:` + headSHA + ` -->\n<!-- review-guard-base:` + baseSHA + ` -->\n\nReviewed-Head: ` + headSHA + `","submitted_at":"2026-12-30T12:00:00Z"}]`))
+			_, _ = w.Write([]byte(`[{"id":11,"user":{"login":"my-reviewer[bot]"},"state":"APPROVED","body":"<!-- vethead:` + headSHA + ` -->\n<!-- vethead-base:` + baseSHA + ` -->\n\nReviewed-Head: ` + headSHA + `","submitted_at":"2026-12-30T12:00:00Z"}]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/example-org/example-repo/issues/7/comments":
 			_, _ = w.Write([]byte(`[]`))
 		default:
@@ -1029,7 +1029,7 @@ func TestMCPSharedClientCachesIdentityAndToken(t *testing.T) {
 }
 
 func TestExecuteStatusRejectsMalformedSubmittedAt(t *testing.T) {
-	const keyEnv = "REVIEW_GUARD_MCP_BAD_TS_KEY"
+	const keyEnv = "VETHEAD_MCP_BAD_TS_KEY"
 	newTestGitHubKeyEnv(t, keyEnv)
 
 	baseSHA := strings.Repeat("a", 40)
@@ -1106,7 +1106,7 @@ func TestExecuteStatusRejectsMalformedSubmittedAt(t *testing.T) {
 func TestPollCLIOnceDryRun(t *testing.T) {
 	const (
 		repo    = "example-org/example-repo"
-		envKey  = "REVIEW_GUARD_POLL_TEST_KEY"
+		envKey  = "VETHEAD_POLL_TEST_KEY"
 		baseSHA = "1111111111111111111111111111111111111111"
 		headSHA = "2222222222222222222222222222222222222222"
 		oldHead = "3333333333333333333333333333333333333333"
@@ -1164,7 +1164,7 @@ func TestPollCLIOnceDryRun(t *testing.T) {
 									"headRefOid":  headSHA,
 									"labels": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false},
-										"nodes":    []map[string]string{{"name": "review-guard"}},
+										"nodes":    []map[string]string{{"name": "vethead"}},
 									},
 									"timelineItems": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
@@ -1172,7 +1172,7 @@ func TestPollCLIOnceDryRun(t *testing.T) {
 											"__typename": "LabeledEvent",
 											"createdAt":  "2026-01-01T10:00:00Z",
 											"actor":      map[string]string{"login": "maintainer"},
-											"label":      map[string]string{"name": "review-guard"},
+											"label":      map[string]string{"name": "vethead"},
 										}},
 									},
 									"reviews": map[string]any{
@@ -1201,7 +1201,7 @@ func TestPollCLIOnceDryRun(t *testing.T) {
 											"databaseId":  9,
 											"id":          "PRR_9",
 											"state":       "APPROVED",
-											"body":        "<!-- review-guard:" + oldHead + " -->",
+											"body":        "<!-- vethead:" + oldHead + " -->",
 											"submittedAt": "2026-01-01T09:00:00Z",
 											"author":      map[string]string{"login": "my-reviewer[bot]"},
 										}},
@@ -1235,14 +1235,14 @@ kind = "direct"
 api_family = "openai"
 base_url = "https://api.example.test/v1"
 model = "model-a"
-api_key_env = "REVIEW_GUARD_POLL_LLM_KEY"
+api_key_env = "VETHEAD_POLL_LLM_KEY"
 
 [routing]
 default_reviewer = "primary"
 
 [triggers]
 repositories = [%q]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer"]
 auto_refresh_approved = true
 remove_label_on_post = true
@@ -1280,7 +1280,7 @@ remove_label_on_post = true
 // The router and the engine treat a reviewer that is not built as a free
 // failure, so a missing API key must stop here and not in the backend.
 func TestNewReviewerNeedsNamedAPIKey(t *testing.T) {
-	const envName = "REVIEW_GUARD_EMPTY_REVIEWER_KEY"
+	const envName = "VETHEAD_EMPTY_REVIEWER_KEY"
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1331,8 +1331,8 @@ func (b *syncBuffer) String() string {
 
 func TestServeCLIMissingSecretAndLoopback(t *testing.T) {
 	const (
-		secretEnv = "REVIEW_GUARD_SERVE_TEST_SECRET"
-		keyEnv    = "REVIEW_GUARD_SERVE_TEST_KEY"
+		secretEnv = "VETHEAD_SERVE_TEST_SECRET"
+		keyEnv    = "VETHEAD_SERVE_TEST_KEY"
 	)
 
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -1364,14 +1364,14 @@ kind = "direct"
 api_family = "openai"
 base_url = "https://api.example.test/v1"
 model = "model-a"
-api_key_env = "REVIEW_GUARD_SERVE_LLM_KEY"
+api_key_env = "VETHEAD_SERVE_LLM_KEY"
 
 [routing]
 default_reviewer = "primary"
 
 [triggers]
 repositories = ["example-org/example-repo"]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer"]
 `, keyPath)
 		if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
@@ -1429,14 +1429,14 @@ kind = "direct"
 api_family = "openai"
 base_url = "https://api.example.test/v1"
 model = "model-a"
-api_key_env = "REVIEW_GUARD_SERVE_LLM_KEY"
+api_key_env = "VETHEAD_SERVE_LLM_KEY"
 
 [routing]
 default_reviewer = "primary"
 
 [triggers]
 repositories = ["example-org/example-repo"]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer"]
 webhook_secret_env = %q
 `, keyEnv, ghSrv.URL, secretEnv)
@@ -1532,7 +1532,7 @@ webhook_secret_env = %q
 		}
 
 		// Signed webhook hits FetchPRState -> mergeable:false is ignored cleanly.
-		prPayload := fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":42,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, baseSHA, headSHA)
+		prPayload := fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":42,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, baseSHA, headSHA)
 		mac := hmac.New(sha256.New, []byte(webhookSecret))
 		mac.Write([]byte(prPayload))
 		req2, err := http.NewRequest(http.MethodPost, "http://"+listenAddr+"/webhook", strings.NewReader(prPayload))
@@ -1576,7 +1576,7 @@ webhook_secret_env = %q
 func TestExecuteStatusBaseHeadMatching(t *testing.T) {
 	const (
 		repo    = "example-org/example-repo"
-		envKey  = "REVIEW_GUARD_STATUS_MATCH_KEY"
+		envKey  = "VETHEAD_STATUS_MATCH_KEY"
 		base1   = "1111111111111111111111111111111111111111"
 		base2   = "2222222222222222222222222222222222222222"
 		headSHA = "3333333333333333333333333333333333333333"
@@ -1681,7 +1681,7 @@ func TestExecuteStatusBaseHeadMatching(t *testing.T) {
 func TestExecutePollEnforcesRequireOpenAndDisallowDraft(t *testing.T) {
 	const (
 		repo    = "example-org/example-repo"
-		envKey  = "REVIEW_GUARD_POLL_GUARD_KEY"
+		envKey  = "VETHEAD_POLL_GUARD_KEY"
 		baseSHA = "1111111111111111111111111111111111111111"
 		headSHA = "2222222222222222222222222222222222222222"
 		oldHead = "3333333333333333333333333333333333333333"
@@ -1774,19 +1774,19 @@ func TestExecutePollEnforcesRequireOpenAndDisallowDraft(t *testing.T) {
 					events := []map[string]any{}
 					reviews := []map[string]any{}
 					if tc.hasLabel {
-						labels = append(labels, map[string]string{"name": "review-guard"})
+						labels = append(labels, map[string]string{"name": "vethead"})
 						events = append(events, map[string]any{
 							"__typename": "LabeledEvent",
 							"createdAt":  "2026-01-01T10:00:00Z",
 							"actor":      map[string]string{"login": "maintainer"},
-							"label":      map[string]string{"name": "review-guard"},
+							"label":      map[string]string{"name": "vethead"},
 						})
 					} else {
 						reviews = append(reviews, map[string]any{
 							"databaseId":  9,
 							"id":          "PRR_9",
 							"state":       "APPROVED",
-							"body":        "<!-- review-guard:" + oldHead + " -->",
+							"body":        "<!-- vethead:" + oldHead + " -->",
 							"submittedAt": "2026-01-01T09:00:00Z",
 							"author":      map[string]string{"login": "my-reviewer[bot]"},
 						})
@@ -1849,14 +1849,14 @@ kind = "direct"
 api_family = "openai"
 base_url = %q
 model = "model-a"
-api_key_env = "REVIEW_GUARD_POLL_LLM_KEY"
+api_key_env = "VETHEAD_POLL_LLM_KEY"
 
 [routing]
 default_reviewer = "primary"
 
 [triggers]
 repositories = [%q]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer"]
 allow_drafts = false
 auto_refresh_approved = true

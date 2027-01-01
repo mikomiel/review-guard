@@ -1,7 +1,7 @@
 services:
-  review-guard:
+  vethead:
     # Replace X.Y.Z with a published release tag (or pin by @sha256:... digest).
-    image: ghcr.io/mikomiel/review-guard:X.Y.Z
+    image: ghcr.io/mikomiel/vethead:X.Y.Z
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -17,16 +17,16 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     env_file:
-      - /etc/review-guard/env
+      - /etc/vethead/env
     volumes:
-      # Mounts review-guard.toml plus any private_key_file or webhook_secret_file
-      # under /etc/review-guard/. Secret files must be owned by UID 65532 with
-      # mode 0600 on Unix; review-guard.toml must be readable by UID 65532.
-      - /etc/review-guard:/etc/review-guard:ro
+      # Mounts vethead.toml plus any private_key_file or webhook_secret_file
+      # under /etc/vethead/. Secret files must be owned by UID 65532 with
+      # mode 0600 on Unix; vethead.toml must be readable by UID 65532.
+      - /etc/vethead:/etc/vethead:ro
     command:
       - "serve"
       - "--config"
-      - "/etc/review-guard/review-guard.toml"
+      - "/etc/vethead/vethead.toml"
       - "--listen"
       - "0.0.0.0:8080"
     stop_grace_period: 35s

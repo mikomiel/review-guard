@@ -1,6 +1,6 @@
 .policy-engine/
 __pycache__/
 .estate-identifiers
-/review-guard
-/review-guard.exe
+/vethead
+/vethead.exe
 /coverage.out

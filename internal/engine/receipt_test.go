@@ -14,17 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/classifier"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/receipt"
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/stoprule"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/classifier"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/receipt"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/stoprule"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const testFinding = "SYNTHETIC_FINDING_SENTINEL"
@@ -531,7 +531,7 @@ func TestReceiptIdentityCoversReviewInputs(t *testing.T) {
 		identity string
 	}
 	framed := func(head string) string {
-		return "<!-- review-guard:" + head + " -->\n<!-- review-guard-base:" + testBaseSHA + " -->\n\nx\n\nReviewed-Head: " + head
+		return "<!-- vethead:" + head + " -->\n<!-- vethead-base:" + testBaseSHA + " -->\n\nx\n\nReviewed-Head: " + head
 	}
 	id := func(change func(*input)) receipt.Identity {
 		in := input{
@@ -1125,7 +1125,7 @@ func TestRunsWithoutReceipt(t *testing.T) {
 		h := newHarness(t, approveResult())
 		h.forge.reviews = []forge.ReviewRecord{{
 			ID: 10, NodeID: "PRR_10", Author: testIdentity, State: "APPROVED", SubmittedAt: "2026-05-01T09:00:00Z",
-			Body: "<!-- review-guard:" + testOldHeadSHA + " -->\n<!-- review-guard-base:" + testOldBaseSHA + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nx\n\nReviewed-Head: " + testOldHeadSHA,
+			Body: "<!-- vethead:" + testOldHeadSHA + " -->\n<!-- vethead-base:" + testOldBaseSHA + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nx\n\nReviewed-Head: " + testOldHeadSHA,
 		}}
 		h.opts.ProveCleanRefresh = func(context.Context, string, string, string, string, string) contract.CleanRefreshResult {
 			return contract.CleanRefreshResult{Approved: true}

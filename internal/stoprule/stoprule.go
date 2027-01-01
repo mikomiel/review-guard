@@ -21,14 +21,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/receipt"
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/receipt"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
 )
 
 const (
 	// Schema identifies the stored streak format.
-	Schema = "review-guard.streak.v1"
+	Schema = "vethead.streak.v1"
 	// DefaultMaxRejections applies when Config.MaxRejections is zero.
 	DefaultMaxRejections = 3
 	// MaxMaxRejections is the highest usable limit: a longer streak is not stored.

@@ -1,6 +1,6 @@
 # Why we do it
 
-This file records decisions that shape review-guard and the reasons for them.
+This file records decisions that shape vethead (formerly review-guard) and the reasons for them.
 Read it before you change one of these decisions. Its counterpart is [Why we won't do it](WHY-WE-WONT-DO-IT.md).
 An agent proposes an entry and the maintainer decides.
 An entry is never rewritten: a new entry supersedes it.

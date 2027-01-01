@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
 )
 
 const (
@@ -41,7 +41,7 @@ const (
 	testInstallID   = int64(67890)
 	testAppSlug     = "my-reviewer"
 	testAppIdentity = "my-reviewer[bot]"
-	testEnvKeyVar   = "REVIEW_GUARD_TEST_APP_KEY"
+	testEnvKeyVar   = "VETHEAD_TEST_APP_KEY"
 )
 
 var (

@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 type configInitOutput struct {
@@ -53,7 +53,7 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs := flag.NewFlagSet(binaryName+" config init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
-	output := fs.String("output", "review-guard.toml", "output file path, or - for stdout")
+	output := fs.String("output", "vethead.toml", "output file path, or - for stdout")
 	tiered := fs.Bool("tiered", false, "write the tiered multi-reviewer starter config")
 	force := fs.Bool("force", false, "overwrite an existing output file")
 
@@ -104,7 +104,7 @@ func runConfigInit(ctx context.Context, args []string, stdout, stderr io.Writer)
 
 func writeStarterFile(path, content string, force bool) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".review-guard-init-*")
+	tmp, err := os.CreateTemp(dir, ".vethead-init-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %q: %w", dir, err)
 	}
@@ -167,7 +167,7 @@ func writeConfigInitUsage(w io.Writer) error {
 	_, err := fmt.Fprintf(w,
 		"Usage: %s config init [--output PATH] [--tiered] [--force]\n\n"+
 			"Options:\n"+
-			"  --output PATH    Output file path, or - for stdout (default review-guard.toml)\n"+
+			"  --output PATH    Output file path, or - for stdout (default vethead.toml)\n"+
 			"  --tiered         Write the tiered multi-reviewer starter config\n"+
 			"  --force          Overwrite an existing output file\n"+
 			"  -h, --help       Print this usage message\n",

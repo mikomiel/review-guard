@@ -23,15 +23,15 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/classifier"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/snapshot"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/classifier"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/snapshot"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const (
@@ -737,7 +737,7 @@ func TestAcquirePostLockUnsafeUnix(t *testing.T) {
 	// Symlink lock dir rejected.
 	symRoot := t.TempDir()
 	realDir := t.TempDir()
-	symDir := filepath.Join(symRoot, fmt.Sprintf("review-guard-locks-%d", uid))
+	symDir := filepath.Join(symRoot, fmt.Sprintf("vethead-locks-%d", uid))
 	if err := os.Symlink(realDir, symDir); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
@@ -746,7 +746,7 @@ func TestAcquirePostLockUnsafeUnix(t *testing.T) {
 
 	// World-writable 0777 lock dir rejected.
 	openRoot := t.TempDir()
-	openDir := filepath.Join(openRoot, fmt.Sprintf("review-guard-locks-%d", uid))
+	openDir := filepath.Join(openRoot, fmt.Sprintf("vethead-locks-%d", uid))
 	if err := os.Mkdir(openDir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -1184,7 +1184,7 @@ func TestEngineRefreshOnlyDeclinedSkipsTarballAndReviewer(t *testing.T) {
 		Author:      "my-reviewer[bot]",
 		State:       "APPROVED",
 		SubmittedAt: "2026-01-01T10:00:00Z",
-		Body:        "<!-- review-guard:" + oldHead + " -->\n<!-- review-guard-base:" + oldBase + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nReviewed-Head: " + oldHead,
+		Body:        "<!-- vethead:" + oldHead + " -->\n<!-- vethead-base:" + oldBase + " -->\n" + verdict.DefaultEvidenceMarker + "\n\nReviewed-Head: " + oldHead,
 	}
 
 	t.Run("declined refresh returns NOT_A_CLEAN_REFRESH before tarball or reviewer", func(t *testing.T) {

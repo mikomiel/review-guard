@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/vethead/internal/prompt"
 )
 
 func TestSelectAddons(t *testing.T) {

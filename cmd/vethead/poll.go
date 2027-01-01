@@ -8,12 +8,12 @@ import (
 	"io"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/daemon"
-	"github.com/mikomiel/review-guard/internal/engine"
-	"github.com/mikomiel/review-guard/internal/forge/github"
-	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/daemon"
+	"github.com/mikomiel/vethead/internal/engine"
+	"github.com/mikomiel/vethead/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/prompt"
 )
 
 func runPoll(ctx context.Context, args []string, stdout, stderr io.Writer) int {

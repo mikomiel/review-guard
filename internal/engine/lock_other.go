@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 var (
@@ -25,7 +25,7 @@ func acquirePostLock(lockRoot, repo string, pr int, identity string) (func(), er
 	if lockRoot == "" {
 		lockRoot = os.TempDir()
 	}
-	dir := filepath.Join(lockRoot, "review-guard-locks")
+	dir := filepath.Join(lockRoot, "vethead-locks")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, contract.WrapRefusal(contract.RefusalLockUnsafe, "create lock directory", err)
 	}

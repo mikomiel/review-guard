@@ -1,4 +1,4 @@
-// Package mcpserver implements the low-RAM stdio MCP server for review-guard
+// Package mcpserver implements the low-RAM stdio MCP server for vethead
 // using github.com/modelcontextprotocol/go-sdk.
 package mcpserver
 
@@ -19,18 +19,18 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/prereview"
-	"github.com/mikomiel/review-guard/skills"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/prereview"
+	"github.com/mikomiel/vethead/skills"
 )
 
 const (
 	// OutcomeMetaKey carries the closed contract.Outcome value in CallToolResult._meta.
-	OutcomeMetaKey = "io.github.mikomiel/review-guard-outcome"
-	// SkillResourceURI exposes the embedded review-guard skill guide via MCP resources.
-	SkillResourceURI = "skill://review-guard/SKILL.md"
+	OutcomeMetaKey = "io.github.mikomiel/vethead-outcome"
+	// SkillResourceURI exposes the embedded vethead skill guide via MCP resources.
+	SkillResourceURI = "skill://vethead/SKILL.md"
 
-	serverName          = "review-guard"
+	serverName          = "vethead"
 	defaultMaxFocusSize = 2000
 	defaultVersion      = "dev"
 )
@@ -201,7 +201,7 @@ type ReviewToolOutput struct {
 	Seconds          float64                      `json:"seconds,omitempty"`
 }
 
-// Server wraps an MCP server instance configured with review-guard tools.
+// Server wraps an MCP server instance configured with vethead tools.
 type Server struct {
 	server           *mcp.Server
 	deps             Deps
@@ -215,7 +215,7 @@ type Server struct {
 // posting behavior and core refusal codes.
 func ServerInstructions(opts Options) string {
 	var b strings.Builder
-	b.WriteString("review-guard produces confined, exact-head pull request review evidence and never merges pull requests.\n")
+	b.WriteString("vethead produces confined, exact-head pull request review evidence and never merges pull requests.\n")
 	if opts.Mode != "" {
 		fmt.Fprintf(&b, "Server mode: %s.\n", opts.Mode)
 	}
@@ -357,16 +357,16 @@ func (s *Server) registerTools() {
 func (s *Server) registerResources() {
 	s.server.AddResource(&mcp.Resource{
 		URI:         SkillResourceURI,
-		Name:        "review-guard-skill",
-		Title:       "review-guard agent skill",
-		Description: "Workflow, SHA pinning, and refusal-handling guide for review-guard MCP tools.",
+		Name:        "vethead-skill",
+		Title:       "vethead agent skill",
+		Description: "Workflow, SHA pinning, and refusal-handling guide for vethead MCP tools.",
 		MIMEType:    "text/markdown",
 	}, func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{{
 				URI:      SkillResourceURI,
 				MIMEType: "text/markdown",
-				Text:     skills.ReviewGuardSkill,
+				Text:     skills.VetheadSkill,
 			}},
 		}, nil
 	})

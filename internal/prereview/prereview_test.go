@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func gitRaw(t *testing.T, dir string, args ...string) string {

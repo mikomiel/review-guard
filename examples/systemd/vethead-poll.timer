@@ -1,12 +1,12 @@
 [Unit]
-Description=Run review-guard GitHub pull request poller periodically
+Description=Run vethead GitHub pull request poller periodically
 
 [Timer]
 OnBootSec=1min
 OnUnitActiveSec=60s
 RandomizedDelaySec=10s
 Persistent=true
-Unit=review-guard-poll.service
+Unit=vethead-poll.service
 
 [Install]
 WantedBy=timers.target

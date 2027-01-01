@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // DefaultMaxDiffBytes bounds unified diff output (2 MiB).

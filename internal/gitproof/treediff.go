@@ -15,7 +15,7 @@ import (
 // objects in a temporary bare repository and never checked out, so files such
 // as .gitattributes have no effect.
 func DiffTrees(ctx context.Context, base, head map[string]string) ([]byte, error) {
-	dir, err := os.MkdirTemp("", "review-guard-treediff-*")
+	dir, err := os.MkdirTemp("", "vethead-treediff-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp bare repo directory: %w", err)
 	}
@@ -26,7 +26,7 @@ func DiffTrees(ctx context.Context, base, head map[string]string) ([]byte, error
 		ref   string
 		files map[string]string
 	}{{"refs/tree/base", base}, {"refs/tree/head", head}} {
-		fmt.Fprintf(&stream, "commit %s\ncommitter review-guard <review-guard@example.test> 0 +0000\ndata 0\n", tree.ref)
+		fmt.Fprintf(&stream, "commit %s\ncommitter vethead <vethead@example.test> 0 +0000\ndata 0\n", tree.ref)
 		for _, name := range slices.Sorted(maps.Keys(tree.files)) {
 			if name == "" || strings.ContainsAny(name, "\\\"\n\r\x00") {
 				return nil, fmt.Errorf("unsupported tree path %q", name)

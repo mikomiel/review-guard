@@ -1,11 +1,11 @@
 {
   "mcpServers": {
-    "review-guard": {
-      "command": "review-guard",
+    "vethead": {
+      "command": "vethead",
       "args": [
         "mcp",
         "--config",
-        "/path/to/review-guard.toml"
+        "/path/to/vethead.toml"
       ],
       "env": {
         "GITHUB_APP_PRIVATE_KEY": "${GITHUB_APP_PRIVATE_KEY}",

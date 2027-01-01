@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func TestInvalidPromptsFileStopsBeforeAnyCall(t *testing.T) {
@@ -25,8 +25,8 @@ func TestInvalidPromptsFileStopsBeforeAnyCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("REVIEW_GUARD_PROMPTS_TEST_KEY", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})))
-	t.Setenv("REVIEW_GUARD_PROMPTS_TEST_SECRET", "synthetic-webhook-secret")
+	t.Setenv("VETHEAD_PROMPTS_TEST_KEY", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})))
+	t.Setenv("VETHEAD_PROMPTS_TEST_SECRET", "synthetic-webhook-secret")
 
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -43,7 +43,7 @@ func TestInvalidPromptsFileStopsBeforeAnyCall(t *testing.T) {
 app_id = 123
 installation_id = 456
 identity = "my-reviewer[bot]"
-private_key_env = "REVIEW_GUARD_PROMPTS_TEST_KEY"
+private_key_env = "VETHEAD_PROMPTS_TEST_KEY"
 api_base_url = %[1]q
 
 [reviewers.primary]
@@ -51,15 +51,15 @@ kind = "direct"
 api_family = "openai"
 base_url = %[1]q
 model = "m"
-api_key_env = "REVIEW_GUARD_PROMPTS_TEST_LLM_KEY"
+api_key_env = "VETHEAD_PROMPTS_TEST_LLM_KEY"
 
 [routing]
 default_reviewer = "primary"
 
 [triggers]
-webhook_secret_env = "REVIEW_GUARD_PROMPTS_TEST_SECRET"
+webhook_secret_env = "VETHEAD_PROMPTS_TEST_SECRET"
 repositories = ["example-org/example-repo"]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer"]
 `, srv.URL)
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {

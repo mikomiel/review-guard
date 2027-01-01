@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 // Default limits for local pre-review runs.
@@ -171,7 +171,7 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 		}
 	}
 
-	snapDir, err := os.MkdirTemp(opts.TempBaseDir, "review-guard-prereview-*")
+	snapDir, err := os.MkdirTemp(opts.TempBaseDir, "vethead-prereview-*")
 	if err != nil {
 		return res, err
 	}

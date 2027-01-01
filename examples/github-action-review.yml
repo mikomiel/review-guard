@@ -1,6 +1,6 @@
-# Safe example: run review-guard from a zero-permission pull request relay.
+# Safe example: run vethead from a zero-permission pull request relay.
 #
-# SECURITY: Never run review-guard with secrets from a privileged target-branch
+# SECURITY: Never run vethead with secrets from a privileged target-branch
 # pull-request trigger that checks out untrusted fork code. Use a zero-permission
 # relay workflow paired with `workflow_run` on the default branch so the reviewer
 # config stays trusted and pull request contents are fetched only as an isolated
@@ -9,7 +9,7 @@
 # Replace the pinned commit SHA below with the tagged release commit SHA once a
 # release is published.
 
-name: review-guard example
+name: vethead example
 
 on:
   workflow_run:
@@ -19,7 +19,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: review-guard-${{ github.event.workflow_run.id }}
+  group: vethead-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
@@ -85,10 +85,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: mikomiel/review-guard/.github/workflows/reusable-review.yml@d337d1c32fd062c0464e8db8de21d97e1e2ae1cf
+    uses: mikomiel/vethead/.github/workflows/reusable-review.yml@d337d1c32fd062c0464e8db8de21d97e1e2ae1cf
     with:
       version: "0.1.0"
-      config: ".github/review-guard.toml"
+      config: ".github/vethead.toml"
       repository: "example-org/example-repo"
       pull-request: ${{ needs.target.outputs.pr }}
       expected-head: ${{ needs.target.outputs.head }}
@@ -96,5 +96,5 @@ jobs:
       allow-existing-review: true
       reviewer-api-key-env: "OPENAI_API_KEY"
     secrets:
-      github-app-private-key: ${{ secrets.REVIEW_GUARD_APP_KEY }}
+      github-app-private-key: ${{ secrets.VETHEAD_APP_KEY }}
       reviewer-api-key: ${{ secrets.OPENAI_API_KEY }}

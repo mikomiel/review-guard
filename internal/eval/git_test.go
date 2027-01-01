@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
 )
 
 const testRepository = "example-org/example-repo"
@@ -156,7 +156,7 @@ func TestLoadCorpusGit(t *testing.T) {
 		"same id":    {strings.Replace(pair, a, b, 1), "are equal"},
 	} {
 		path := filepath.Join(t.TempDir(), "corpus.json")
-		text := `{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"",` + tc.trees + `}]}`
+		text := `{"schema":"vethead.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"",` + tc.trees + `}]}`
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestLoadCorpusGit(t *testing.T) {
 	}
 
 	// Older reports hold this digest, so a new field must not change it.
-	const want = "4911bc20b29ebd9087798a5540c891d945fe9dbc1bfe09f3c33b5fca66b1de89"
+	const want = "d5fdc99ecc2f420eb8a2a4d4b53608be40bf695bf6685db97c6bdb13de9df652"
 	if _, digest, err := LoadCorpus("../../examples/eval-corpus.json"); err != nil || digest != want {
 		t.Errorf("digest = %s, err = %v, want %s", digest, err, want)
 	}

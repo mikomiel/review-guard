@@ -1,6 +1,6 @@
 # Prepare your own test set
 
-Use this page to build the cases for [`review-guard eval`](evals.md) from your own
+Use this page to build the cases for [`vethead eval`](evals.md) from your own
 code. The tools are public; your cases stay private. A result from another code base
 does not transfer to yours ([WHY-007](decisions/WHY-WE-DO-IT.md)).
 
@@ -62,7 +62,7 @@ and report the score with and without it.
 
 ```json
 {
-  "schema": "review-guard.eval-corpus.v1",
+  "schema": "vethead.eval-corpus.v1",
   "cases": [
     {
       "id": "esc-014",

@@ -1,6 +1,6 @@
 # Architecture
 
-`review-guard` is designed as an **evidence-only** reviewer. It reads pull-request metadata, SHA-addressed diffs, and a confined repository snapshot, runs a read-only reviewer, validates the structured verdict, and optionally posts a framed review or comment. It never merges pull requests, pushes commits, modifies branch rules, or edits existing reviews.
+`vethead` is designed as an **evidence-only** reviewer. It reads pull-request metadata, SHA-addressed diffs, and a confined repository snapshot, runs a read-only reviewer, validates the structured verdict, and optionally posts a framed review or comment. It never merges pull requests, pushes commits, modifies branch rules, or edits existing reviews.
 
 ## Component Status
 
@@ -14,13 +14,13 @@
 | Tiered routing, watchdogs, fallback chains, fork confinement (`internal/routing`) | Implemented (M2.1) | 3-tier classification, 2-stage protected escalation, monotonic budget, stall/idle watchdogs, `ChainWarnings`. |
 | Engine orchestration & posting lock (`internal/engine`) | Implemented (M1/M2.1) | 10-step lifecycle, content-free `review_step` logs, failed-POST recovery, router integration. |
 | Subprocess CLI reviewer adapters (`pi`, `vibe`, `claude`, `codex`, `command`), optional Linux `bwrap` | Implemented (M2.2) | Minimal allowlisted env, read-only flags, discarded stderr, bounded output, Unix `Setpgid` reaping, NDJSON stream reducer, single-file `bwrap` binary bind. |
-| Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `review-guard mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
-| Composite GitHub Action (`action.yml`), poller and webhook server (`internal/daemon`) | Implemented (M3) | The action needs a released version. `review-guard poll` handles review labels and clean refreshes; `review-guard serve` receives the same events as webhooks. |
+| Stdio MCP server, skill, client guides & PyPI wheels | Implemented (M2.3) | `vethead mcp` (`internal/mcpserver`), bundled skill, client integration docs, and PyPI wheel packaging reusing `executeReviewWithClient`. |
+| Composite GitHub Action (`action.yml`), poller and webhook server (`internal/daemon`) | Implemented (M3) | The action needs a released version. `vethead poll` handles review labels and clean refreshes; `vethead serve` receives the same events as webhooks. |
 | GHCR OCI image | Release job on `main` (M3) | No image exists before the first tagged release. |
 | Review receipts and stop rule (`internal/receipt`, `internal/stoprule`) | Implemented (M4.2) | Opt-in with `state.dir`. One paid result per exact review, no blind second POST, demotion after repeated rejections. |
-| Evaluation runner (`review-guard eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
+| Evaluation runner (`vethead eval`, `internal/eval`) | Implemented (M4.4) | Scores reviewers on a local corpus without contacting a forge. |
 | Forgejo adapter (`internal/forge/forgejo`) | Implemented (M4.1), wired in `review`, `verify`, `doctor`, and `mcp` | Selected via `--forge github|forgejo` (auto-selected when only one forge is enabled). `eval` uses only its local repository reader. |
-| External classifiers & local `pre-review` | Implemented (M4.3) | Optional external HTTP classifiers (`internal/classifier`) and forge-free local worktree pre-review (`internal/prereview`, `review-guard pre-review`, MCP `pre_review`). |
+| External classifiers & local `pre-review` | Implemented (M4.3) | Optional external HTTP classifiers (`internal/classifier`) and forge-free local worktree pre-review (`internal/prereview`, `vethead pre-review`, MCP `pre_review`). |
 
 ## 10-Step Exact-Head Review Lifecycle
 
@@ -55,7 +55,7 @@ Fetches the pull request and validates:
 
 - `BaseSHA` and `HeadSHA` are valid 40-character hex commit SHAs (normalized to lowercase).
 - Optional `--expected-base` (`BASE_MISMATCH`) and `--expected-head` (`HEAD_MISMATCH`).
-- Merge conflicts (open or empty-state PRs): `hasOpenMergeConflict` refuses with `MERGE_CONFLICT` when `mergeable` is `false` or `mergeable_state` is `"dirty"` (also checked in `review-guard verify` before `CompareDiff`).
+- Merge conflicts (open or empty-state PRs): `hasOpenMergeConflict` refuses with `MERGE_CONFLICT` when `mergeable` is `false` or `mergeable_state` is `"dirty"` (also checked in `vethead verify` before `CompareDiff`).
 - Fork policy (fail-closed): when `pr.IsFork` is `true`, `routing.CheckForkPolicy` enforces `allow_fork_reviews = true` (`FORK_HEAD`), a non-empty `HeadRepoFullName` (deleted/unavailable forks fail closed with `FORK_HEAD`), and case-insensitive membership in `fork_review_repositories` when configured (`FORK_HEAD`). `routing.FilterForkChain` filters active reviewer chains to `fork_allowed_reviewers` and fails closed with `FORK_REVIEWER_REFUSED` if empty.
 - Author separation: case-insensitive match between `identity` and `pr.Author` refuses with `IDENTITY_IS_AUTHOR`.
 
@@ -63,7 +63,7 @@ Fetches the pull request and validates:
 
 Fetches paginated review history (and issue comments when `--post comment` or when clean refresh is eligible). When `--post != none`, checks whether the authenticated identity already has a review—including `DISMISSED` reviews—or an issue comment (for `--post comment`) whose body records this change: `pr.BaseSHA` and `pr.HeadSHA`. A body without a base marker matches on the head only. Matching uses the framed body markers or final `Reviewed-Head:` line, **never** the mutable GitHub `commit_id` field, so a duplicate review cannot be hidden or fabricated by commit-pointer changes. A match refuses with `REVIEW_EXISTS`.
 
-By default, `legacyPrefixes` includes `<!-- github-review:` so existing reviews written with that legacy marker are recognized on read.
+By default, `legacyPrefixes` includes `<!-- github-review:` so existing reviews written with that legacy marker are recognized on read. Markers with the former name of this program (`<!-- review-guard:`) are always recognized on read.
 
 #### Receipt (`state.dir` only)
 
@@ -141,7 +141,7 @@ The role sentence, the procedure, and the rubric come from the embedded profile 
 
 ### 9. `run_reviewer` & `validate_verdict`
 
-When configured with `routing.Router` (default in `review-guard review`), Step 9 delegates execution to `(*routing.Router).Run` (`internal/routing/`):
+When configured with `routing.Router` (default in `vethead review`), Step 9 delegates execution to `(*routing.Router).Run` (`internal/routing/`):
 
 - **3-tier classification (`routing.Classify`):** assigns a tier using exact precedence:
   1. Any changed path matching `policy.protected_paths` -> `tier_protected` (`protected_path`).
@@ -196,19 +196,19 @@ The engine also refuses `REVIEW_INCOMPLETE` with `VERDICT_INCOMPLETE` before pos
 Skipped when `--post none`. Otherwise frames the body using `verdict.FrameReviewBody` (or `verdict.FrameRefreshBody` in Step 5):
 
 ```markdown
-<!-- review-guard:<head-sha> -->
-<!-- review-guard-base:<base-sha> -->
+<!-- vethead:<head-sha> -->
+<!-- vethead-base:<base-sha> -->
 
 ...neutralized and UTF-8-safely capped reviewer output (60,000 bytes)...
 
 Reviewed-Head: <head-sha>
 ```
 
-When the text is larger than `60,000` bytes, whole findings are left out, blocking ones last, and the text gives their number. Only a text that is still too large is cut at a UTF-8 boundary. Before that, line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- review-guard:<head> -->` and `<!-- review-guard-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
+When the text is larger than `60,000` bytes, whole findings are left out, blocking ones last, and the text gives their number. Only a text that is still too large is cut at a UTF-8 boundary. Before that, line endings are normalized (`\r\n` and `\r` to `\n`) and every line matching `(?im)^[ \t]*reviewed-head` is prefixed with `(reviewer output) `. Line 1 and Line 2 use the canonical no-space marker format (`<!-- vethead:<head> -->` and `<!-- vethead-base:<base> -->`). `verdict.ExtractRecordedChange` and `verdict.NamesHead` also accept caller-supplied legacy prefixes (default `<!-- github-review:`) and fail closed if the final non-blank `Reviewed-Head:` line contradicts Line 1.
 
 #### Posting Lock
 
-- **Unix (`//go:build unix`, `internal/engine/lock_unix.go`):** creates a host-local directory `<lockRoot>/review-guard-locks-<uid>` (default `lockRoot = "/tmp"`, deliberately ignoring `TMPDIR`) with mode `0700`; verifies via `Lstat` that it is a non-symlink directory owned by the current UID with `mode & 0o077 == 0`; opens `<sha256(repo#pr#identity)[:32]>.lock` with `O_CREAT|O_RDWR|O_NOFOLLOW` and mode `0600`; verifies via `f.Stat()` that it is a regular file owned by the current UID with `mode & 0o077 == 0`; acquires an exclusive `syscall.Flock(fd, LOCK_EX)`. Any check failure returns `LOCK_UNSAFE`.
+- **Unix (`//go:build unix`, `internal/engine/lock_unix.go`):** creates a host-local directory `<lockRoot>/vethead-locks-<uid>` (default `lockRoot = "/tmp"`, deliberately ignoring `TMPDIR`) with mode `0700`; verifies via `Lstat` that it is a non-symlink directory owned by the current UID with `mode & 0o077 == 0`; opens `<sha256(repo#pr#identity)[:32]>.lock` with `O_CREAT|O_RDWR|O_NOFOLLOW` and mode `0600`; verifies via `f.Stat()` that it is a regular file owned by the current UID with `mode & 0o077 == 0`; acquires an exclusive `syscall.Flock(fd, LOCK_EX)`. Any check failure returns `LOCK_UNSAFE`.
 - **Non-Unix (`//go:build !unix`, `internal/engine/lock_other.go`):** Windows and other `!unix` targets do **not** implement cross-process OS file locking. They coordinate via a process-local `sync.Mutex` map plus a `0600` lock file under `lockRoot` (or `os.TempDir()`), backed by the forge review/comment history re-check inside the lock.
 
 #### In-Lock Checks and Failed-POST Recovery

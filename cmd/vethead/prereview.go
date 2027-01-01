@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/mcpserver"
-	"github.com/mikomiel/review-guard/internal/prereview"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/mcpserver"
+	"github.com/mikomiel/vethead/internal/prereview"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/routing"
 )
 
 func runPreReview(ctx context.Context, args []string, stdout, stderr io.Writer) int {

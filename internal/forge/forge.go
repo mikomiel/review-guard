@@ -9,7 +9,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // TarballLimit caps compressed repository tarball downloads (64 MiB).
@@ -133,7 +133,7 @@ type PostCommentRequest struct {
 	Body        string
 }
 
-// Forge abstracts the minimal Git forge operations required by review-guard.
+// Forge abstracts the minimal Git forge operations required by vethead.
 type Forge interface {
 	GetIdentity(ctx context.Context) (string, error)
 	GetPullRequest(ctx context.Context, repo string, number int) (*PullRequest, error)

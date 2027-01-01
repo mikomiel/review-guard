@@ -17,14 +17,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge/forgejo"
-	"github.com/mikomiel/review-guard/internal/gitproof"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/snapshot"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge/forgejo"
+	"github.com/mikomiel/vethead/internal/gitproof"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/snapshot"
 )
 
 // RoutingName selects the configured tiers, fallback chains, and stages
@@ -35,7 +35,7 @@ const RoutingName = "@routing"
 const (
 	fakeRepository = "example-org/example-repo"
 	fakeAuthor     = "contributor"
-	fakeIdentity   = "review-guard[bot]"
+	fakeIdentity   = "vethead[bot]"
 	fakeBase       = "1f3d5b7a9c0e2f4d6b8a0c1e3f5d7b9a2c4e6f80"
 	fakeHead       = "8a6c4e2f0b9d7f5e3c1a0b8d6f4e2c0a9b7d5f3e"
 )
@@ -191,7 +191,7 @@ func (ev *Evaluation) backends(name string, tier routing.Tier) []string {
 }
 
 // maxCalls is the call count that one review can reach. A subprocess counts as
-// one call because review-guard cannot see its requests.
+// one call because vethead cannot see its requests.
 func maxCalls(rc config.ReviewerConfig) int {
 	if rc.Kind == "direct" {
 		return rc.MaxTurns

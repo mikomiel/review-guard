@@ -12,15 +12,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/routing"
 )
 
 func TestLoadCorpusRefusals(t *testing.T) {
 	t.Parallel()
-	const valid = `{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"defect","title":"t","body":"","base":{},"head":{"x.go":"1"},"defect":{"path":"x.go","description":"d"}}]}`
+	const valid = `{"schema":"vethead.eval-corpus.v1","cases":[{"id":"a","kind":"defect","title":"t","body":"","base":{},"head":{"x.go":"1"},"defect":{"path":"x.go","description":"d"}}]}`
 	load := func(t *testing.T, text string) error {
 		path := filepath.Join(t.TempDir(), "corpus.json")
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {

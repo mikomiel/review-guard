@@ -7,7 +7,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func validatePrivateFilePlatform(path string, info os.FileInfo) error {

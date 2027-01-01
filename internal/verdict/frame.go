@@ -7,15 +7,16 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // Default marker prefixes for framed review bodies.
 const (
-	DefaultMarkerPrefix           = "<!-- review-guard:"
-	DefaultBaseMarkerPrefix       = "<!-- review-guard-base:"
-	DefaultEvidenceMarker         = "<!-- review-guard-evidence:read_proof_v1 -->"
+	DefaultMarkerPrefix           = "<!-- vethead:"
+	DefaultBaseMarkerPrefix       = "<!-- vethead-base:"
+	DefaultEvidenceMarker         = "<!-- vethead-evidence:read_proof_v1 -->"
 	DefaultLegacyMarkerPrefix     = "<!-- github-review:"
+	FormerMarkerPrefix            = "<!-- review-guard:" // the marker of this program before its rename
 	DefaultLegacyBaseMarkerPrefix = "<!-- github-review-base:"
 	MaxExcerptBytes               = 60_000
 
@@ -412,7 +413,7 @@ func markerPairs(legacyPrefixes []string) []markerPair {
 		head: DefaultMarkerPrefix,
 		base: DefaultBaseMarkerPrefix,
 	})
-	for _, p := range legacyPrefixes {
+	for _, p := range append([]string{FormerMarkerPrefix}, legacyPrefixes...) {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue

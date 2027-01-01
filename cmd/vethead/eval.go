@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/buildinfo"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/eval"
-	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/vethead/internal/buildinfo"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/eval"
+	"github.com/mikomiel/vethead/internal/prompt"
 )
 
 func runEvalCompare(args []string, stdout, stderr io.Writer) int {
