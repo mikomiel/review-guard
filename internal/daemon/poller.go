@@ -337,6 +337,19 @@ func (p *Poller) handlePR(ctx context.Context, pr github.PolledPullRequest, star
 
 func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullRequest, key retryKey, refreshOnly bool, base PollDecision) PollDecision {
 	runCtx, cancel := context.WithCancelCause(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var (
+		watchMu    sync.Mutex
+		watchCause error
+	)
+	recordWatch := func(c error) {
+		watchMu.Lock()
+		if watchCause == nil {
+			watchCause = c
+		}
+		watchMu.Unlock()
+		cancel(c)
+	}
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -348,33 +361,33 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 			select {
 			case <-done:
 				return
-			case <-runCtx.Done():
+			case <-watchCtx.Done():
 				return
 			case <-ticker.C:
 				if len(p.cfg.SkipLabels) > 0 {
 					if ws, ok := p.source.(WatchStateSource); ok {
-						st, err := ws.GetPullRequestWatchState(runCtx, pr.Repository, pr.Number)
+						st, err := ws.GetPullRequestWatchState(watchCtx, pr.Repository, pr.Number)
 						if err != nil || st == nil {
-							if runCtx.Err() != nil {
+							if watchCtx.Err() != nil {
 								return
 							}
-							cancel(errPRWatchUnavailable)
+							recordWatch(errPRWatchUnavailable)
 							return
 						}
 						if st.State != "" && !strings.EqualFold(st.State, "OPEN") {
-							cancel(errPRClosedOrMerged)
+							recordWatch(errPRClosedOrMerged)
 							return
 						}
 						if p.authorizedSkipLabel(st.Author, st.Labels, st.LabelActors) != "" {
-							cancel(errPRSkipLabel)
+							recordWatch(errPRSkipLabel)
 							return
 						}
 						continue
 					}
 				}
-				state, err := p.source.GetPullRequestState(runCtx, pr.Repository, pr.Number)
+				state, err := p.source.GetPullRequestState(watchCtx, pr.Repository, pr.Number)
 				if err == nil && state != "" && !strings.EqualFold(state, "OPEN") {
-					cancel(errPRClosedOrMerged)
+					recordWatch(errPRClosedOrMerged)
 					return
 				}
 			}
@@ -392,20 +405,27 @@ func (p *Poller) executeWithWatch(ctx context.Context, pr github.PolledPullReque
 	}
 
 	close(done)
-	cancel(nil)
+	cancelWatch()
 	wg.Wait()
+	cancel(nil)
 
-	if errors.Is(context.Cause(runCtx), errPRClosedOrMerged) {
+	cause := watchCause
+	if cause == nil {
+		cause = context.Cause(runCtx)
+	}
+
+	if errors.Is(cause, errPRClosedOrMerged) {
 		base.Action = ActionSkipped
 		base.Reason = errPRClosedOrMerged.Error()
 		return base
 	}
-	if errors.Is(context.Cause(runCtx), errPRSkipLabel) {
+	if errors.Is(cause, errPRSkipLabel) {
 		base.Action = ActionSkipped
 		base.Reason = "cancelled: skip label applied mid-run"
 		return base
 	}
-	if errors.Is(context.Cause(runCtx), errPRWatchUnavailable) {
+	if errors.Is(cause, errPRWatchUnavailable) {
+		base.RetryAttempts = p.bumpRetry(key)
 		base.Action = ActionRefused
 		base.Reason = "cancelled: watch state unavailable mid-run"
 		return base

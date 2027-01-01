@@ -534,18 +534,74 @@ func TestPollerSkipLabels(t *testing.T) {
 	}
 }
 
+type raceWatchSource struct {
+	*fakeSource
+	entered chan struct{}
+	once    sync.Once
+	watch   *github.PullRequestWatchState
+}
+
+func (r *raceWatchSource) GetPullRequestWatchState(ctx context.Context, _ string, _ int) (*github.PullRequestWatchState, error) {
+	r.once.Do(func() { close(r.entered) })
+	<-ctx.Done()
+	return r.watch, nil
+}
+
+func TestPollerWatchSkipLabelRaceOnCompletion(t *testing.T) {
+	t.Parallel()
+	cfg := baseTriggers()
+	cfg.SkipLabels = []string{"pr-guard:hold"}
+	src := &raceWatchSource{
+		fakeSource: &fakeSource{prs: []github.PolledPullRequest{{
+			Repository: "example-org/example-repo", Number: 11, State: "OPEN",
+			Author: "contrib", BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40),
+			Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer",
+		}}},
+		entered: make(chan struct{}),
+		watch: &github.PullRequestWatchState{
+			State: "OPEN", Author: "contrib",
+			Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
+		},
+	}
+	p, err := NewPoller(Options{
+		Triggers: cfg, Source: src, WatchInterval: 5 * time.Millisecond,
+		ReviewPR: func(ctx context.Context, _ github.PolledPullRequest) (*contract.ReviewResult, error) {
+			select {
+			case <-src.entered:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &contract.ReviewResult{OK: true, Posted: &contract.PostedReview{Kind: "review", Event: "APPROVED"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+	rep, err := p.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	got := rep.Decisions[0]
+	if got.Action != ActionSkipped || got.Reason != "cancelled: skip label applied mid-run" || got.LabelRemoved || len(src.removed) != 0 {
+		t.Fatalf("race decision = %+v removed=%v, want skipped without label removal", got, src.removed)
+	}
+}
+
 func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 	t.Parallel()
 	oldHead := strings.Repeat("a", 40)
 	head := strings.Repeat("b", 40)
 	cfg := baseTriggers()
 	cfg.SkipLabels = []string{"pr-guard:hold"}
+	cfg.MaxRetriesPerHead = intPtr(2)
 
 	cases := []struct {
-		name     string
-		pr       github.PolledPullRequest
-		watchErr error
-		refresh  bool
+		name          string
+		pr            github.PolledPullRequest
+		watchErr      error
+		refresh       bool
+		wantCapAction Action
+		wantCapReason string
 	}{
 		{
 			name: "review_history_unreadable",
@@ -554,7 +610,9 @@ func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 				Author: "contrib", BaseSHA: oldHead, HeadSHA: head,
 				Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer",
 			},
-			watchErr: contract.NewRefusal(contract.RefusalHistoryUnreadable, "truncated timeline"),
+			watchErr:      contract.NewRefusal(contract.RefusalHistoryUnreadable, "truncated timeline"),
+			wantCapAction: ActionRefused,
+			wantCapReason: "retry cap reached (2/2)",
 		},
 		{
 			name: "refresh_transport_error",
@@ -563,8 +621,10 @@ func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 				Author: "contrib", BaseSHA: oldHead, HeadSHA: head,
 				OwnReviewState: "APPROVED", OwnReviewBody: "<!-- review-guard:" + oldHead + " -->",
 			},
-			watchErr: errors.New("watch transport error"),
-			refresh:  true,
+			watchErr:      errors.New("watch transport error"),
+			refresh:       true,
+			wantCapAction: ActionSkipped,
+			wantCapReason: "auto-refresh retry cap reached (2/2)",
 		},
 	}
 
@@ -595,24 +655,34 @@ func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewPoller: %v", err)
 			}
-			rep, err := p.PollOnce(context.Background())
+			for pass := 1; pass <= 2; pass++ {
+				rep, err := p.PollOnce(context.Background())
+				if err != nil {
+					t.Fatalf("pass %d PollOnce: %v", pass, err)
+				}
+				got := rep.Decisions[0]
+				if got.Action != ActionRefused || got.Reason != "cancelled: watch state unavailable mid-run" {
+					t.Fatalf("pass %d decision = %+v, want action=%s reason=%q", pass, got, ActionRefused, "cancelled: watch state unavailable mid-run")
+				}
+				if got.LabelRemoved || len(src.removed) != 0 || got.RetryAttempts != pass || len(p.retries) != 1 {
+					t.Fatalf("pass %d unexpected side effects: decision=%+v removed=%v retries=%v", pass, got, src.removed, p.retries)
+				}
+			}
+			capRep, err := p.PollOnce(context.Background())
 			if err != nil {
-				t.Fatalf("PollOnce: %v", err)
+				t.Fatalf("pass 3 PollOnce: %v", err)
 			}
-			got := rep.Decisions[0]
-			if got.Action != ActionRefused || got.Reason != "cancelled: watch state unavailable mid-run" {
-				t.Fatalf("decision = %+v, want action=%s reason=%q", got, ActionRefused, "cancelled: watch state unavailable mid-run")
-			}
-			if got.LabelRemoved || len(src.removed) != 0 || got.RetryAttempts != 0 || len(p.retries) != 0 {
-				t.Fatalf("unexpected side effects: decision=%+v removed=%v retries=%v", got, src.removed, p.retries)
+			capGot := capRep.Decisions[0]
+			if capGot.Action != tc.wantCapAction || capGot.Reason != tc.wantCapReason || capGot.RetryAttempts != 2 {
+				t.Fatalf("pass 3 decision = %+v, want action=%s reason=%q retries=2", capGot, tc.wantCapAction, tc.wantCapReason)
 			}
 			if tc.refresh {
-				if reviewCalls.Load() != 0 || refreshCalls.Load() != 1 {
-					t.Fatalf("calls review=%d refresh=%d, want 0/1", reviewCalls.Load(), refreshCalls.Load())
+				if reviewCalls.Load() != 0 || refreshCalls.Load() != 2 {
+					t.Fatalf("calls review=%d refresh=%d, want 0/2", reviewCalls.Load(), refreshCalls.Load())
 				}
 			} else {
-				if reviewCalls.Load() != 1 || refreshCalls.Load() != 0 {
-					t.Fatalf("calls review=%d refresh=%d, want 1/0", reviewCalls.Load(), refreshCalls.Load())
+				if reviewCalls.Load() != 2 || refreshCalls.Load() != 0 {
+					t.Fatalf("calls review=%d refresh=%d, want 2/0", reviewCalls.Load(), refreshCalls.Load())
 				}
 			}
 		})
