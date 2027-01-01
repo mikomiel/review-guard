@@ -1,6 +1,7 @@
 package prereview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -178,7 +179,11 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 	if err := stageSnapshot(ctx, rep.RepoRoot, filepath.Join(snapDir, "repository"), opts.MaxSnapshotFiles, opts.MaxSnapshotBytes); err != nil {
 		return res, err
 	}
-	if err := writeCandidateDiff(snapDir, rep.DiffText); err != nil {
+	maxDiff := opts.MaxDiffBytes
+	if maxDiff <= 0 {
+		maxDiff = DefaultMaxDiffBytes
+	}
+	if err := writeCandidateDiff(snapDir, rep.DiffText, rep.UntrackedPaths, maxDiff); err != nil {
 		return res, err
 	}
 
@@ -236,7 +241,65 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 	return res, nil
 }
 
-func writeCandidateDiff(snapDir, diffText string) error {
+func writeCandidateDiff(snapDir, diffText string, untrackedPaths []string, maxDiffBytes int64) error {
+	if maxDiffBytes <= 0 {
+		maxDiffBytes = DefaultMaxDiffBytes
+	}
+	var buf bytes.Buffer
+	buf.WriteString(diffText)
+	if int64(buf.Len()) > maxDiffBytes {
+		return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+	}
+	if len(untrackedPaths) > 0 {
+		repoRoot, err := os.OpenRoot(filepath.Join(snapDir, "repository"))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = repoRoot.Close() }()
+		for _, rel := range untrackedPaths {
+			if !validSnapshotRelPath(rel) {
+				continue
+			}
+			uf, err := repoRoot.Open(filepath.FromSlash(rel))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			rem := maxDiffBytes - int64(buf.Len())
+			data, rerr := io.ReadAll(io.LimitReader(uf, rem+1))
+			_ = uf.Close()
+			if rerr != nil {
+				return rerr
+			}
+			if int64(len(data)) > rem {
+				return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+			}
+			if buf.Len() > 0 && buf.Bytes()[buf.Len()-1] != '\n' {
+				buf.WriteByte('\n')
+			}
+			fmt.Fprintf(&buf, "diff --git a/%s b/%s\nnew file mode 100644\n", rel, rel)
+			switch {
+			case bytes.IndexByte(data, 0) >= 0:
+				fmt.Fprintf(&buf, "Binary files /dev/null and b/%s differ\n", rel)
+			case len(data) > 0:
+				lines := strings.Split(string(data), "\n")
+				if data[len(data)-1] == '\n' {
+					lines = lines[:len(lines)-1]
+				}
+				fmt.Fprintf(&buf, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", rel, len(lines))
+				for _, line := range lines {
+					buf.WriteByte('+')
+					buf.WriteString(line)
+					buf.WriteByte('\n')
+				}
+			}
+			if int64(buf.Len()) > maxDiffBytes {
+				return contract.NewRefusal(contract.RefusalDiffTooLarge, fmt.Sprintf("candidate diff exceeded %d bytes", maxDiffBytes))
+			}
+		}
+	}
 	root, err := os.OpenRoot(snapDir)
 	if err != nil {
 		return err
@@ -246,7 +309,7 @@ func writeCandidateDiff(snapDir, diffText string) error {
 	if err != nil {
 		return err
 	}
-	_, werr := f.Write([]byte(diffText))
+	_, werr := f.Write(buf.Bytes())
 	if cerr := f.Close(); werr != nil {
 		return werr
 	} else if cerr != nil {
@@ -365,6 +428,9 @@ func copySnapshotFile(srcRoot, dstRoot *os.Root, rel string, remaining int64, fi
 	}
 	if !finfo.Mode().IsRegular() {
 		return 0, false, nil
+	}
+	if err := rejectMultipleHardLinks(src, finfo, rel); err != nil {
+		return 0, false, err
 	}
 	if fileLimitHit {
 		return 0, false, contract.NewRefusal(contract.RefusalDiffTooLarge, "worktree snapshot exceeds maximum file count")

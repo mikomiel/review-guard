@@ -337,3 +337,116 @@ func TestRunDirectReviewerReadsCandidateDiff(t *testing.T) {
 		t.Fatalf("expected candidate.diff in FilesRead, got %+v", res.FilesRead)
 	}
 }
+
+func TestRunHardLinkRefusedAndUntrackedCandidateDiff(t *testing.T) {
+	t.Run("hardlink-outside-root-refused", func(t *testing.T) {
+		outside := t.TempDir()
+		secretFile := filepath.Join(outside, "secret.txt")
+		if err := os.WriteFile(secretFile, []byte("HARDLINK_SECRET_SENTINEL\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repo := t.TempDir()
+		gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+		writeF(t, repo, "a.go", "package a\n")
+		gitRaw(t, repo, "add", "a.go")
+		gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+		if err := os.Link(secretFile, filepath.Join(repo, "linked.txt")); err != nil {
+			t.Skipf("os.Link unsupported: %v", err)
+		}
+		rev := &captureReviewer{res: approveVerdictResult()}
+		_, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev})
+		requireRefusal(t, err, contract.RefusalArgumentInvalid)
+		if rev.calls != 0 || strings.Contains(err.Error(), "HARDLINK_SECRET_SENTINEL") {
+			t.Fatalf("hardlink escape: calls=%d err=%v", rev.calls, err)
+		}
+	})
+
+	t.Run("untracked-only-direct-reads-and-refuses-unread", func(t *testing.T) {
+		repo := t.TempDir()
+		gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+		writeF(t, repo, "base.go", "package base\n")
+		gitRaw(t, repo, "add", "base.go")
+		gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+		writeF(t, repo, "fresh.go", "package fresh\n// UNTRACKED_BODY_MARKER\n")
+
+		var turn atomic.Int32
+		var sawReminder, sawMarker bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			switch turn.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
+			case 2:
+				sawReminder = strings.Contains(string(body), "candidate.diff")
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
+			default:
+				sawMarker = strings.Contains(string(body), "UNTRACKED_BODY_MARKER")
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"read untracked diff\"}"}}]}`))
+			}
+		}))
+		defer srv.Close()
+
+		drv, err := direct.New(config.ReviewerConfig{
+			Kind: "direct", APIFamily: "openai", BaseURL: srv.URL, Model: "gpt-test",
+		}, direct.Options{APIKey: "synthetic-test-key"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: drv})
+		if err != nil || !sawReminder || !sawMarker || res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+			t.Fatalf("untracked direct Run: err=%v reminder=%v marker=%v res=%+v", err, sawReminder, sawMarker, res)
+		}
+		hasDiff := false
+		for _, fr := range res.FilesRead {
+			if fr.Path == "candidate.diff" {
+				hasDiff = true
+			}
+		}
+		if !hasDiff {
+			t.Fatalf("expected candidate.diff in FilesRead, got %+v", res.FilesRead)
+		}
+
+		refuseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
+		}))
+		defer refuseSrv.Close()
+		drv2, err := direct.New(config.ReviewerConfig{
+			Kind: "direct", APIFamily: "openai", BaseURL: refuseSrv.URL, Model: "gpt-test",
+		}, direct.Options{APIKey: "synthetic-test-key"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: drv2})
+		requireRefusal(t, err, contract.RefusalVerdictIncomplete)
+	})
+
+	t.Run("mixed-tracked-and-untracked-candidate-diff", func(t *testing.T) {
+		repo := t.TempDir()
+		gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+		writeF(t, repo, "t.go", "package p\n")
+		gitRaw(t, repo, "add", "t.go")
+		gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+		writeF(t, repo, "t.go", "package p // mixed\n")
+		writeF(t, repo, "u.txt", "untracked-line\n")
+		var gotDiff string
+		rev := &captureReviewer{
+			res: approveVerdictResult(),
+			seen: func(req reviewer.Request) {
+				b, err := os.ReadFile(filepath.Join(req.SnapshotDir, "candidate.diff"))
+				if err != nil {
+					t.Errorf("read candidate.diff: %v", err)
+					return
+				}
+				gotDiff = string(b)
+			},
+		}
+		if _, err := Run(context.Background(), RunOptions{Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: rev}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(gotDiff, "+package p // mixed") || !strings.Contains(gotDiff, "+untracked-line") {
+			t.Fatalf("candidate.diff missing tracked or untracked content:\n%s", gotDiff)
+		}
+	})
+}
