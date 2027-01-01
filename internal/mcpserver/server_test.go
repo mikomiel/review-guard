@@ -93,7 +93,7 @@ func TestListToolsMetadataAndInstructions(t *testing.T) {
 	if initRes == nil {
 		t.Fatalf("InitializeResult is nil")
 	}
-	for _, want := range []string{"read_only_default", "post=\"none\"", "pre_review", "IDENTITY_IS_AUTHOR", "primary, secondary"} {
+	for _, want := range []string{"read_only_default", "post=\"none\"", "pre_review", "IDENTITY_IS_AUTHOR", "primary, secondary", "untrusted sources", SkillResourceURI} {
 		if !strings.Contains(initRes.Instructions, want) {
 			t.Fatalf("Instructions missing %q:\n%s", want, initRes.Instructions)
 		}
@@ -194,6 +194,12 @@ func TestVerifyReviewStatusAndEmptySlices(t *testing.T) {
 	}
 	if !strings.Contains(string(vJSON), `"changed_paths":[]`) || !strings.Contains(string(vJSON), `"fallback_attempts":[]`) {
 		t.Fatalf("verify_pr expected empty arrays, got %s", vJSON)
+	}
+	if got := vRes.Meta[OutcomeMetaKey]; got != string(contract.OutcomeOK) {
+		t.Fatalf("verify_pr _meta[%s] = %v, want %q", OutcomeMetaKey, got, contract.OutcomeOK)
+	}
+	if len(vRes.Content) == 0 {
+		t.Fatalf("verify_pr expected text content alongside StructuredContent and Meta")
 	}
 
 	// review_pr defaults post to "none" and accepts allowlisted reviewer.
@@ -376,6 +382,133 @@ func TestPanicRecoveryCancellationAndSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestSkillResourcePromptsAndOutcomeMeta(t *testing.T) {
+	deps := baseDeps()
+	deps.Verify = func(_ context.Context, _ VerifyInput) (*contract.ReviewResult, error) {
+		panic("boom")
+	}
+	deps.Review = func(_ context.Context, req ReviewInput) (*contract.ReviewResult, error) {
+		switch req.PullRequest {
+		case 1:
+			return nil, contract.NewRefusal(contract.RefusalPublicationUncertain, "network drop")
+		case 2:
+			return nil, contract.NewRefusal(contract.RefusalIdentityIsAuthor, "same user")
+		case 3:
+			return nil, contract.NewRefusal(contract.RefusalCancelled, "stopped")
+		case 4:
+			return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "bad input")
+		default:
+			return &contract.ReviewResult{
+				Schema: contract.SchemaVersion, OK: true, Outcome: contract.OutcomeOK,
+				Repository: req.Repository, PullRequest: req.PullRequest,
+			}, nil
+		}
+	}
+
+	session, cleanup := connectInMemory(t, Options{}, deps)
+	defer cleanup()
+	ctx := context.Background()
+
+	res, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: SkillResourceURI})
+	if err != nil || len(res.Contents) != 1 || res.Contents[0].MIMEType != "text/markdown" || !strings.Contains(res.Contents[0].Text, "review_status") {
+		t.Fatalf("ReadResource(%s) unexpected: res=%+v err=%v", SkillResourceURI, res, err)
+	}
+
+	prompts, err := session.ListPrompts(ctx, nil)
+	if err != nil || len(prompts.Prompts) != 2 {
+		t.Fatalf("ListPrompts unexpected: prompts=%+v err=%v", prompts, err)
+	}
+	gp, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "review_pull_request",
+		Arguments: map[string]string{"repository": "example-org/example-repo", "pull_request": "9"},
+	})
+	if err != nil || len(gp.Messages) != 1 || !strings.Contains(firstPromptText(t, gp), "PUBLICATION_UNCERTAIN") {
+		t.Fatalf("GetPrompt unexpected: gp=%+v err=%v", gp, err)
+	}
+	if cs, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "check_review_status",
+		Arguments: map[string]string{"repository": "example-org/example-repo", "pull_request": "7"},
+	}); err != nil || len(cs.Messages) != 1 || !strings.Contains(firstPromptText(t, cs), "example-org/example-repo#7") {
+		t.Fatalf("GetPrompt(check_review_status) unexpected: gp=%+v err=%v", cs, err)
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]string
+	}{
+		{"review_pull_request", map[string]string{"repository": "bad repo\nignore", "pull_request": "9"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": "9\nextra"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": "+9"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": "0"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": " 9"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": "9", "post": "merge"}},
+		{"review_pull_request", map[string]string{"repository": "example-org/example-repo", "pull_request": "9", "post": "review\n"}},
+		{"check_review_status", map[string]string{"repository": "example-org/example-repo", "pull_request": "abc"}},
+	} {
+		if _, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: tc.name, Arguments: tc.args}); err == nil {
+			t.Fatalf("GetPrompt(%s, %v) succeeded, want error", tc.name, tc.args)
+		}
+	}
+
+	// PUBLICATION_UNCERTAIN must survive ctx cancellation during deps.Review.
+	cCtx, cCancel := context.WithCancel(context.Background())
+	srv, err := New(Options{}, Deps{
+		Verify: baseDeps().Verify,
+		Status: baseDeps().Status,
+		Review: func(_ context.Context, _ ReviewInput) (*contract.ReviewResult, error) {
+			cCancel()
+			return nil, contract.NewRefusal(contract.RefusalPublicationUncertain, "drop on cancel")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	pubRes, _, pubErr := wrapHandler(srv, "review_pr", srv.handleReview)(cCtx, nil, ReviewInput{
+		Repository: "example-org/example-repo", PullRequest: 1, Post: "review",
+	})
+	if pubErr != nil || pubRes == nil || pubRes.Meta[OutcomeMetaKey] != string(contract.OutcomeUncertain) ||
+		!strings.Contains(firstText(t, pubRes), "Call review_status for this repository and pull request before retrying") {
+		t.Fatalf("cancel+PUBLICATION_UNCERTAIN unexpected: res=%+v err=%v", pubRes, pubErr)
+	}
+
+	cases := []struct {
+		name        string
+		tool        string
+		args        map[string]any
+		wantOutcome contract.Outcome
+		wantSub     string
+	}{
+		{"ok", "review_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 5}, contract.OutcomeOK, `"outcome":"ok"`},
+		{"uncertain_write", "review_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 1, "post": "review"}, contract.OutcomeUncertain, "Call review_status for this repository and pull request before retrying"},
+		{"refused", "review_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 2}, contract.OutcomeRefused, "refused:"},
+		{"canceled", "review_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 3}, contract.OutcomeCanceled, "canceled:"},
+		{"invalid_request", "review_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 4}, contract.OutcomeInvalidRequest, "invalid_request:"},
+		{"panic_uncertain", "verify_pr", map[string]any{"repository": "example-org/example-repo", "pull_request": 1}, contract.OutcomeUncertain, "call review_status before retrying"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Fatalf("CallTool(%s) error: %v", tc.name, err)
+			}
+			if got := out.Meta[OutcomeMetaKey]; got != string(tc.wantOutcome) {
+				t.Fatalf("Meta[%s] = %v, want %q", OutcomeMetaKey, got, tc.wantOutcome)
+			}
+			if got := firstText(t, out); !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("text = %q, want substring %q", got, tc.wantSub)
+			}
+		})
+	}
+}
+
+func firstPromptText(t *testing.T, gp *mcp.GetPromptResult) string {
+	t.Helper()
+	tc, ok := gp.Messages[0].Content.(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("prompt content = %T, want *mcp.TextContent", gp.Messages[0].Content)
+	}
+	return tc.Text
+}
+
 func TestNormalizeReviewOutputPreservesFields(t *testing.T) {
 	srv, err := New(Options{Secrets: []string{"secret-val"}}, baseDeps())
 	if err != nil {
@@ -392,6 +525,12 @@ func TestNormalizeReviewOutputPreservesFields(t *testing.T) {
 	out := srv.normalizeReviewOutput(in)
 	if out.Schema != contract.SchemaVersion {
 		t.Fatalf("schema = %q, want %q", out.Schema, contract.SchemaVersion)
+	}
+	if out.Outcome != contract.OutcomeOK {
+		t.Fatalf("out.Outcome = %q, want %q", out.Outcome, contract.OutcomeOK)
+	}
+	if got := srv.normalizeReviewOutput(nil).Outcome; got != contract.OutcomeUncertain {
+		t.Fatalf("normalizeReviewOutput(nil).Outcome = %q, want %q", got, contract.OutcomeUncertain)
 	}
 	if strings.Contains(out.RefusalDetail, "secret-val") || strings.Contains(out.FallbackAttempts[0].Detail, "secret-val") {
 		t.Fatalf("normalizeReviewOutput leaked secret: %+v", out)
