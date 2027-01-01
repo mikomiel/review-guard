@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mikomiel/review-guard/internal/classifier"
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/engine"
@@ -189,10 +190,15 @@ func executeReviewWithForge(
 	if err != nil {
 		return result, err
 	}
+	clf, err := classifier.NewClient(cfg.Classifier)
+	if err != nil {
+		return result, err
+	}
 
 	eng, err := engine.New(engine.Options{
 		Forge:                sel.client,
 		Router:               router,
+		Classifier:           clf,
 		Policy:               &cfg.Policy,
 		GitFetch:             sel.gitFetch,
 		ProveCleanRefresh:    sel.proveCleanRefresh,
