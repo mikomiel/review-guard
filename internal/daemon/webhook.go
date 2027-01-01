@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,10 +63,13 @@ type WebhookRequest struct {
 type LivePRState struct {
 	State          string
 	Draft          bool
+	Author         string
 	BaseSHA        string
 	HeadSHA        string
 	Mergeable      *bool
 	MergeableState string
+	Labels         []string
+	LabelActors    map[string]string
 }
 
 // HasMergeConflict reports whether the live pull request state has a known merge conflict.
@@ -247,6 +251,9 @@ func NewWebhookServer(opts WebhookOptions) (*WebhookServer, error) {
 	}
 	if len(opts.Triggers.Repositories) == 0 {
 		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "triggers.repositories must not be empty")
+	}
+	if len(opts.Triggers.SkipLabels) > 0 && opts.FetchPRState == nil {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, "triggers.skip_labels requires FetchPRState for live label provenance")
 	}
 
 	maxConcurrent := defaultWebhookConcur
@@ -648,6 +655,17 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
 					return
 				}
+				if authorizedSkipLabel(s.cfg.SkipLabels, s.cfg.AllowedRequesters, live.Author, live.Labels, live.LabelActors) != "" {
+					cancelled := s.cancelAllForPR(key, errPRSkipLabel)
+					s.recordDelivery(deliveryID)
+					status := "ignored"
+					if cancelled > 0 && p.Action == "labeled" && slices.Contains(s.cfg.SkipLabels, p.Label.Name) {
+						status = "cancelled"
+					}
+					s.logDelivery(deliveryID, event, p.Action, repo, prNum, headSHA, "", status, "", 0, nil, "")
+					writeWebhookJSON(w, http.StatusOK, map[string]string{"status": status, "reason": "skip label present"})
+					return
+				}
 				if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) && (liveBase != baseSHA || liveHead != headSHA) {
 					s.setPRLifecycleAndCancelStale(key, true, false, live.Draft, liveBase, liveHead, errPRHeadMoved)
 					s.recordDelivery(deliveryID)
@@ -677,6 +695,13 @@ func (s *WebhookServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 				s.recordDelivery(deliveryID)
 				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
 				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request has merge conflicts"})
+				return
+			}
+			if authorizedSkipLabel(s.cfg.SkipLabels, s.cfg.AllowedRequesters, live.Author, live.Labels, live.LabelActors) != "" {
+				s.cancelAllForPR(key, errPRSkipLabel)
+				s.recordDelivery(deliveryID)
+				s.logDelivery(deliveryID, event, p.Action, repo, prNum, "", "", "ignored", "", 0, nil, "")
+				writeWebhookJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "skip label present"})
 				return
 			}
 			if isFullCommitSHA(liveBase) && isFullCommitSHA(liveHead) {
@@ -951,7 +976,7 @@ func (s *WebhookServer) runJob(job *webhookJob) {
 	if err != nil {
 		status := "refused"
 		var refCode contract.RefusalCode
-		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) || errors.Is(cause, errPRMergeConflict) {
+		if cause := context.Cause(job.ctx); errors.Is(cause, errPRClosedOrMerged) || errors.Is(cause, errPRHeadMoved) || errors.Is(cause, errPRConvertedToDraft) || errors.Is(cause, errPRMergeConflict) || errors.Is(cause, errPRSkipLabel) {
 			status = "cancelled"
 		} else if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
 			refCode = ref.Code
@@ -1216,15 +1241,7 @@ func (s *WebhookServer) hasTargetLabel(labels []struct {
 }
 
 func (s *WebhookServer) isAuthorizedRequester(actor string) bool {
-	if strings.TrimSpace(actor) == "" || len(s.cfg.AllowedRequesters) == 0 {
-		return false
-	}
-	for _, allowed := range s.cfg.AllowedRequesters {
-		if strings.EqualFold(allowed, actor) {
-			return true
-		}
-	}
-	return false
+	return isAuthorizedRequester(s.cfg.AllowedRequesters, actor)
 }
 
 func (s *WebhookServer) logDelivery(
