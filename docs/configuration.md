@@ -139,7 +139,7 @@ field is set.
 | `api_base_url` | `"https://api.github.com"` | `https://` or loopback `http://`. |
 | `git_remote_base` | `"https://github.com"` | `https://` or loopback `http://`. |
 
-## `[forge.forgejo]` *(adapter package implemented in M4.1; CLI wiring pending)*
+## `[forge.forgejo]` *(implemented in M4.1; wired via `--forge` on `review`, `verify`, `doctor`, and `mcp`)*
 
 Enabled when `enabled = true`, or when `enabled` is omitted and any Forgejo
 field is set:
@@ -167,7 +167,7 @@ and be unique case-insensitively.
 | `api_family` | required | `"openai"` or `"anthropic"`. |
 | `base_url` | required | `https://` or loopback `http://`. Trailing `/`, `/v1`, `/chat/completions`, or `/messages` are normalized. |
 | `model` | required | Non-empty model identifier. |
-| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. If the variable is empty or not set, the reviewer is not called (`REVIEWER_UNAVAILABLE`). For a local server that needs no key, set it to any placeholder. |
+| `api_key_env` | required | Env var name matching `^[A-Z][A-Z0-9_]{0,127}$`. If the variable is empty or not set, the reviewer is not called (`REVIEWER_UNAVAILABLE`). Because every non-empty configured `api_key_env` value is redacted verbatim from CLI/MCP outputs, use a distinct placeholder (such as `no-key-local`) rather than a single letter for an unauthenticated local server. |
 | `max_turns` | `20` | Integer in `1..100`. |
 | `effort` | `""` | Optional provider-specific lowercase effort token matching `^[a-z0-9_-]{1,32}$` (for example `low`, `medium`, `high`, `xhigh`, or `max`). Passed through to the provider without assuming cost differences between aliased levels. |
 | `max_tokens` | `0` | Optional token cap: `0` (use backend default; Anthropic defaults to `8192`) or `1..1000000`. Sent as `max_completion_tokens` on OpenAI requests only when explicitly configured. |

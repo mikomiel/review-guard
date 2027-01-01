@@ -895,7 +895,8 @@ func (s *Server) validateReviewerSelector(name string) error {
 }
 
 // ScrubReviewResult returns a scrubbed copy of res without mutating the
-// caller's struct or changing slice nil/empty omit semantics.
+// caller's struct. Top-level slices preserve nil/empty omit semantics, while
+// scrubVerdict initializes nil slices inside Verdict to empty slices ([]).
 func ScrubReviewResult(res *contract.ReviewResult, secrets []string) *contract.ReviewResult {
 	if res == nil {
 		return nil
