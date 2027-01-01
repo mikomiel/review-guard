@@ -425,8 +425,8 @@ func TestClassifierSecretScrubOrderAndURLQueryPreservation(t *testing.T) {
 			}
 		}
 		return out
-	}(), " "); !strings.Contains(attrs, "[REDACTED]") || strings.Contains(attrs, longKey[:16]) {
-		t.Fatalf("long key leaked in LogAttrs: %q", attrs)
+	}(), " "); strings.Contains(attrs, "model") || strings.Contains(attrs, longKey[:16]) {
+		t.Fatalf("untrusted model should be omitted from LogAttrs: %q", attrs)
 	}
 
 	// 2. Longest-first sorting prevents shorter primary key from leaving longer failover suffix.
