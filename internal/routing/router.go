@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,16 +34,18 @@ type Factory func(name string) (reviewer.Reviewer, error)
 
 // RunRequest describes one routed review invocation.
 type RunRequest struct {
-	SnapshotDir      string
-	UserPrompt       string
-	SystemPrompt     string
-	ChangedPaths     []string
-	DiffBytes        int64
-	IsFork           bool
-	OverrideReviewer string
-	MaxTurns         int
-	Effort           string
-	MaxTokens        int
+	SnapshotDir          string
+	UserPrompt           string
+	SystemPrompt         string
+	ChangedPaths         []string
+	DiffBytes            int64
+	IsFork               bool
+	OverrideReviewer     string
+	ForceProtected       bool
+	ForceProtectedReason string
+	MaxTurns             int
+	Effort               string
+	MaxTokens            int
 }
 
 // RunResult summarizes the routed review outcome, fallback history, and stage metadata.
@@ -120,8 +123,9 @@ func (r *Router) Fingerprint() (string, error) {
 
 // ValidateForkRoute verifies before clean-refresh or model execution that a
 // fork pull request has at least one allowed reviewer in its effective route
-// (and in protected stage 2 when configured).
-func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string) error {
+// (and in protected stage 2 when configured). When forceProtected is true,
+// validation checks the protected tier chains regardless of deterministic tier.
+func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFork bool, overrideReviewer string, forceProtected bool) error {
 	if !isFork {
 		return nil
 	}
@@ -130,6 +134,9 @@ func (r *Router) ValidateForkRoute(changedPaths []string, diffBytes int64, isFor
 		return err
 	}
 	decision := Classify(changedPaths, diffBytes, r.cfg.Policy)
+	if forceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+	}
 	var rawChain []string
 	switch decision.Tier {
 	case TierDocs:
@@ -304,6 +311,10 @@ func (r *Router) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	decision := Classify(req.ChangedPaths, req.DiffBytes, r.cfg.Policy)
+	if req.ForceProtected && decision.Tier != TierProtected {
+		decision.Tier = TierProtected
+		decision.Reason = cmp.Or(strings.TrimSpace(req.ForceProtectedReason), "classifier_escalated")
+	}
 	out.Tier = decision.Tier
 	out.TierReason = decision.Reason
 

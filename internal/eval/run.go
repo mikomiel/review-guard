@@ -106,6 +106,9 @@ func Prepare(ctx context.Context, opts Options) (*Evaluation, error) {
 	if opts.Runs < 1 || opts.Runs > 100 {
 		return nil, invalid("runs must be between 1 and 100")
 	}
+	if slices.Contains(opts.Reviewers, RoutingName) && opts.Config.Classifier.EffectiveTierMode() == "escalate_only" {
+		return nil, contract.NewRefusal(contract.RefusalConfigInvalid, `eval with @routing does not support classifier.tier.mode="escalate_only"; set classifier.tier.mode="off" or select explicit reviewers`)
+	}
 	for i, name := range opts.Reviewers {
 		if _, ok := opts.Config.Reviewers[name]; !ok && name != RoutingName {
 			return nil, contract.NewRefusal(contract.RefusalConfigInvalid, fmt.Sprintf("reviewer %q is not configured", name))
