@@ -215,6 +215,73 @@ func TestListPolledPullRequestsMergeabilityVariants(t *testing.T) {
 	}
 }
 
+func TestListPolledPullRequestsLabelActorsAndWatchState(t *testing.T) {
+	t.Parallel()
+	_, _, pkcs8 := getTestRSAKey(t)
+	var watchMode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app":
+			writeJSONResp(t, w, http.StatusOK, map[string]any{"id": testAppID, "slug": testAppSlug, "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+		case "/app/installations/67890/access_tokens":
+			writeJSONResp(t, w, http.StatusCreated, map[string]any{"token": "test-watch-tok", "expires_at": "2099-01-01T00:00:00Z", "permissions": map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write"}})
+		case "/graphql":
+			var req struct {
+				Query string `json:"query"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			labels := []map[string]string{{"name": "review-guard"}, {"name": "pr-guard:hold"}, {"name": "tied"}, {"name": "badts"}}
+			events := []map[string]any{
+				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T10:00:00Z", "actor": map[string]string{"login": "maintainer"}, "label": map[string]string{"name": "review-guard"}},
+				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T11:00:00Z", "actor": map[string]string{"login": "lead"}, "label": map[string]string{"name": "pr-guard:hold"}},
+				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T12:00:00Z", "actor": map[string]string{"login": "a"}, "label": map[string]string{"name": "tied"}},
+				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T12:00:00Z", "actor": map[string]string{"login": "b"}, "label": map[string]string{"name": "tied"}},
+				{"__typename": "LabeledEvent", "createdAt": "not-a-timestamp", "actor": map[string]string{"login": "x"}, "label": map[string]string{"name": "badts"}},
+			}
+			if strings.Contains(req.Query, "pullRequest(number:") {
+				lblNext := watchMode.Load() == 1
+				evPrev := watchMode.Load() == 2
+				writeJSONResp(t, w, http.StatusOK, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+					"state": "OPEN", "author": map[string]string{"login": "contrib"},
+					"labels":        map[string]any{"pageInfo": map[string]bool{"hasNextPage": lblNext}, "nodes": labels},
+					"timelineItems": map[string]any{"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": evPrev}, "nodes": events},
+				}}}})
+				return
+			}
+			writeJSONResp(t, w, http.StatusOK, map[string]any{"data": map[string]any{"repo0": map[string]any{"nameWithOwner": "example-org/repo-a", "pullRequests": map[string]any{"nodes": []map[string]any{{
+				"number": 7, "id": "PR_7", "state": "OPEN", "baseRefOid": testBaseSHA, "headRefOid": testHeadSHA,
+				"author":        map[string]string{"login": "contrib"},
+				"labels":        map[string]any{"pageInfo": map[string]bool{"hasNextPage": false}, "nodes": labels},
+				"timelineItems": map[string]any{"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false}, "nodes": events},
+			}}}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClientWithKeyFile(t, srv.URL, pkcs8)
+	prs, err := c.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	if err != nil || len(prs) != 1 {
+		t.Fatalf("prs=%d err=%v", len(prs), err)
+	}
+	if a := prs[0].LabelActors; a["review-guard"] != "maintainer" || a["pr-guard:hold"] != "lead" || a["tied"] != "" || a["badts"] != "" {
+		t.Fatalf("unexpected LabelActors: %+v", a)
+	}
+	st, err := c.GetPullRequestWatchState(context.Background(), "example-org/repo-a", 7)
+	if err != nil || st.State != "OPEN" || st.Author != "contrib" || st.LabelActors["pr-guard:hold"] != "lead" || st.LabelActors["tied"] != "" || st.LabelActors["badts"] != "" {
+		t.Fatalf("unexpected watch state: %+v err=%v", st, err)
+	}
+	watchMode.Store(1)
+	if _, err := c.GetPullRequestWatchState(context.Background(), "example-org/repo-a", 7); err == nil || !strings.Contains(err.Error(), string(contract.RefusalHistoryUnreadable)) {
+		t.Fatalf("expected HISTORY_UNREADABLE on labels truncation, got %v", err)
+	}
+	watchMode.Store(2)
+	if _, err := c.GetPullRequestWatchState(context.Background(), "example-org/repo-a", 7); err == nil || !strings.Contains(err.Error(), string(contract.RefusalHistoryUnreadable)) {
+		t.Fatalf("expected HISTORY_UNREADABLE on timeline truncation, got %v", err)
+	}
+}
+
 func TestListPolledPullRequestsTruncationFailsClosed(t *testing.T) {
 	t.Parallel()
 

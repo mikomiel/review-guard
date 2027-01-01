@@ -1218,3 +1218,30 @@ func TestPreReviewConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestTriggersSkipLabelsValidation(t *testing.T) {
+	t.Parallel()
+	cfg, err := Parse([]byte(minimalValidTOML + "\n[triggers]\nlabel = \"review-guard\"\nskip_labels = [\"pr-guard:hold\", \"do-not-review\"]\n"))
+	if err != nil || len(cfg.Triggers.SkipLabels) != 2 {
+		t.Fatalf("valid skip_labels: cfg=%+v err=%v", cfg, err)
+	}
+	var twentyOne []string
+	for i := range 21 {
+		twentyOne = append(twentyOne, fmt.Sprintf(`"hold-%02d"`, i))
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"too-many", "skip_labels = [" + strings.Join(twentyOne, ",") + "]"},
+		{"empty", `skip_labels = [""]`},
+		{"whitespace", `skip_labels = [" hold "]`},
+		{"control", "skip_labels = [\"hold\\u0007\"]"},
+		{"too-long", `skip_labels = ["` + strings.Repeat("a", 51) + `"]`},
+		{"duplicate", `skip_labels = ["hold", "hold"]`},
+		{"overlaps-target", "label = \"review-guard\"\nskip_labels = [\"review-guard\"]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(minimalValidTOML + "\n[triggers]\n" + tc.body + "\n"))
+			assertRefusal(t, err, contract.RefusalConfigInvalid)
+		})
+	}
+}
