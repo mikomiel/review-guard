@@ -25,4 +25,21 @@ func TestFormerNameMarker(t *testing.T) {
 	if body := FrameReviewBody(FrameOptions{Base: base, Head: head}); strings.Contains(body, "review-guard") {
 		t.Errorf("a new review has the old name: %q", body)
 	}
+
+	oldVerified := FormerMarkerPrefix + head + " -->\n<!-- review-guard-base:" + base + " -->\n" + FormerEvidenceMarker + "\n\nok\n\nReviewed-Head: " + head
+	if !HasReadProofEvidence(oldVerified) {
+		t.Errorf("old verified approval was not recognized: %q", oldVerified)
+	}
+	newHeadOldEv := DefaultMarkerPrefix + head + " -->\n" + DefaultBaseMarkerPrefix + base + " -->\n" + FormerEvidenceMarker + "\n\nok"
+	if HasReadProofEvidence(newHeadOldEv) {
+		t.Errorf("mixed new head + old evidence was accepted: %q", newHeadOldEv)
+	}
+	oldHeadNewEv := FormerMarkerPrefix + head + " -->\n<!-- review-guard-base:" + base + " -->\n" + DefaultEvidenceMarker + "\n\nok"
+	if HasReadProofEvidence(oldHeadNewEv) {
+		t.Errorf("mixed old head + new evidence was accepted: %q", oldHeadNewEv)
+	}
+	spoofedOld := FormerMarkerPrefix + head + " -->\n<!-- review-guard-base:" + base + " -->\n\n" + FormerEvidenceMarker
+	if HasReadProofEvidence(spoofedOld) {
+		t.Errorf("spoofed old evidence marker after blank line was accepted: %q", spoofedOld)
+	}
 }

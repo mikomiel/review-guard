@@ -16,7 +16,8 @@ const (
 	DefaultBaseMarkerPrefix       = "<!-- vethead-base:"
 	DefaultEvidenceMarker         = "<!-- vethead-evidence:read_proof_v1 -->"
 	DefaultLegacyMarkerPrefix     = "<!-- github-review:"
-	FormerMarkerPrefix            = "<!-- review-guard:" // the marker of this program before its rename
+	FormerMarkerPrefix            = "<!-- review-guard:"                           // the marker of this program before its rename
+	FormerEvidenceMarker          = "<!-- review-guard-evidence:read_proof_v1 -->" // the evidence marker of this program before its rename
 	DefaultLegacyBaseMarkerPrefix = "<!-- github-review-base:"
 	MaxExcerptBytes               = 60_000
 
@@ -174,15 +175,28 @@ func formatFrame(markerPrefix, baseMarkerPrefix, base, head, excerpt string, rea
 	return b.String()
 }
 
-// HasReadProofEvidence reports whether body carries DefaultEvidenceMarker in
-// its leading header block before the first blank line.
+// HasReadProofEvidence reports whether body carries the read-proof evidence
+// marker matching its leading header marker family before the first blank line.
 func HasReadProofEvidence(body string) bool {
-	for line := range strings.SplitSeq(normalizeLineEndings(body), "\n") {
+	lines := strings.Split(normalizeLineEndings(body), "\n")
+	if len(lines) == 0 {
+		return false
+	}
+	var want string
+	switch {
+	case strings.HasPrefix(lines[0], DefaultMarkerPrefix):
+		want = DefaultEvidenceMarker
+	case strings.HasPrefix(lines[0], FormerMarkerPrefix):
+		want = FormerEvidenceMarker
+	default:
+		return false
+	}
+	for _, line := range lines[1:] {
 		trimmed := strings.TrimRight(line, " \t")
 		if trimmed == "" {
 			return false
 		}
-		if trimmed == DefaultEvidenceMarker {
+		if trimmed == want {
 			return true
 		}
 	}
