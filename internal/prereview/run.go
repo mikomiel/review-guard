@@ -139,19 +139,15 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "router or reviewer backend is required")
 	}
 
-	if len(opts.AllowedRoots) > 0 {
-		if _, err := CheckAllowedRoot(opts.Dir, opts.AllowedRoots); err != nil {
-			return nil, err
-		}
+	if _, err := CheckAllowedRoot(opts.Dir, opts.AllowedRoots); err != nil {
+		return nil, err
 	}
 	rep, err := InspectWorktree(ctx, InspectOptions{Dir: opts.Dir, BaseRef: opts.BaseRef, MaxDiffBytes: opts.MaxDiffBytes})
 	if err != nil {
 		return nil, err
 	}
-	if len(opts.AllowedRoots) > 0 {
-		if _, err := CheckAllowedRoot(rep.RepoRoot, opts.AllowedRoots); err != nil {
-			return nil, err
-		}
+	if _, err := CheckAllowedRoot(rep.RepoRoot, opts.AllowedRoots); err != nil {
+		return nil, err
 	}
 	if len(rep.ChangedPaths) == 0 && len(rep.UntrackedPaths) == 0 && rep.DiffText == "" {
 		return nil, contract.NewRefusal(contract.RefusalArgumentInvalid, "no local changes to review")
@@ -161,6 +157,12 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 		scan, err := RunSecretScan(ctx, SecretScanOptions{Dir: rep.RepoRoot, Command: opts.SecretScanCmd, Timeout: opts.SecretScanTimeout})
 		res.SecretScan = scan
 		if err != nil {
+			if ref, ok := errors.AsType[*contract.RefusalError](err); ok && ref.Code == contract.RefusalCancelled {
+				return res, err
+			}
+			if scan != nil && !scan.Passed {
+				return res, contract.NewRefusal(contract.RefusalSecretScanFailed, scan.Summary)
+			}
 			return res, err
 		}
 		if !scan.Passed {
@@ -174,6 +176,9 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 	}
 	defer func() { _ = os.RemoveAll(snapDir) }()
 	if err := stageSnapshot(ctx, rep.RepoRoot, filepath.Join(snapDir, "repository"), opts.MaxSnapshotFiles, opts.MaxSnapshotBytes); err != nil {
+		return res, err
+	}
+	if err := writeCandidateDiff(snapDir, rep.DiffText); err != nil {
 		return res, err
 	}
 
@@ -215,6 +220,7 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 			SnapshotDir: snapDir, UserPrompt: userPrompt, MaxTurns: opts.MaxTurns,
 			MaxTokens: opts.MaxTokens, Effort: opts.Effort, Timeout: opts.Timeout,
 		})
+		res.ReviewerModel, res.Usage, res.FilesRead = revRes.Model, revRes.Usage, slices.Clone(revRes.FilesRead)
 		if err != nil {
 			return res, err
 		}
@@ -222,12 +228,31 @@ func Run(ctx context.Context, opts RunOptions) (*Result, error) {
 		if err != nil {
 			return res, err
 		}
-		res.Verdict, res.ReviewerModel, res.Usage, res.FilesRead = parsed, revRes.Model, revRes.Usage, slices.Clone(revRes.FilesRead)
+		res.Verdict = parsed
 	}
 	if res.Verdict == nil || res.Verdict.Verdict == contract.VerdictIncomplete {
 		return res, contract.NewRefusal(contract.RefusalVerdictIncomplete, "pre-review verdict is incomplete")
 	}
 	return res, nil
+}
+
+func writeCandidateDiff(snapDir, diffText string) error {
+	root, err := os.OpenRoot(snapDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.OpenFile("candidate.diff", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write([]byte(diffText))
+	if cerr := f.Close(); werr != nil {
+		return werr
+	} else if cerr != nil {
+		return cerr
+	}
+	return nil
 }
 
 func validRepoSlug(repo string) bool {

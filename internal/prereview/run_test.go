@@ -2,17 +2,23 @@ package prereview
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mikomiel/review-guard/internal/config"
 	"github.com/mikomiel/review-guard/internal/contract"
 	"github.com/mikomiel/review-guard/internal/prompt"
 	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/review-guard/internal/reviewer/direct"
 	"github.com/mikomiel/review-guard/internal/routing"
 )
 
@@ -86,7 +92,7 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 
 	// Empty worktree fails closed with zero reviewer calls.
 	emptyRev := &captureReviewer{res: approveVerdictResult()}
-	if _, err := Run(context.Background(), RunOptions{Dir: wt, ReviewerBackend: emptyRev}); err == nil || emptyRev.calls != 0 {
+	if _, err := Run(context.Background(), RunOptions{Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: emptyRev}); err == nil || emptyRev.calls != 0 {
 		t.Fatalf("empty worktree: err=%v calls=%d", err, emptyRev.calls)
 	} else {
 		requireRefusal(t, err, contract.RefusalArgumentInvalid)
@@ -124,7 +130,7 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 		},
 	}
 	res, err := Run(context.Background(), RunOptions{
-		Dir: wt, Repository: "example-org/example-repo", Profile: prof, ReviewerBackend: rev,
+		Dir: wt, AllowedRoots: []string{wt}, Repository: "example-org/example-repo", Profile: prof, ReviewerBackend: rev,
 	})
 	if err != nil || rev.calls != 1 || !sawRepo || !sawNoGit || !sawNoSym || !sawPromptDir {
 		t.Fatalf("linked worktree Run: err=%v calls=%d repo=%v noGit=%v noSym=%v promptDir=%v", err, rev.calls, sawRepo, sawNoGit, sawNoSym, sawPromptDir)
@@ -136,27 +142,67 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 		t.Fatal("Run mutated linked worktree")
 	}
 
+	// Empty AllowedRoots fails closed before secret scanning or reviewer calls.
+	noRootRev := &captureReviewer{res: approveVerdictResult()}
+	var noRootScanCmd []string
+	noRootMarker := filepath.Join(t.TempDir(), "scan-ran")
+	if runtime.GOOS != "windows" {
+		noRootScanCmd = []string{"/bin/sh", "-c", "touch " + noRootMarker}
+	}
+	if _, err := Run(context.Background(), RunOptions{Dir: wt, SecretScanCmd: noRootScanCmd, ReviewerBackend: noRootRev}); err == nil || noRootRev.calls != 0 {
+		t.Fatalf("empty AllowedRoots: err=%v calls=%d", err, noRootRev.calls)
+	} else {
+		requireRefusal(t, err, contract.RefusalArgumentInvalid)
+	}
+	if _, err := os.Stat(noRootMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("secret scan ran despite empty AllowedRoots (stat err=%v)", err)
+	}
+
 	// REVIEW_INCOMPLETE is refused cleanly.
 	inc := contract.Verdict{Verdict: contract.VerdictIncomplete, VerdictBasis: "partial"}
 	incRaw, _ := contract.MarshalDeterministicJSON(inc)
 	incRev := &captureReviewer{res: reviewer.Result{Verdict: inc, RawOutput: string(incRaw)}}
-	if _, err := Run(context.Background(), RunOptions{Dir: wt, ReviewerBackend: incRev}); err == nil {
+	if _, err := Run(context.Background(), RunOptions{Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: incRev}); err == nil {
 		t.Fatal("expected REVIEW_INCOMPLETE refusal")
 	} else {
 		requireRefusal(t, err, contract.RefusalVerdictIncomplete)
 	}
 
-	// Secret scan failure aborts before reviewer call without leaking output.
+	// Secret scan failure and missing binary both map to SECRET_SCAN_FAILED with 0 reviewer calls.
+	missRev := &captureReviewer{res: approveVerdictResult()}
+	if mres, err := Run(context.Background(), RunOptions{
+		Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: missRev,
+		SecretScanCmd: []string{filepath.Join(t.TempDir(), "missing-scanner")},
+	}); missRev.calls != 0 || mres == nil || mres.SecretScan == nil || mres.SecretScan.Passed {
+		t.Fatalf("missing scanner: res=%+v err=%v calls=%d", mres, err, missRev.calls)
+	} else {
+		requireRefusal(t, err, contract.RefusalSecretScanFailed)
+	}
 	if runtime.GOOS != "windows" {
 		scanRev := &captureReviewer{res: approveVerdictResult()}
 		sres, err := Run(context.Background(), RunOptions{
-			Dir: wt, ReviewerBackend: scanRev,
+			Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: scanRev,
 			SecretScanCmd: []string{"/bin/sh", "-c", "echo top-secret-val; exit 9"},
 		})
 		requireRefusal(t, err, contract.RefusalSecretScanFailed)
 		if scanRev.calls != 0 || sres == nil || sres.SecretScan == nil || sres.SecretScan.Passed || strings.Contains(err.Error(), "top-secret-val") || strings.Contains(sres.SecretScan.Summary, "top-secret-val") {
 			t.Fatalf("secret scan fail: res=%+v err=%v calls=%d", sres, err, scanRev.calls)
 		}
+	}
+
+	// Direct-backend metadata is preserved on both Review error and verdict parse failure.
+	errRev := &captureReviewer{
+		res: reviewer.Result{Model: "m-err", Usage: contract.Usage{InputTokens: 11, OutputTokens: 2}, FilesRead: []contract.FileRead{{Path: "candidate.diff"}}},
+		err: errors.New("boom"),
+	}
+	if eres, err := Run(context.Background(), RunOptions{Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: errRev}); err == nil || eres == nil || eres.ReviewerModel != "m-err" || eres.Usage.InputTokens != 11 || len(eres.FilesRead) != 1 {
+		t.Fatalf("metadata lost on Review error: res=%+v err=%v", eres, err)
+	}
+	badRev := &captureReviewer{
+		res: reviewer.Result{RawOutput: "not-json", Model: "m-bad", Usage: contract.Usage{InputTokens: 17}, FilesRead: []contract.FileRead{{Path: "keep.go"}}},
+	}
+	if bres, err := Run(context.Background(), RunOptions{Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: badRev}); err == nil || bres == nil || bres.ReviewerModel != "m-bad" || bres.Usage.InputTokens != 17 || len(bres.FilesRead) != 1 {
+		t.Fatalf("metadata lost on parse error: res=%+v err=%v", bres, err)
 	}
 
 	// Pre-review followed by protected-tier Router.Run still runs Stage 1 + Stage 2.
@@ -181,7 +227,7 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Run(context.Background(), RunOptions{Dir: wt, ReviewerBackend: &captureReviewer{res: approveVerdictResult()}}); err != nil {
+	if _, err := Run(context.Background(), RunOptions{Dir: wt, AllowedRoots: []string{wt}, ReviewerBackend: &captureReviewer{res: approveVerdictResult()}}); err != nil {
 		t.Fatal(err)
 	}
 	rr, err := router.Run(context.Background(), routing.RunRequest{
@@ -238,8 +284,56 @@ func TestRunLinkedWorktreeStagingAndGuards(t *testing.T) {
 				sawNoDirLink = os.IsNotExist(err)
 			},
 		}
-		if _, err := Run(context.Background(), RunOptions{Dir: srepo, ReviewerBackend: dRev}); err != nil || !sawMain || !sawNoDirLink {
+		if _, err := Run(context.Background(), RunOptions{Dir: srepo, AllowedRoots: []string{srepo}, ReviewerBackend: dRev}); err != nil || !sawMain || !sawNoDirLink {
 			t.Fatalf("symlinked dir staging: err=%v main=%v noDirLink=%v", err, sawMain, sawNoDirLink)
 		}
+	}
+}
+
+func TestRunDirectReviewerReadsCandidateDiff(t *testing.T) {
+	repo := t.TempDir()
+	gitRaw(t, repo, "init", "--quiet", "--initial-branch=main")
+	writeF(t, repo, "app.go", "package app\n")
+	gitRaw(t, repo, "add", "app.go")
+	gitRaw(t, repo, "commit", "--quiet", "-m", "init")
+	writeF(t, repo, "app.go", "package app // updated\n")
+
+	var turn atomic.Int32
+	var sawReminder bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch turn.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\"}"}}]}`))
+		case 2:
+			sawReminder = strings.Contains(string(body), "candidate.diff")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"candidate.diff\"}"}}]}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"verdict\":\"APPROVE\",\"verdict_basis\":\"read candidate.diff\"}"}}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := direct.New(config.ReviewerConfig{
+		Kind: "direct", APIFamily: "openai", BaseURL: srv.URL, Model: "gpt-test",
+	}, direct.Options{APIKey: "synthetic-test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), RunOptions{
+		Dir: repo, AllowedRoots: []string{repo}, ReviewerBackend: drv,
+	})
+	if err != nil || !sawReminder || turn.Load() != 3 || res.Verdict == nil || res.Verdict.Verdict != contract.VerdictApprove {
+		t.Fatalf("direct Run: err=%v sawReminder=%v turns=%d res=%+v", err, sawReminder, turn.Load(), res)
+	}
+	foundDiff := false
+	for _, fr := range res.FilesRead {
+		if fr.Path == "candidate.diff" {
+			foundDiff = true
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("expected candidate.diff in FilesRead, got %+v", res.FilesRead)
 	}
 }
