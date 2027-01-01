@@ -232,9 +232,9 @@ func FilterForkChain(chain []string, isFork bool, policy config.PolicyConfig) ([
 	return filtered, nil
 }
 
-// SingleProviderWarnings returns deterministic warnings for any non-empty
-// effective routing chain backed by only one distinct provider.
-func SingleProviderWarnings(cfg *config.Config) []string {
+// ChainWarnings returns deterministic warnings for any non-empty effective
+// routing chain that has only one distinct provider or that can never approve.
+func ChainWarnings(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
 	}
@@ -255,10 +255,15 @@ func SingleProviderWarnings(cfg *config.Config) []string {
 		}
 		providers := make(map[string]struct{}, len(ch.items))
 		only := ""
+		canApprove := false
 		for _, name := range ch.items {
 			key := providerKey(name, cfg.Reviewers[name])
 			providers[key] = struct{}{}
 			only = key
+			canApprove = canApprove || reviewer.CanApprove(cfg.Reviewers[name].Kind)
+		}
+		if !canApprove {
+			warnings = append(warnings, fmt.Sprintf("routing chain %s can never approve a change, so add a direct, claude, pi or vibe reviewer to it", ch.name))
 		}
 		if len(providers) == 1 {
 			warnings = append(warnings, fmt.Sprintf("routing chain %s uses a single provider (%s)", ch.name, only))
@@ -511,10 +516,10 @@ func (r *Router) runChain(ctx context.Context, chain []string, req RunRequest, d
 		})
 
 		// An incomplete answer decides nothing and names no blocking finding, so the
-		// next reviewer can decide. Every other bad verdict, and a run that failed
+		// next reviewer can decide, unless the model rejected the change before. Every other bad verdict, and a run that failed
 		// after the model wrote answer text, stops the chain: it can be a rejection
 		// that nobody can read, and an approval must not hide it.
-		if code != contract.RefusalVerdictIncomplete && (res.Answered || !contract.IsRetryableReviewerRefusal(code)) {
+		if res.Rejected || code != contract.RefusalVerdictIncomplete && (res.Answered || !contract.IsRetryableReviewerRefusal(code)) {
 			return cr, err
 		}
 	}

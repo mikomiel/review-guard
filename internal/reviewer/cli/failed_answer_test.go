@@ -160,3 +160,67 @@ func TestFailedCLIRunReachesTheNextReviewerOnlyWithoutAnswerText(t *testing.T) {
 		})
 	}
 }
+
+func TestStructuredOutputRejectionLatches(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		usage      = `"usage":{"input_tokens":7,"output_tokens":3}`
+		fullReject = `{"verdict":"REQUEST_CHANGES","verdict_basis":"bug","findings":[{"severity":"BLOCKER","summary":"s"}]}`
+		incomplete = `{"type":"result","result":"{\"verdict\":\"REVIEW_INCOMPLETE\",\"verdict_basis\":\"missing\"}",` + usage + `}`
+		schemaFull = `{"type":"assistant","message":{"id":"m1","role":"assistant",` + usage + `,"content":[{"type":"tool_use","id":"s1","name":"StructuredOutput","input":` + fullReject + `}]}}`
+		schemaPart = `{"type":"assistant","message":{"id":"m1","role":"assistant",` + usage + `,"content":[{"type":"tool_use","id":"s1","name":"StructuredOutput","input":{"verdict":"REQUEST_CHANGES"}}]}}`
+		schemaSub  = `{"type":"assistant","parent_tool_use_id":"sub1","message":{"id":"m1","role":"assistant",` + usage + `,"content":[{"type":"tool_use","id":"s1","name":"StructuredOutput","input":` + fullReject + `}]}}`
+	)
+
+	for name, tc := range map[string]struct {
+		stream       []string
+		wantRejected bool
+		wantSecond   int
+	}{
+		"complete_structured_output_latches": {[]string{schemaFull, incomplete}, true, 0},
+		"incomplete_structured_output_clear": {[]string{schemaPart, incomplete}, false, 1},
+		"subagent_structured_output_ignored": {[]string{schemaSub, incomplete}, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rev, err := New(config.ReviewerConfig{
+				Kind: "claude", Binary: exe,
+				Args: helperArgs("replay", strings.Join(append(tc.stream, ""), "\n"), "ok"),
+			}, Options{TempBaseDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			directRes, err := rev.Review(context.Background(), reviewer.Request{SnapshotDir: t.TempDir(), UserPrompt: "review"})
+			if err != nil || directRes.Rejected != tc.wantRejected {
+				t.Fatalf("direct Review: rejected=%v (want %v) err=%v", directRes.Rejected, tc.wantRejected, err)
+			}
+
+			second := 0
+			r, err := routing.NewRouter(&config.Config{
+				Routing: config.RoutingConfig{TierOrdinaryChain: []string{"primary", "secondary"}},
+			}, func(n string) (reviewer.Reviewer, error) {
+				if n == "secondary" {
+					second++
+					return approver{}, nil
+				}
+				return rev, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, runErr := r.Run(context.Background(), routing.RunRequest{SnapshotDir: t.TempDir(), UserPrompt: "review", ChangedPaths: []string{"main.go"}, DiffBytes: 10})
+			if second != tc.wantSecond {
+				t.Fatalf("secondary calls = %d, want %d (err=%v)", second, tc.wantSecond, runErr)
+			}
+			if tc.wantRejected {
+				assertRefusal(t, runErr, contract.RefusalVerdictIncomplete)
+			} else if runErr != nil {
+				t.Fatalf("unexpected router error: %v", runErr)
+			}
+		})
+	}
+}

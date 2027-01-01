@@ -67,11 +67,12 @@ func readRawVerdictStream(ctx context.Context, r io.Reader, limit int64, onProgr
 	return streamResult{finalText: string(trimmed), sawProgressEvnt: true, answered: true}, nil
 }
 
-// reduceNDJSONStream processes NDJSON events line-by-line in constant memory,
+// reduceStream processes NDJSON events line-by-line in constant memory,
 // bounding both single-line length and total stdout bytes, extracting tool
 // files_read entries, accumulating usage, signaling OnProgress only on real
-// tool/message events, and capturing the latest final verdict text.
-func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (out streamResult, err error) {
+// tool/message events, and capturing the latest final verdict text. A p that is
+// not nil also collects the proof of the read.
+func (p *diffProof) reduceStream(ctx context.Context, r io.Reader, limit int64, onProgress, onTurnStart func()) (out streamResult, err error) {
 	seenFiles := make(map[contract.FileRead]struct{})
 	seenCalls := make(map[string]struct{})
 	pendingReads := make(map[string]contract.FileRead)
@@ -79,7 +80,7 @@ func reduceNDJSONStream(ctx context.Context, r io.Reader, limit int64, onProgres
 	defer out.settleUsage() // a refused run was paid for too
 
 	totalBytes, err := eachNDJSONLine(ctx, r, limit, func(line []byte) error {
-		return applyNDJSONLine(line, &out, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart)
+		return applyNDJSONLine(line, &out, p, seenFiles, seenCalls, pendingReads, onProgress, onTurnStart)
 	})
 	if err != nil {
 		return out, err
@@ -205,11 +206,12 @@ func readBoundedLine(br *bufio.Reader, maxLen int64) (line []byte, eof bool, ove
 	}
 }
 
-func applyNDJSONLine(line []byte, out *streamResult, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead, onProgress, onTurnStart func()) error {
+func applyNDJSONLine(line []byte, out *streamResult, proof *diffProof, seenFiles map[contract.FileRead]struct{}, seenCalls map[string]struct{}, pendingReads map[string]contract.FileRead, onProgress, onTurnStart func()) error {
 	var ev map[string]any
 	if err := json.Unmarshal(line, &ev); err != nil {
 		return contract.NewRefusal(contract.RefusalReviewerMalformed, "CLI reviewer emitted invalid NDJSON event")
 	}
+	proof.observe(ev)
 
 	evType, _ := ev["type"].(string)
 	lowerType := strings.ToLower(evType)
@@ -289,13 +291,16 @@ func extractUsage(lowerType string, ev map[string]any, out *streamResult) {
 		dst = &out.termUsage
 		saw = &out.sawTermUsage
 	}
-	if u, ok := ev["usage"].(map[string]any); ok {
+	if u, ok := ev["usage"].(map[string]any); ok && !isPiUsage(u) {
 		addUsageMap(u, dst, saw)
 	}
 	if msg, ok := ev["message"].(map[string]any); ok {
 		// claude prints one event for each content block and repeats the usage.
 		id := firstString(msg, "id")
-		if u, ok := msg["usage"].(map[string]any); ok && (id == "" || id != out.lastUsageID) {
+		u, ok := msg["usage"].(map[string]any)
+		// pi repeats it in each event of a message, and only message_end is complete.
+		repeated := id != "" && id == out.lastUsageID || isPiUsage(u) && lowerType != "message_end"
+		if ok && !repeated {
 			out.lastUsageID = id
 			addUsageMap(u, dst, saw)
 		}
@@ -305,15 +310,17 @@ func extractUsage(lowerType string, ev map[string]any, out *streamResult) {
 	}
 }
 
+func isPiUsage(u map[string]any) bool { return readInt64(u, "cacheRead").present }
+
 func addUsageMap(u map[string]any, dst *contract.Usage, saw *bool) {
-	in := readInt64(u, "input_tokens", "prompt_tokens")
-	outTok := readInt64(u, "output_tokens", "completion_tokens")
-	cacheRead := readInt64(u, "cache_read_input_tokens", "cache_read_tokens")
-	if cached := readInt64(u, "cached_input_tokens"); cached.present { // codex counts it as input too
-		cacheRead = cached
-		in.val = max(0, in.val-cached.val)
+	in := readInt64(u, "input_tokens", "prompt_tokens", "input")
+	outTok := readInt64(u, "output_tokens", "completion_tokens", "output")
+	cacheRead := readInt64(u, "cache_read_input_tokens", "cache_read_tokens", "cacheRead")
+	cacheWrite := readInt64(u, "cache_creation_input_tokens", "cache_write_tokens", "cacheWrite")
+	if cached := readInt64(u, "cached_input_tokens"); cached.present { // codex counts both as input too
+		cacheRead, cacheWrite = cached, readInt64(u, "cache_write_input_tokens")
+		in.val = max(0, in.val-cacheRead.val-cacheWrite.val)
 	}
-	cacheWrite := readInt64(u, "cache_creation_input_tokens", "cache_write_tokens")
 
 	if in.present || outTok.present || cacheRead.present || cacheWrite.present {
 		*saw = true
@@ -362,6 +369,9 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 		if item, ok := ev["item"].(map[string]any); ok {
 			switch strings.ToLower(firstString(item, "type")) {
 			case "agent_message", "assistant_message", "message", "reasoning", "error":
+			case "command_execution": // codex reads files with shell commands
+				recordToolCallInit(firstString(item, "id"), out, seenCalls)
+				fallthrough
 			default:
 				out.noteToolCall(firstString(item, "id", "call_id", "tool_call_id", "toolCallId"))
 			}
@@ -405,6 +415,13 @@ func handleToolEvents(lowerType string, ev map[string]any, out *streamResult, se
 				name := firstString(block, "name", "toolName", "tool_name")
 				if name == "StructuredOutput" {
 					out.sawSchemaAnswer = true
+					if ev["parent_tool_use_id"] == nil {
+						if input := firstMap(block, "input", "args", "arguments"); input != nil {
+							if raw, err := json.Marshal(input); err == nil {
+								out.rejected = out.rejected || verdict.IsRejection(string(raw))
+							}
+						}
+					}
 				}
 				if !isInspectionTool(name) {
 					continue

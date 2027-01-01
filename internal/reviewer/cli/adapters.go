@@ -26,7 +26,9 @@ import (
 
 const (
 	defaultSystemPrompt = "You are a read-only code reviewer. Inspect the snapshot using only read-only inspection tools and return only a JSON object matching the review verdict schema."
-	verdictJSONSchema   = `{"type":"object","additionalProperties":false,"required":["verdict"],"properties":{"verdict":{"type":"string","enum":["APPROVE","REQUEST_CHANGES","REVIEW_INCOMPLETE"]},"verdict_basis":{"type":"string"},"earlier_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["status","reference"],"properties":{"status":{"type":"string","enum":["resolved","still_present","superseded","wrong"]},"reference":{"type":"string"},"summary":{"type":"string"}}}},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","summary"],"properties":{"severity":{"type":"string","enum":["BLOCKER","IMPORTANT","OPTIONAL","PRE_EXISTING","RUNTIME_ONLY_GAP"]},"path":{"type":"string"},"line":{"type":"integer","minimum":0},"summary":{"type":"string"},"detail":{"type":"string"},"suggestion":{"type":"string"}}}},"files_not_reviewed":{"type":"array","items":{"type":"string"}},"files_read":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":0},"end_line":{"type":"integer","minimum":0}}}}}}`
+	// codex sends the schema in strict mode, and the OpenAI API then refuses a
+	// schema in which a property is not required. An empty value means "none".
+	verdictJSONSchema = `{"type":"object","additionalProperties":false,"required":["verdict","verdict_basis","earlier_findings","findings","files_not_reviewed","files_read"],"properties":{"verdict":{"type":"string","enum":["APPROVE","REQUEST_CHANGES","REVIEW_INCOMPLETE"]},"verdict_basis":{"type":"string"},"earlier_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["status","reference","summary"],"properties":{"status":{"type":"string","enum":["resolved","still_present","superseded","wrong"]},"reference":{"type":"string"},"summary":{"type":"string"}}}},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","path","line","summary","detail","suggestion"],"properties":{"severity":{"type":"string","enum":["BLOCKER","IMPORTANT","OPTIONAL","PRE_EXISTING","RUNTIME_ONLY_GAP"]},"path":{"type":"string"},"line":{"type":"integer","minimum":0},"summary":{"type":"string"},"detail":{"type":"string"},"suggestion":{"type":"string"}}}},"files_not_reviewed":{"type":"array","items":{"type":"string"}},"files_read":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","start_line","end_line"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":0},"end_line":{"type":"integer","minimum":0}}}}}}`
 )
 
 // Options configures a CLI reviewer adapter.
@@ -187,7 +189,9 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 	start := time.Now()
 	streamRes, err := runProcess(runCtx, spec)
 	started = !streamRes.notStarted
-	refused := reviewer.Result{Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected} // it was paid for too
+	refused := reviewer.Result{ // it was paid for too
+		Usage: streamRes.usage, Answered: streamRes.answered || streamRes.rejected, Rejected: streamRes.rejected,
+	}
 	if err != nil {
 		return refused, err
 	}
@@ -202,7 +206,14 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 
 	v := *parsed
 	var filesRead []contract.FileRead
-	if a.cfg.Kind != "command" {
+	switch a.cfg.Kind {
+	case "command":
+		filesRead = slices.Clone(v.FilesRead)
+	case "codex":
+		// It reads files with shell commands, so there is no record of the reads.
+		// An empty record would say that it read nothing.
+		v.FilesRead = nil
+	default:
 		if len(streamRes.filesRead) > 0 {
 			filesRead = slices.Clone(streamRes.filesRead)
 			v.FilesRead = slices.Clone(streamRes.filesRead)
@@ -210,8 +221,6 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 			filesRead = []contract.FileRead{}
 			v.FilesRead = []contract.FileRead{}
 		}
-	} else {
-		filesRead = slices.Clone(v.FilesRead)
 	}
 
 	model := streamRes.model
@@ -228,6 +237,18 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		} else {
 			model = ""
 		}
+	}
+
+	// An APPROVE counts only when read calls returned the whole change.
+	diffRead := spec.proof != nil && spec.proof.unread == ""
+	if v.Verdict == contract.VerdictApprove && !diffRead {
+		detail := fmt.Sprintf("kind %q cannot prove that it read %s, so add a direct, claude, pi or vibe reviewer to get an APPROVE", a.cfg.Kind, candidateDiffFile)
+		if spec.proofErr != nil {
+			detail = redactText(fmt.Sprintf("check that the snapshot has a readable %s, because the read cannot be verified: %v", candidateDiffFile, spec.proofErr), spec.secrets)
+		} else if spec.proof != nil {
+			detail = fmt.Sprintf("run the review again and let the model read all of %s with the read tool before it answers APPROVE, because these lines were not read: %s", candidateDiffFile, spec.proof.unread)
+		}
+		return refused, contract.NewRefusal(contract.RefusalVerdictIncomplete, detail)
 	}
 
 	scrubVerdictPatterns(&v)
@@ -250,6 +271,8 @@ func (a *Adapter) Review(ctx context.Context, req reviewer.Request) (res reviewe
 		Usage:     usage,
 		FilesRead: filesRead,
 		Answered:  true,
+		Rejected:  streamRes.rejected,
+		DiffRead:  diffRead,
 	}, nil
 }
 
@@ -351,7 +374,8 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 	var args []string
 	var stdin io.Reader
 	extraEnv := map[string]string{"TMPDIR": runDir}
-	streamFn := reduceNDJSONStream
+	proof, proofErr := newDiffProof(a.cfg.Kind, cleanSnap)
+	streamFn := proof.reduceStream
 	var finishFn func(*streamResult, error, []string) error
 
 	switch a.cfg.Kind {
@@ -366,7 +390,10 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 			"--no-extensions",
 			"--no-skills",
 			"--no-context-files",
-			"--system-prompt-file", sysPath,
+			"--no-session", // no copy of the reviewed code in the home directory
+			// pi reads the file when the value is a path. The text itself would show
+			// in the process list and could be too long for one argument.
+			"--system-prompt", sysPath,
 		}
 		if a.cfg.Model != "" {
 			args = append(args, "--model", a.cfg.Model)
@@ -402,15 +429,21 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 			args = append(args, "--max-turns", strconv.Itoa(maxTurns))
 		}
 		args = append(args, a.cfg.Args...)
+		run.proof = proof
 		streamFn, finishFn = run.readStream, run.finish
 
 	case "claude":
 		args = []string{
 			"-p",
 			"--output-format", "stream-json",
+			"--verbose", // claude refuses stream-json with -p without it
+			"--no-session-persistence",
 			"--json-schema", verdictJSONSchema,
 			"--allowedTools", "Read,Grep,Glob,LS",
 			"--disallowedTools", "Bash,Write,Edit,MultiEdit",
+			// Without it, claude takes CLAUDE.md and the skills of the reviewed
+			// repository as its own instructions when it reads a file near them.
+			"--setting-sources", "user",
 			"--system-prompt-file", sysPath,
 		}
 		if a.cfg.Model != "" {
@@ -434,6 +467,10 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 			"exec",
 			"--json",
 			"-s", "read-only",
+			// The snapshot has no .git. codex wants a repository so that its edits
+			// can be undone, but this run cannot edit: the sandbox is read-only.
+			"--skip-git-repo-check",
+			"--ephemeral", // no session file, as for the other programs
 			"--output-schema", schemaPath,
 		}
 		if a.cfg.Model != "" {
@@ -464,5 +501,7 @@ func (a *Adapter) buildProcessSpec(cleanSnap, runDir, sysPath, userPath, sysProm
 		onTurnStart: req.OnTurnStart,
 		streamFn:    streamFn,
 		finishFn:    finishFn,
+		proof:       proof,
+		proofErr:    proofErr,
 	}, nil
 }
