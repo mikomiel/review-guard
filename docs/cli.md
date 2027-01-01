@@ -3,7 +3,7 @@
 `review-guard` is a single Go binary that emits deterministic JSON (key-sorted via `encoding/json/v2`) on `stdout` and diagnostics or content-free step telemetry on `stderr`.
 
 - Schema version: `review-guard.v1`
-- Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, the MCP server, the composite GitHub Action, the `poll`, `serve`, and `pre-review` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. External classifiers are **planned**.
+- Status: the GitHub and Forgejo CLI flows (including `eval`), the built-in `direct` reviewer, tiered routing, CLI reviewer adapters, optional external classifiers, the MCP server, the composite GitHub Action, the `poll`, `serve`, and `pre-review` commands, review receipts, and the stop rule are implemented on `main`. `review`, `verify`, `doctor`, and `mcp` accept `--forge github|forgejo` (auto-selected when only one forge is enabled); `eval` uses only its local repository reader. Nothing is released until a tagged release says so.
 
 ## Global Options and Commands
 

@@ -21,9 +21,11 @@ type SecretScanOptions struct {
 
 // SecretScanResult summarizes a secret-scan command without retaining raw output.
 type SecretScanResult struct {
-	Ran, Passed, TimedOut bool
-	ExitCode              int
-	Summary               string
+	Ran      bool   `json:"ran"`
+	Passed   bool   `json:"passed"`
+	TimedOut bool   `json:"timed_out"`
+	ExitCode int    `json:"exit_code"`
+	Summary  string `json:"summary,omitempty"`
 }
 
 // RunSecretScan executes an optional secret-scan command directly (no shell)
