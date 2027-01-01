@@ -667,7 +667,7 @@ func TestDocsForbiddenAndTwoStageProtected(t *testing.T) {
 	}
 }
 
-func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
+func TestForkPolicyFilterAndChainWarnings(t *testing.T) {
 	t.Parallel()
 
 	pr := &forge.PullRequest{IsFork: true, HeadRepoFullName: "fork-user/example-repo"}
@@ -690,13 +690,28 @@ func TestForkPolicyFilterAndSingleProviderWarnings(t *testing.T) {
 	}
 
 	cfg := baseTestConfig()
-	warnings := SingleProviderWarnings(cfg)
+	warnings := ChainWarnings(cfg)
 	want := []string{
 		"routing chain tier_docs uses a single provider (direct:a.example.test)",
 		"routing chain tier_protected_stage2 uses a single provider (direct:c.example.test)",
 	}
 	if !slices.Equal(warnings, want) {
-		t.Fatalf("SingleProviderWarnings = %v, want %v", warnings, want)
+		t.Fatalf("ChainWarnings = %v, want %v", warnings, want)
+	}
+
+	// Each chain needs a reviewer that can approve: stage 2 cannot help stage 1.
+	kinds := baseTestConfig()
+	kinds.Reviewers["first"] = config.ReviewerConfig{Kind: "codex"}
+	kinds.Reviewers["second"] = config.ReviewerConfig{Kind: "command", Binary: "my-reviewer"}
+	kinds.Reviewers["third"] = config.ReviewerConfig{Kind: "pi"}
+	kinds.Routing = config.RoutingConfig{
+		TierOrdinaryChain:        []string{"third", "first"},
+		TierProtectedStage1Chain: []string{"first", "second"},
+		TierProtectedStage2Chain: []string{"second", "third"},
+	}
+	want = []string{"routing chain tier_protected_stage1 can never approve a change, so add a direct, claude, pi or vibe reviewer to it"}
+	if got := ChainWarnings(kinds); !slices.Equal(got, want) {
+		t.Fatalf("ChainWarnings = %v, want %v", got, want)
 	}
 
 	// ValidateForkRoute covers override, ordinary, and protected stage 1 / stage 2.

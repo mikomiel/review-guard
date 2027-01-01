@@ -240,3 +240,18 @@ An entry is never rewritten: a new entry supersedes it.
 - **Evidence:** Our first texts for areas found more defects on the cases that they were
   written from, and not more on other cases.
 - **Revisit when:** A text shows a gain on cases that were not used to write it.
+
+## WHY-018: A CLI reviewer approves only with proof from its own read tool
+
+- **Status:** proposed, 2027-01-01
+- **Decision:** WHY-001 also applies to the CLI reviewers. `claude`, `pi` and `vibe`
+  prove the read with the text that their read tool returned: it must equal the lines of
+  the diff, and the answer must start after it. `codex` and `command` cannot prove it, so
+  they can only request changes. A new kind gives no proof until the code says so.
+- **Why:** The arguments of a call and the list of files in a verdict show what the model
+  asked for or claims, not what it got. A cut read looks like a success.
+- **Rejected:** Counting the read calls. Trusting the printed output of `codex`.
+- **Evidence:** Recorded streams of the installed programs with a scripted model. `claude`
+  reported success for a read that gave 3864 of 6005 lines. `codex` printed the full
+  output of a command when the model got a cut text.
+- **Revisit when:** `codex` reports the text that the model got.

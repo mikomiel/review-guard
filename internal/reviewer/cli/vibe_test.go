@@ -82,7 +82,7 @@ func reviewWithVibe(t *testing.T, snap string, stream []string, export string, s
 }
 
 func TestVibeRunGivesVerdictUsageAndFilesRead(t *testing.T) {
-	snap, outside := t.TempDir(), filepath.Join(t.TempDir(), "c.go")
+	snap, outside := snapshotWithDiff(t, ""), filepath.Join(t.TempDir(), "c.go")
 	inside := filepath.Join(snap, "a.go")
 	for _, path := range []string{inside, outside} {
 		if err := os.WriteFile(path, []byte("x\n"), 0o600); err != nil {
@@ -246,6 +246,9 @@ func TestVibeHomeIsPrivateAndClosed(t *testing.T) {
 	}
 	if err := os.Symlink(snap, link); err != nil {
 		link = snap
+	}
+	if err := os.WriteFile(filepath.Join(snap, candidateDiffFile), nil, 0o600); err != nil { // an empty diff needs no read
+		t.Fatal(err)
 	}
 	resolved, err := filepath.EvalSymlinks(snap)
 	if err != nil {
