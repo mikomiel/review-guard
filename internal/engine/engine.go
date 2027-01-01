@@ -254,6 +254,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 	var forceProtectedReason string
 	var attempt *receipt.Attempt
 	var receiptID receipt.Identity
+	escActive := e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" && e.classifier.TierReceiptFingerprint() != ""
 	defer func() {
 		if attempt != nil {
 			attempt.Close()
@@ -267,12 +268,21 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 
 		t = time.Now()
 		resume := false
-		if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, false); err == nil {
-			if attempt, err = e.openReceipt(receiptID); err == nil {
-				resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
-				if err == nil && result.Posted == nil {
-					err = e.probeStreak(req, receiptID)
-				}
+		if escActive {
+			var escID receipt.Identity
+			var escStatus receipt.Status
+			escID, err = e.receiptIdentity(req, identity, pr, reviews, true)
+			if err == nil {
+				escStatus, err = receipt.ReadStatus(e.stateDir, escID)
+			}
+			if err == nil && (escStatus.State != receipt.StateNone || escStatus.LockHeld) {
+				receiptID, forceProtected, forceProtectedReason, tierClassified = escID, true, "classifier_escalated", true
+				attempt, resume, err = e.openAndRecover(ctx, req, escID, duplicate, result)
+			}
+		}
+		if err == nil && !tierClassified {
+			if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, false); err == nil {
+				attempt, resume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
 			}
 		}
 		status, code = stepStatus(err)
@@ -280,9 +290,7 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 		if err != nil {
 			return fail(err)
 		}
-		if resume && result.Posted == nil && result.Tier != string(routing.TierProtected) &&
-			e.classifier != nil && e.router != nil && strings.TrimSpace(req.Reviewer) == "" &&
-			e.classifier.TierReceiptFingerprint() != "" {
+		if resume && !tierClassified && result.Posted == nil && result.Tier != string(routing.TierProtected) && escActive {
 			t = time.Now()
 			diffRes, err = e.forge.CompareDiff(ctx, req.Repository, pr.BaseSHA, pr.HeadSHA, e.maxDiffBytes)
 			status, code = stepStatus(err)
@@ -311,27 +319,11 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 				forceProtectedReason = "classifier_escalated"
 				attempt.Close()
 				attempt = nil
-				*result = contract.ReviewResult{
-					Schema:           contract.SchemaVersion,
-					Repository:       req.Repository,
-					PullRequest:      req.PullRequest,
-					Base:             pr.BaseSHA,
-					Head:             pr.HeadSHA,
-					Author:           pr.Author,
-					ReviewerIdentity: identity,
-					DiffSHA256:       diffRes.DiffSHA256,
-					DiffBytes:        diffRes.DiffBytes,
-					ChangedPaths:     diffRes.ChangedPaths,
-				}
+				*result = resetReviewResult(req, pr, identity, diffRes.DiffSHA256, diffRes.DiffBytes, diffRes.ChangedPaths, "")
 				t = time.Now()
 				resume = false
 				if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, true); err == nil {
-					if attempt, err = e.openReceipt(receiptID); err == nil {
-						resume, err = e.recoverReceipt(ctx, req, receiptID, attempt, duplicate, result)
-						if err == nil && result.Posted == nil {
-							err = e.probeStreak(req, receiptID)
-						}
-					}
+					attempt, resume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
 				}
 				status, code = stepStatus(err)
 				tel.step("receipt", status, time.Since(t), code)
@@ -490,6 +482,32 @@ func (e *Engine) Review(ctx context.Context, req RunRequest) (*contract.ReviewRe
 				forceProtected = true
 				forceProtectedReason = "classifier_escalated"
 				promptTier = string(routing.TierProtected)
+				if attempt != nil && escActive {
+					attempt.Close()
+					attempt = nil
+					prevCleanRefresh := result.CleanRefresh
+					*result = resetReviewResult(req, pr, identity, diffRes.DiffSHA256, diffRes.DiffBytes, snap.ChangedPaths, string(interdiffStatus))
+					t = time.Now()
+					var escResume bool
+					if receiptID, err = e.receiptIdentity(req, identity, pr, reviews, true); err == nil {
+						attempt, escResume, err = e.openAndRecover(ctx, req, receiptID, duplicate, result)
+					}
+					status, code = stepStatus(err)
+					tel.step("receipt", status, time.Since(t), code)
+					if err != nil {
+						return fail(err)
+					}
+					if escResume {
+						tel.step("run_reviewer", "skipped", 0, "")
+						if result.Posted != nil {
+							tel.step("post_review", "skipped", 0, "")
+							result.OK = true
+							return result, nil
+						}
+						return e.postResult(ctx, req, identity, pr, attempt, result, tel, fail)
+					}
+					result.CleanRefresh = prevCleanRefresh
+				}
 			}
 		}
 	}
@@ -670,6 +688,38 @@ func (e *Engine) postResult(ctx context.Context, req RunRequest, identity string
 	}
 	result.OK = true
 	return result, nil
+}
+
+func (e *Engine) openAndRecover(ctx context.Context, req RunRequest, id receipt.Identity, duplicate bool, result *contract.ReviewResult) (*receipt.Attempt, bool, error) {
+	att, err := e.openReceipt(id)
+	if err != nil {
+		return nil, false, err
+	}
+	resume, err := e.recoverReceipt(ctx, req, id, att, duplicate, result)
+	if err == nil && result.Posted == nil {
+		err = e.probeStreak(req, id)
+	}
+	if err != nil {
+		att.Close()
+		return nil, false, err
+	}
+	return att, resume, nil
+}
+
+func resetReviewResult(req RunRequest, pr *forge.PullRequest, identity, diffSHA string, diffBytes int64, paths []string, interdiffStatus string) contract.ReviewResult {
+	return contract.ReviewResult{
+		Schema:           contract.SchemaVersion,
+		Repository:       req.Repository,
+		PullRequest:      req.PullRequest,
+		Base:             pr.BaseSHA,
+		Head:             pr.HeadSHA,
+		Author:           pr.Author,
+		ReviewerIdentity: identity,
+		DiffSHA256:       diffSHA,
+		DiffBytes:        diffBytes,
+		ChangedPaths:     paths,
+		InterdiffStatus:  interdiffStatus,
+	}
 }
 
 func classifyStepStatus(decision string) string {

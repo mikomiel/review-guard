@@ -1016,6 +1016,85 @@ func TestClassifierEscalationDoesNotReuseOrdinaryReceipt(t *testing.T) {
 			t.Fatalf("ordinary reuse res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
 		}
 	})
+
+	for _, run3Mode := range []string{"http_500", "below_threshold"} {
+		t.Run("three_run_escalated_receipt_preferred_over_ordinary/"+run3Mode, func(t *testing.T) {
+			stateDir, lockRoot, tmpBase = filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+			ff = &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
+			var mode atomic.Value
+			mode.Store("http_500")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch mode.Load().(string) {
+				case "http_500":
+					w.WriteHeader(http.StatusInternalServerError)
+				case "escalate":
+					_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+				default:
+					_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.1}}}`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			clf, err := classifier.NewClient(config.ClassifierConfig{
+				Primary: config.ClassifierBackendConfig{URL: srv.URL, CooldownSeconds: new(0)},
+				Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			called = nil
+			if _, err, crashed := runWith(clf); !crashed || strings.Join(called, ",") != "primary" || ff.posts != 0 {
+				t.Fatalf("run 1 crashed=%v err=%v called=%v posts=%d", crashed, err, called, ff.posts)
+			}
+			mode.Store("escalate")
+			called = nil
+			ff.prReads = 0
+			if _, err, crashed := runWith(clf); !crashed || strings.Join(called, ",") != "primary,stage2" || ff.posts != 0 {
+				t.Fatalf("run 2 crashed=%v err=%v called=%v posts=%d", crashed, err, called, ff.posts)
+			}
+			mode.Store(run3Mode)
+			called = nil
+			ff.onUnmoved = nil
+			res, err, _ := runWith(clf)
+			if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || len(called) != 0 || ff.posts != 1 {
+				t.Fatalf("run 3 (%s) res=%+v err=%v called=%v posts=%d", run3Mode, res, err, called, ff.posts)
+			}
+		})
+	}
+
+	t.Run("fresh_escalation_uses_escalated_identity", func(t *testing.T) {
+		stateDir, lockRoot, tmpBase = filepath.Join(t.TempDir(), "state"), t.TempDir(), t.TempDir()
+		ff = &landingForge{fakeForge: newFakeForge(t), onUnmoved: func() { panic(crash{}) }}
+		var healthy atomic.Bool
+		healthy.Store(true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"clf-1","answers":{"needs_deep_audit":{"noul":0.9}}}`))
+		}))
+		t.Cleanup(srv.Close)
+		clf, err := classifier.NewClient(config.ClassifierConfig{
+			Primary: config.ClassifierBackendConfig{URL: srv.URL, CooldownSeconds: new(0)},
+			Tier:    config.ClassifierTaskConfig{Mode: "escalate_only"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		called = nil
+		if _, err, crashed := runWith(clf); !crashed || strings.Join(called, ",") != "primary,stage2" || ff.posts != 0 {
+			t.Fatalf("run 1 crashed=%v err=%v called=%v posts=%d", crashed, err, called, ff.posts)
+		}
+		healthy.Store(false)
+		called = nil
+		ff.onUnmoved = nil
+		res, err, _ := runWith(clf)
+		if err != nil || !res.OK || res.Tier != "tier_protected" || res.TierReason != "classifier_escalated" || res.Stage != "stage2" || len(called) != 0 || ff.posts != 1 {
+			t.Fatalf("run 2 res=%+v err=%v called=%v posts=%d", res, err, called, ff.posts)
+		}
+	})
 }
 
 func TestRunsWithoutReceipt(t *testing.T) {
