@@ -233,7 +233,8 @@ func TestInstalledProgramGivesAVerdict(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			snap := snapshotWithDiff(t, recordedDiff)
+			// The programs must return these line ends and the invalid byte as diffproof.go expects.
+			snap := snapshotWithDiff(t, strings.NewReplacer("-old", "-old\r\r", "+new", "+n\xffw\r").Replace(recordedDiff))
 			repo := filepath.Join(snap, "repository")
 			if err := os.Mkdir(repo, 0o700); err != nil {
 				t.Fatal(err)

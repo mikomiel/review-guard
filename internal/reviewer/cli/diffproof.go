@@ -87,7 +87,6 @@ func (p *diffProof) split(text string) []string {
 
 // shows tells if got is the whole line as the program decodes its bytes.
 func (p *diffProof) shows(got, line string) bool {
-	got, line = strings.TrimRight(got, "\r"), strings.TrimRight(line, "\r") // claude removes one
 	var text strings.Builder
 	for rest := line; rest != ""; {
 		r, n := utf8.DecodeRuneInString(rest)
@@ -98,15 +97,33 @@ func (p *diffProof) shows(got, line string) bool {
 		text.WriteRune(r)
 		rest = rest[n:]
 	}
-	if got == text.String() {
+	switch want := text.String(); {
+	case got == want:
 		return true
+	case p.kind == "claude":
+		return got+"\r" == want // claude removes one CR before the line end
+	case p.kind == "vibe":
+		return showsCP1252(got, line)
 	}
-	// vibe reads a file that is mostly not UTF-8 as cp1252: one character for each byte.
-	if p.kind != "vibe" || utf8.RuneCountInString(got) != len(line) {
+	return false
+}
+
+// cp1252High has the characters of the bytes 0x80 to 0x9F. Five of these bytes
+// have no character, and a decoder gives the control character or U+FFFD.
+var cp1252High = []rune("€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ")
+
+// showsCP1252 is for a file that is mostly not UTF-8, which vibe reads as cp1252.
+func showsCP1252(got, line string) bool {
+	runes := []rune(got)
+	if len(runes) != len(line) {
 		return false
 	}
-	for i, r := range []rune(got) {
-		if b := rune(line[i]); r != b && min(r, b) < utf8.RuneSelf {
+	for i, r := range runes {
+		want := rune(line[i])
+		if want >= 0x80 && want <= 0x9f {
+			want = cp1252High[want-0x80]
+		}
+		if r != want && (r != utf8.RuneError || want < 0x80 || want > 0x9f) {
 			return false
 		}
 	}
