@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // MaxVerdictBytes bounds raw reviewer verdict JSON input (1 MiB).

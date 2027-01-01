@@ -15,8 +15,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func runFJTestGit(t *testing.T, dir string, args ...string) string {
@@ -169,7 +169,7 @@ func TestForgejoCLIDoctorVerifyAndReview(t *testing.T) {
 	}))
 	t.Cleanup(llmSrv.Close)
 
-	cfgPath := filepath.Join(t.TempDir(), "review-guard.toml")
+	cfgPath := filepath.Join(t.TempDir(), "vethead.toml")
 	cfgTOML := `
 [forge.forgejo]
 enabled = true

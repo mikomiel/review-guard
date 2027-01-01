@@ -3,7 +3,7 @@ package skills
 
 import _ "embed"
 
-// ReviewGuardSkill holds the Markdown text of skills/review-guard/SKILL.md.
+// VetheadSkill holds the Markdown text of skills/vethead/SKILL.md.
 //
-//go:embed review-guard/SKILL.md
-var ReviewGuardSkill string
+//go:embed vethead/SKILL.md
+var VetheadSkill string

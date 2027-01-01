@@ -12,7 +12,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const defaultLockRoot = "/tmp"
@@ -26,7 +26,7 @@ func acquirePostLock(lockRoot, repo string, pr int, identity string) (func(), er
 		return nil, contract.NewRefusal(contract.RefusalLockUnsafe, "invalid process uid for lock directory")
 	}
 
-	dir := filepath.Join(lockRoot, fmt.Sprintf("review-guard-locks-%d", uid))
+	dir := filepath.Join(lockRoot, fmt.Sprintf("vethead-locks-%d", uid))
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, contract.WrapRefusal(contract.RefusalLockUnsafe, "create lock directory", err)
 	}

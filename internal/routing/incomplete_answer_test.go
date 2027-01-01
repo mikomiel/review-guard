@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/reviewer/direct"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/reviewer/direct"
 )
 
 // Only an answer that decides nothing and names nothing blocking may reach the
@@ -78,7 +78,7 @@ func TestOnlyIncompleteAnswersReachTheNextReviewer(t *testing.T) {
 			r, err := NewRouter(baseTestConfig(), func(name string) (reviewer.Reviewer, error) {
 				if name == "primary" {
 					return direct.New(config.ReviewerConfig{Kind: "direct", APIFamily: "openai", BaseURL: srv.URL, Model: "m-1",
-						APIKeyEnv: "REVIEW_GUARD_TEST_KEY"}, direct.Options{APIKey: "example-key"})
+						APIKeyEnv: "VETHEAD_TEST_KEY"}, direct.Options{APIKey: "example-key"})
 				}
 				second++
 				return funcReviewer(func(context.Context, reviewer.Request) (reviewer.Result, error) {

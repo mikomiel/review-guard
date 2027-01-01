@@ -1,16 +1,16 @@
 # GitHub App setup
 
-`review-guard` authenticates to GitHub as a GitHub App using a pure-Go RS256
+`vethead` authenticates to GitHub as a GitHub App using a pure-Go RS256
 JWT signed locally (PKCS#1 or PKCS#8 RSA key, at least 2048 bits;
 `iat = now - 60s`, `exp = now + 540s`) and mints short-lived, route-specific
 downscoped installation tokens. No third-party GitHub or JWT SDK is used.
 
 ## Generating the App Manifest
 
-Use `review-guard init-app` to produce a least-privilege GitHub App Manifest:
+Use `vethead init-app` to produce a least-privilege GitHub App Manifest:
 
 ```sh
-./review-guard init-app \
+./vethead init-app \
   --name my-reviewer \
   --url https://example.test/my-reviewer \
   --format manifest
@@ -20,8 +20,8 @@ Manifest defaults (`internal/initapp/manifest.go`):
 
 | Field | Default | Validation |
 | --- | --- | --- |
-| `name` | `"review-guard"` | 1–34 printable UTF-8 runes, no surrounding whitespace or control characters. |
-| `url` | `"https://example.test/review-guard"` | `https://` only, no userinfo, fragment, whitespace, or control characters. |
+| `name` | `"vethead"` | 1–34 printable UTF-8 runes, no surrounding whitespace or control characters. |
+| `url` | `"https://example.test/vethead"` | `https://` only, no userinfo, fragment, whitespace, or control characters. |
 | `public` | `false` | Set with `--public`. |
 | `redirect_url` | omitted | Optional. `https://` or loopback `http://` (`127.0.0.1`, `localhost`, `::1`), no userinfo or fragment. |
 | `hook_attributes` | `{"url":"","active":false}` | Disabled by default. Setting `--webhook-url` requires `https://` (no userinfo or fragment), sets `active: true`, and subscribes to `pull_request` and `issue_comment`. |
@@ -39,7 +39,7 @@ Manifest defaults (`internal/initapp/manifest.go`):
 
 ## Route-specific downscoped installation tokens
 
-`review-guard` does not mint a single broad installation token. Each token is
+`vethead` does not mint a single broad installation token. Each token is
 cached separately by `(app_id, installation_id, sorted permissions)` with a
 300-second reuse margin and requests only the permissions needed for the route:
 
@@ -90,11 +90,11 @@ after RSA parsing.
 
 ## Non-self-approval (`IDENTITY_IS_AUTHOR`)
 
-`review-guard` compares the verified `<slug>[bot]` identity (case-insensitively)
+`vethead` compares the verified `<slug>[bot]` identity (case-insensitively)
 against the pull request author:
 
-- In `review-guard verify`: refuses with `IDENTITY_IS_AUTHOR` (exit `2`).
-- In `review-guard review`: refuses with `IDENTITY_IS_AUTHOR` both during
+- In `vethead verify`: refuses with `IDENTITY_IS_AUTHOR` (exit `2`).
+- In `vethead review`: refuses with `IDENTITY_IS_AUTHOR` both during
   initial `verify_pr` and again inside the posting lock before publishing.
 
 Ensure the reviewing GitHub App is distinct from the identity that opens pull
@@ -105,12 +105,12 @@ requests.
 Run `doctor --probe` after creating or rotating the App:
 
 ```sh
-./review-guard doctor --config review-guard.toml --probe
+./vethead doctor --config vethead.toml --probe
 ```
 
 `Probe` verifies:
 
-1. `GET /app` identity and App permissions match `review-guard.toml`.
+1. `GET /app` identity and App permissions match `vethead.toml`.
 2. Minting a downscoped `ReviewTokenPermissions()` token succeeds and is not
    overscoped.
 3. Minting a downscoped `IssueCommentWritePermissions()` token succeeds (so

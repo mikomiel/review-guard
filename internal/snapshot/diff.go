@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // DiffHeaderPaths extracts unique, sorted repository-relative paths from Git

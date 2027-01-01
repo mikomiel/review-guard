@@ -10,11 +10,11 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mikomiel/review-guard/internal/buildinfo"
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/buildinfo"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
-const binaryName = "review-guard"
+const binaryName = "vethead"
 
 type versionOutput struct {
 	Name    string `json:"name"`

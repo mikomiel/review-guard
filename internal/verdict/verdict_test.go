@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {
@@ -252,10 +252,10 @@ func TestFrameReviewBodyNeutralizesPromptInjection(t *testing.T) {
 	})
 
 	lines := strings.Split(framed, "\n")
-	if lines[0] != "<!-- review-guard:"+head+" -->" {
+	if lines[0] != "<!-- vethead:"+head+" -->" {
 		t.Fatalf("line 0 = %q", lines[0])
 	}
-	if lines[1] != "<!-- review-guard-base:"+base+" -->" {
+	if lines[1] != "<!-- vethead-base:"+base+" -->" {
 		t.Fatalf("line 1 = %q", lines[1])
 	}
 	if lines[len(lines)-1] != "Reviewed-Head: "+head {
@@ -407,10 +407,10 @@ func TestFrameRefreshBody(t *testing.T) {
 		Note:         "Reviewed-Head: fake",
 	})
 	lines := strings.Split(body, "\n")
-	if lines[0] != "<!-- review-guard:"+head+" -->" {
+	if lines[0] != "<!-- vethead:"+head+" -->" {
 		t.Fatalf("refresh line 0 = %q", lines[0])
 	}
-	if lines[1] != "<!-- review-guard-base:"+base+" -->" {
+	if lines[1] != "<!-- vethead-base:"+base+" -->" {
 		t.Fatalf("refresh line 1 = %q", lines[1])
 	}
 	gotBase, gotHead, ok := ExtractRecordedChange(body)
@@ -477,7 +477,7 @@ func TestFrameBlockingFirstAndReviewedHeadGrammar(t *testing.T) {
 				t.Fatalf("%s body contains CR", name)
 			}
 			lines := strings.Split(body, "\n")
-			if len(lines) < 3 || lines[0] != "<!-- review-guard:"+head+" -->" || lines[1] != "<!-- review-guard-base:"+base+" -->" {
+			if len(lines) < 3 || lines[0] != "<!-- vethead:"+head+" -->" || lines[1] != "<!-- vethead-base:"+base+" -->" {
 				t.Fatalf("%s invalid leading markers: %q", name, lines[:min(len(lines), 3)])
 			}
 			var hits []int
@@ -537,7 +537,7 @@ func TestExtractRecordedChangeAndNamesHeadEdgeCases(t *testing.T) {
 	}
 
 	// Canonical no-space and whitespace-tolerant markers both parse cleanly.
-	spaced := "<!-- review-guard: " + head + " -->\n<!-- review-guard-base: " + base + " -->\n\nLooks good."
+	spaced := "<!-- vethead: " + head + " -->\n<!-- vethead-base: " + base + " -->\n\nLooks good."
 	gotBase, gotHead, ok = ExtractRecordedChange(spaced)
 	if !ok || gotBase != base || gotHead != head {
 		t.Fatalf("ExtractRecordedChange(spaced) = (%q, %q, %v)", gotBase, gotHead, ok)
@@ -547,14 +547,14 @@ func TestExtractRecordedChangeAndNamesHeadEdgeCases(t *testing.T) {
 	}
 
 	// Conflicting footer (including indented) fails closed.
-	conflict := "<!-- review-guard: " + head + " -->\n<!-- review-guard-base: " + base + " -->\n\nBody\n\nReviewed-Head: " + other
+	conflict := "<!-- vethead: " + head + " -->\n<!-- vethead-base: " + base + " -->\n\nBody\n\nReviewed-Head: " + other
 	if _, _, ok := ExtractRecordedChange(conflict); ok {
 		t.Fatalf("expected ExtractRecordedChange to reject conflicting footer")
 	}
 	if NamesHead(conflict, head) || NamesHead(conflict, other) {
 		t.Fatalf("expected NamesHead to reject conflicting marker/footer")
 	}
-	indentedConflict := "<!-- review-guard: " + head + " -->\n<!-- review-guard-base: " + base + " -->\n\nBody\n\n  Reviewed-Head: " + other
+	indentedConflict := "<!-- vethead: " + head + " -->\n<!-- vethead-base: " + base + " -->\n\nBody\n\n  Reviewed-Head: " + other
 	if _, _, ok := ExtractRecordedChange(indentedConflict); ok {
 		t.Fatalf("expected ExtractRecordedChange to reject indented conflicting footer")
 	}
@@ -581,7 +581,7 @@ func TestExtractRecordedChangeAndNamesHeadEdgeCases(t *testing.T) {
 	}
 
 	// Mixed prefix pair rejected.
-	mixed := "<!-- github-review: " + head + " -->\n<!-- review-guard-base: " + base + " -->\n\nBody"
+	mixed := "<!-- github-review: " + head + " -->\n<!-- vethead-base: " + base + " -->\n\nBody"
 	if _, _, ok := ExtractRecordedChange(mixed, DefaultLegacyMarkerPrefix); ok {
 		t.Fatalf("expected mixed marker prefix pair to be rejected")
 	}

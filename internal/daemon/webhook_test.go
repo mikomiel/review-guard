@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func signWebhook(secret, body []byte) string {
@@ -37,14 +37,14 @@ func int64Ptr(v int64) *int64 { return &v }
 func baseWebhookTriggers() config.TriggersConfig {
 	return config.TriggersConfig{
 		Repositories:        []string{"example-org/example-repo"},
-		Label:               "review-guard",
+		Label:               "vethead",
 		AllowedRequesters:   []string{"maintainer"},
 		AutoRefreshApproved: true,
 		RemoveLabelOnPost:   true,
 		MaxConcurrent:       intPtr(2),
 		WebhookMaxBodyBytes: int64Ptr(4096),
 		DedupMaxEntries:     intPtr(4),
-		CommandPrefix:       "/review-guard",
+		CommandPrefix:       "/vethead",
 	}
 }
 
@@ -67,16 +67,16 @@ func postWebhook(t *testing.T, handler http.Handler, event, delivery, sig string
 
 func TestLoadWebhookSecret(t *testing.T) {
 	t.Run("env", func(t *testing.T) {
-		t.Setenv("TEST_RG_WH_SECRET", "example-hook-secret\n")
-		got, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_RG_WH_SECRET"})
+		t.Setenv("TEST_VH_WH_SECRET", "example-hook-secret\n")
+		got, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_VH_WH_SECRET"})
 		if err != nil || string(got) != "example-hook-secret" {
 			t.Fatalf("got=%q err=%v", got, err)
 		}
 	})
 
 	t.Run("env-empty", func(t *testing.T) {
-		t.Setenv("TEST_RG_WH_EMPTY", "\r\n")
-		_, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_RG_WH_EMPTY"})
+		t.Setenv("TEST_VH_WH_EMPTY", "\r\n")
+		_, err := LoadWebhookSecret(config.TriggersConfig{WebhookSecretEnv: "TEST_VH_WH_EMPTY"})
 		if ref, ok := errors.AsType[*contract.RefusalError](err); !ok || ref.Code != contract.RefusalAppKeyInvalid {
 			t.Fatalf("err = %v, want APP_KEY_INVALID", err)
 		}
@@ -169,7 +169,7 @@ func TestWebhookSignatureBodyDedupAndAuth(t *testing.T) {
 	}
 	defer func() { _ = ws.Shutdown(context.Background()) }()
 
-	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":1,"state":"open","draft":false,"title":"SUPER_SECRET_TITLE","body":"SUPER_SECRET_BODY","base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"},"labels":[{"name":"review-guard"}]}}`)
+	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":1,"state":"open","draft":false,"title":"SUPER_SECRET_TITLE","body":"SUPER_SECRET_BODY","base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"},"labels":[{"name":"vethead"}]}}`)
 	goodSig := signWebhook(secret, labeledBody)
 	badSigs := []string{
 		"",
@@ -221,41 +221,41 @@ func TestWebhookSignatureBodyDedupAndAuth(t *testing.T) {
 	<-done
 
 	// Unauthorized labeled PR and issue_comment return 403.
-	unauthLabel := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"label":{"name":"review-guard"},"pull_request":{"number":2,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("c", 40) + `"}}}`)
+	unauthLabel := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"label":{"name":"vethead"},"pull_request":{"number":2,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("c", 40) + `"}}}`)
 	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-u1", signWebhook(secret, unauthLabel), unauthLabel); rr.Code != http.StatusForbidden {
 		t.Fatalf("unauth labeled code = %d, want 403", rr.Code)
 	}
 
 	// issue_comment: non-PR issue ignored, non-matching body ignored, unauthorized 403, valid accepted.
-	nonPR := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open"},"comment":{"body":"/review-guard"}}`)
+	nonPR := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open"},"comment":{"body":"/vethead"}}`)
 	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c1", signWebhook(secret, nonPR), nonPR); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 		t.Fatalf("non-PR issue_comment = %d %s", rr.Code, rr.Body.String())
 	}
-	proseFirst := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"COMMENT_SECRET_BODY\n/review-guard"}}`)
+	proseFirst := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"COMMENT_SECRET_BODY\n/vethead"}}`)
 	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c2", signWebhook(secret, proseFirst), proseFirst); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 		t.Fatalf("non-matching issue_comment = %d %s", rr.Code, rr.Body.String())
 	}
-	unauthCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/review-guard focus"}}`)
+	unauthCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"outsider"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/vethead focus"}}`)
 	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c3", signWebhook(secret, unauthCmd), unauthCmd); rr.Code != http.StatusForbidden {
 		t.Fatalf("unauth issue_comment = %d, want 403", rr.Code)
 	}
-	validCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"\n  /review-guard focus"}}`)
+	validCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"\n  /vethead focus"}}`)
 	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c4", signWebhook(secret, validCmd), validCmd); rr.Code != http.StatusAccepted {
 		t.Fatalf("valid issue_comment = %d %s, want 202", rr.Code, rr.Body.String())
 	}
 	<-done
-	tabCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/review-guard\tfocus"}}`)
+	tabCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":3,"state":"open","pull_request":{}},"comment":{"body":"/vethead\tfocus"}}`)
 	if rr := postWebhook(t, ws.Handler(), "issue_comment", "deliv-c5", signWebhook(secret, tabCmd), tabCmd); rr.Code != http.StatusAccepted {
 		t.Fatalf("tab issue_comment = %d %s, want 202", rr.Code, rr.Body.String())
 	}
 	<-done
 
 	// Unconfigured repo and draft PR ignored.
-	otherRepo := []byte(`{"action":"labeled","repository":{"full_name":"other-org/repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":4,"state":"open","draft":false}}`)
+	otherRepo := []byte(`{"action":"labeled","repository":{"full_name":"other-org/repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":4,"state":"open","draft":false}}`)
 	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-r1", signWebhook(secret, otherRepo), otherRepo); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 		t.Fatalf("otherRepo = %d %s", rr.Code, rr.Body.String())
 	}
-	draftPR := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":5,"state":"open","draft":true,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("d", 40) + `"}}}`)
+	draftPR := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":5,"state":"open","draft":true,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("d", 40) + `"}}}`)
 	if rr := postWebhook(t, ws.Handler(), "pull_request", "deliv-d1", signWebhook(secret, draftPR), draftPR); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 		t.Fatalf("draftPR = %d %s", rr.Code, rr.Body.String())
 	}
@@ -336,7 +336,7 @@ func TestWebhookConcurrencySyncCancelCloseAndShutdown(t *testing.T) {
 	makeSync := func(pr int, head string, sender string, labeled bool) []byte {
 		labels := "[]"
 		if labeled {
-			labels = `[{"name":"review-guard"}]`
+			labels = `[{"name":"vethead"}]`
 		}
 		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":%q},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":"%s"},"head":{"sha":"%s"},"labels":%s}}`,
 			sender, pr, strings.Repeat("a", 40), head, labels))
@@ -476,7 +476,7 @@ func TestWebhookServeGracefulDrain(t *testing.T) {
 		serveErr <- ws.Serve(ctx, ln)
 	}()
 
-	body := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":9,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"}}}`)
+	body := []byte(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":9,"state":"open","draft":false,"base":{"sha":"` + strings.Repeat("a", 40) + `"},"head":{"sha":"` + strings.Repeat("b", 40) + `"}}}`)
 	req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/webhook", bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
@@ -564,7 +564,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 
 		base := strings.Repeat("a", 40)
 		head := strings.Repeat("b", 40)
-		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "sha-good", signWebhook(secret, good), good); rr.Code != http.StatusAccepted {
 			t.Fatalf("good code = %d, want 202", rr.Code)
 		}
@@ -579,7 +579,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 			{"labeled-bad-head", "sha-bad-4", "labeled", base, strings.Repeat("z", 40)},
 		}
 		for _, tc := range cases {
-			b := []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, tc.action, tc.baseSHA, tc.headSHA))
+			b := []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":7,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, tc.action, tc.baseSHA, tc.headSHA))
 			rr := postWebhook(t, ws.Handler(), "pull_request", tc.id, signWebhook(secret, b), b)
 			if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid pull request commit sha") {
 				t.Fatalf("%s: got %d %s, want 400 invalid sha", tc.name, rr.Code, rr.Body.String())
@@ -622,7 +622,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		}
 
 		makeLabeled := func(head string) []byte {
-			return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":8,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q}}}`, strings.Repeat("a", 40), head))
+			return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":8,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q}}}`, strings.Repeat("a", 40), head))
 		}
 		b1 := makeLabeled(strings.Repeat("b", 40))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "rm-1", signWebhook(secret, b1), b1); rr.Code != http.StatusAccepted {
@@ -681,7 +681,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		head1 := strings.Repeat("b", 40)
 		head2 := strings.Repeat("c", 40)
 		makeSync := func(h string) []byte {
-			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, h))
+			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":11,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, h))
 		}
 
 		b1 := makeSync(head1)
@@ -737,7 +737,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		base2 := strings.Repeat("2", 40)
 		head := strings.Repeat("a", 40)
 		makePR := func(action, bSHA, hSHA string) []byte {
-			return []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":12,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, action, bSHA, hSHA))
+			return []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":12,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, action, bSHA, hSHA))
 		}
 
 		body1 := makePR("labeled", base1, head)
@@ -841,12 +841,12 @@ func TestWebhookAuditRegressions(t *testing.T) {
 			t.Fatalf("close code = %d, want 200", rr.Code)
 		}
 
-		staleLabeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		staleLabeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "pc-stale-label", signWebhook(secret, staleLabeled), staleLabeled); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 			t.Fatalf("stale labeled = %d %s, want 200 ignored", rr.Code, rr.Body.String())
 		}
 
-		staleCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":13,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`)
+		staleCmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":13,"state":"open","pull_request":{}},"comment":{"body":"/vethead"}}`)
 		if rr := postWebhook(t, ws.Handler(), "issue_comment", "pc-stale-cmd", signWebhook(secret, staleCmd), staleCmd); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ignored"`) {
 			t.Fatalf("stale issue_comment = %d %s, want 200 ignored", rr.Code, rr.Body.String())
 		}
@@ -854,7 +854,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 			t.Fatalf("calls while closed = %d, want 0", got)
 		}
 
-		reopenBody := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		reopenBody := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":13,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "pc-reopen", signWebhook(secret, reopenBody), reopenBody); rr.Code != http.StatusAccepted {
 			t.Fatalf("reopened = %d %s, want 202", rr.Code, rr.Body.String())
 		}
@@ -889,7 +889,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 
 		base := strings.Repeat("a", 40)
 		head := strings.Repeat("b", 40)
-		labeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		labeled := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-1", signWebhook(secret, labeled), labeled); rr.Code != http.StatusAccepted {
 			t.Fatalf("dr-1 = %d, want 202", rr.Code)
 		}
@@ -916,7 +916,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 			t.Fatalf("calls while draft = %d, want 1", got)
 		}
 
-		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":14,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "dr-ready", signWebhook(secret, ready), ready); rr.Code != http.StatusAccepted {
 			t.Fatalf("ready_for_review = %d %s, want 202", rr.Code, rr.Body.String())
 		}
@@ -952,7 +952,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 
 		base := strings.Repeat("a", 40)
 		head := strings.Repeat("b", 40)
-		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":15,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		good := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":15,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "mc-good", signWebhook(secret, good), good); rr.Code != http.StatusAccepted {
 			t.Fatalf("mc-good = %d, want 202", rr.Code)
 		}
@@ -994,7 +994,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 			t.Fatalf("NewWebhookServer: %v", err)
 		}
 
-		body := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":16,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, strings.Repeat("a", 40), strings.Repeat("b", 40)))
+		body := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":16,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, strings.Repeat("a", 40), strings.Repeat("b", 40)))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "stuck-1", signWebhook(secret, body), body); rr.Code != http.StatusAccepted {
 			t.Fatalf("stuck-1 = %d, want 202", rr.Code)
 		}
@@ -1047,7 +1047,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		defer func() { _ = ws.Shutdown(context.Background()) }()
 
 		makeSync := func(h string) []byte {
-			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":17,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, h))
+			return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":17,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, h))
 		}
 		b2 := makeSync(head2)
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "oo-h2", signWebhook(secret, b2), b2); rr.Code != http.StatusAccepted {
@@ -1111,7 +1111,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		}
 		defer func() { _ = ws.Shutdown(context.Background()) }()
 
-		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":18,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":18,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "ool-ready", signWebhook(secret, ready), ready); rr.Code != http.StatusAccepted {
 			t.Fatalf("ool-ready = %d, want 202 (%s)", rr.Code, rr.Body.String())
 		}
@@ -1137,7 +1137,7 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		waitActiveCleared(t, ws, prKey{repo: "example-org/example-repo", number: 18})
 
 		// Local prState stayed open & non-draft, so a subsequent authorized command still runs.
-		cmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":18,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`)
+		cmd := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":18,"state":"open","pull_request":{}},"comment":{"body":"/vethead"}}`)
 		if rr := postWebhook(t, ws.Handler(), "issue_comment", "ool-cmd", signWebhook(secret, cmd), cmd); rr.Code != http.StatusAccepted {
 			t.Fatalf("ool-cmd = %d %s, want 202", rr.Code, rr.Body.String())
 		}
@@ -1181,14 +1181,14 @@ func TestWebhookAuditRegressions(t *testing.T) {
 		}
 		defer func() { _ = ws.Shutdown(context.Background()) }()
 
-		activeBody := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":19,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head))
+		activeBody := []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":19,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head))
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "f-active", signWebhook(secret, activeBody), activeBody); rr.Code != http.StatusAccepted {
 			t.Fatalf("f-active = %d, want 202", rr.Code)
 		}
 		<-started
 
 		failFetch.Store(true)
-		retryBody := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":19,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`)
+		retryBody := []byte(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":19,"state":"open","pull_request":{}},"comment":{"body":"/vethead"}}`)
 		rr503 := postWebhook(t, ws.Handler(), "issue_comment", "f-retry", signWebhook(secret, retryBody), retryBody)
 		if rr503.Code != http.StatusServiceUnavailable || !strings.Contains(rr503.Body.String(), `"unavailable"`) {
 			t.Fatalf("fetch failure = %d %s, want 503 unavailable", rr503.Code, rr503.Body.String())
@@ -1352,7 +1352,7 @@ func TestWebhookPerPRSerialization(t *testing.T) {
 	}
 
 	makeSync := func(pr int, h string) []byte {
-		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, pr, base, h))
+		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, pr, base, h))
 	}
 
 	t.Run("sync-h1-then-h2", func(t *testing.T) {
@@ -1388,7 +1388,7 @@ func TestWebhookPerPRSerialization(t *testing.T) {
 	})
 
 	t.Run("reopened-vs-delayed-closed", func(t *testing.T) {
-		reopen := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":22,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head2))
+		reopen := []byte(fmt.Sprintf(`{"action":"reopened","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":22,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head2))
 		closed := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":22,"state":"closed","base":{"sha":%q},"head":{"sha":%q}}}`, base, head2))
 		runSerializedPair(t, 22, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
 			"rc-reopen", reopen, "rc-closed", closed,
@@ -1406,7 +1406,7 @@ func TestWebhookPerPRSerialization(t *testing.T) {
 	})
 
 	t.Run("ready-vs-delayed-converted-to-draft", func(t *testing.T) {
-		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":23,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, base, head2))
+		ready := []byte(fmt.Sprintf(`{"action":"ready_for_review","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":23,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, base, head2))
 		toDraft := []byte(fmt.Sprintf(`{"action":"converted_to_draft","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"pull_request":{"number":23,"state":"open","draft":true,"base":{"sha":%q},"head":{"sha":%q}}}`, base, head2))
 		runSerializedPair(t, 23, LivePRState{State: "open", Draft: false, BaseSHA: base, HeadSHA: head2},
 			"rd-ready", ready, "rd-draft", toDraft,
@@ -1494,7 +1494,7 @@ func TestWebhookMergeConflictHandling(t *testing.T) {
 	secret := []byte("example-hmac-conflict")
 	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	mkLabeled := func(num int, extra string) []byte {
-		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":%d,"state":"open","draft":false%s,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, num, extra, base, head))
+		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":%d,"state":"open","draft":false%s,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, num, extra, base, head))
 	}
 
 	for _, tc := range []struct {
@@ -1596,7 +1596,7 @@ func TestWebhookMergeConflictHandling(t *testing.T) {
 			defer func() { _ = ws.Shutdown(context.Background()) }()
 
 			mk := func(action, extra string) []byte {
-				return []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"review-guard"},"pull_request":{"number":%d,"state":"open","draft":false%s,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, action, tc.num, extra, base, head))
+				return []byte(fmt.Sprintf(`{"action":%q,"repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":"vethead"},"pull_request":{"number":%d,"state":"open","draft":false%s,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, action, tc.num, extra, base, head))
 			}
 			b1 := mk(tc.firstAction, "")
 			if rr := postWebhook(t, ws.Handler(), "pull_request", "lc-1", signWebhook(secret, b1), b1); rr.Code != http.StatusOK {
@@ -1658,13 +1658,13 @@ func TestWebhookSkipLabels(t *testing.T) {
 		return c
 	}
 	mkLabeled := func(num int, label string) []byte {
-		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":%q},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, label, num, base, head))
+		return []byte(fmt.Sprintf(`{"action":"labeled","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"label":{"name":%q},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, label, num, base, head))
 	}
 	mkSync := func(num int) []byte {
-		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"contributor"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"review-guard"}]}}`, num, base, head))
+		return []byte(fmt.Sprintf(`{"action":"synchronize","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"contributor"},"pull_request":{"number":%d,"state":"open","draft":false,"base":{"sha":%q},"head":{"sha":%q},"labels":[{"name":"vethead"}]}}`, num, base, head))
 	}
 	mkCmd := func(num int) []byte {
-		return []byte(fmt.Sprintf(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":%d,"state":"open","pull_request":{}},"comment":{"body":"/review-guard"}}`, num))
+		return []byte(fmt.Sprintf(`{"action":"created","repository":{"full_name":"example-org/example-repo"},"sender":{"login":"maintainer"},"issue":{"number":%d,"state":"open","pull_request":{}},"comment":{"body":"/vethead"}}`, num))
 	}
 
 	t.Run("requires_fetch_pr_state", func(t *testing.T) {
@@ -1690,7 +1690,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
 				return &LivePRState{
 					State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head,
-					Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
+					Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
 				}, nil
 			},
 			ReviewPR: func(context.Context, WebhookRequest) (*contract.ReviewResult, error) {
@@ -1711,7 +1711,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 			id, event string
 			body      []byte
 		}{
-			{"sl-lbl", "pull_request", mkLabeled(1, "review-guard")},
+			{"sl-lbl", "pull_request", mkLabeled(1, "vethead")},
 			{"sl-sync", "pull_request", mkSync(1)},
 			{"sl-cmd", "issue_comment", mkCmd(1)},
 		}
@@ -1740,7 +1740,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 			Secret:   secret,
 			Logger:   slog.New(slog.NewJSONHandler(&logs, nil)),
 			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
-				st := &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}}
+				st := &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead"}}
 				if hold.Load() {
 					st.Labels = append(st.Labels, "pr-guard:hold")
 					st.LabelActors = map[string]string{"pr-guard:hold": "maintainer"}
@@ -1757,7 +1757,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewWebhookServer: %v", err)
 		}
-		bStart := mkLabeled(2, "review-guard")
+		bStart := mkLabeled(2, "vethead")
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-run", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
 			t.Fatalf("start = %d %s, want 202", rr.Code, rr.Body.String())
 		}
@@ -1800,7 +1800,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 					FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
 						return &LivePRState{
 							State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head,
-							Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor},
+							Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor},
 						}, nil
 					},
 					ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
@@ -1817,9 +1817,9 @@ func TestWebhookSkipLabels(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewWebhookServer: %v", err)
 				}
-				bStart := mkLabeled(3, "review-guard")
+				bStart := mkLabeled(3, "vethead")
 				if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-allow", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
-					t.Fatalf("review-guard with unverified hold = %d %s, want 202", rr.Code, rr.Body.String())
+					t.Fatalf("vethead with unverified hold = %d %s, want 202", rr.Code, rr.Body.String())
 				}
 				<-started
 				bHold := mkLabeled(3, "pr-guard:hold")
@@ -1846,7 +1846,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 			Triggers: mkCfg(),
 			Secret:   secret,
 			FetchPRState: func(context.Context, string, int) (*LivePRState, error) {
-				return &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}}, nil
+				return &LivePRState{State: "open", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead"}}, nil
 			},
 			ReviewPR: func(ctx context.Context, _ WebhookRequest) (*contract.ReviewResult, error) {
 				started <- struct{}{}
@@ -1862,7 +1862,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewWebhookServer: %v", err)
 		}
-		bStart := mkLabeled(4, "review-guard")
+		bStart := mkLabeled(4, "vethead")
 		if rr := postWebhook(t, ws.Handler(), "pull_request", "sl-live", signWebhook(secret, bStart), bStart); rr.Code != http.StatusAccepted {
 			t.Fatalf("start = %d %s, want 202", rr.Code, rr.Body.String())
 		}
@@ -1897,7 +1897,7 @@ func TestWebhookSkipLabels(t *testing.T) {
 		}
 		defer func() { _ = ws.Shutdown(context.Background()) }()
 
-		b := mkLabeled(5, "review-guard")
+		b := mkLabeled(5, "vethead")
 		rr := postWebhook(t, ws.Handler(), "pull_request", "sl-err", signWebhook(secret, b), b)
 		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"status":"unavailable"`) {
 			t.Fatalf("fetch error = %d %s, want 503 unavailable", rr.Code, rr.Body.String())

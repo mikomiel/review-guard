@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 const maxNDJSONLineBytes int64 = 4 << 20

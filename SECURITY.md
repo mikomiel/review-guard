@@ -1,15 +1,15 @@
 # Security
 
 Only the latest release and the `main` branch receive security fixes. Report
-vulnerabilities in `review-guard` or its repository automation through
-[private vulnerability reporting](https://github.com/mikomiel/review-guard/security/advisories/new).
+vulnerabilities in `vethead` or its repository automation through
+[private vulnerability reporting](https://github.com/mikomiel/vethead/security/advisories/new).
 Do not open a public issue or pull request for security reports. Include the
 version or commit SHA, impact, and a minimal reproduction using synthetic data.
 Never send live credentials, private host names, or unsanitized logs.
 
 ## Trust boundaries
 
-- **Evidence-only / no merge authority:** `review-guard` produces structured
+- **Evidence-only / no merge authority:** `vethead` produces structured
   review evidence and does not merge pull requests, alter branch protection, or
   edit existing reviews.
 - **Non-self-approval:** the reviewer identity is verified against the pull

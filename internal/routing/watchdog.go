@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
 )
 
 const defaultCancelGrace = 2 * time.Second

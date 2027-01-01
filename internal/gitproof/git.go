@@ -435,7 +435,7 @@ func FetchBloblessBare(ctx context.Context, opts FetchOptions) (cloneDir string,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dir, err := os.MkdirTemp("", "review-guard-gitproof-*")
+	dir, err := os.MkdirTemp("", "vethead-gitproof-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp bare repo directory: %w", err)
 	}

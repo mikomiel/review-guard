@@ -1,4 +1,4 @@
-[mcp_servers.review-guard]
-command = "review-guard"
-args = ["mcp", "--config", "/path/to/review-guard.toml"]
+[mcp_servers.vethead]
+command = "vethead"
+args = ["mcp", "--config", "/path/to/vethead.toml"]
 env_vars = ["GITHUB_APP_PRIVATE_KEY", "OPENAI_API_KEY"]

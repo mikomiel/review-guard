@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/receipt"
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
-	"github.com/mikomiel/review-guard/internal/routing"
-	"github.com/mikomiel/review-guard/internal/stoprule"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/receipt"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/routing"
+	"github.com/mikomiel/vethead/internal/stoprule"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 // streakTries bounds how often a streak commit is decided again after another

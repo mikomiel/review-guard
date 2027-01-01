@@ -23,13 +23,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/engine"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/reviewer"
-	"github.com/mikomiel/review-guard/internal/snapshot"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/engine"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/snapshot"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 func assertRefusal(t *testing.T, err error, want contract.RefusalCode) {

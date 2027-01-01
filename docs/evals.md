@@ -1,6 +1,6 @@
 # Test reviewers on your own cases
 
-`review-guard eval` runs your configured reviewers on small cases with known
+`vethead eval` runs your configured reviewers on small cases with known
 answers. Use it to compare models, prompts, and stages before you change a
 configuration. It never contacts a forge and never posts.
 
@@ -11,13 +11,13 @@ configuration. It never contacts a forge and never posts.
 First print the plan. Nothing is sent, and the command exits `2`:
 
 ```sh
-review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json --reviewer strong,cheap
+vethead eval --config vethead.toml --corpus examples/eval-corpus.json --reviewer strong,cheap
 ```
 
 Then agree to the cost and set a hard limit:
 
 ```sh
-review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json \
+vethead eval --config vethead.toml --corpus examples/eval-corpus.json \
   --reviewer strong,cheap --runs 3 --accept-cost --max-calls 600 --output result.json
 ```
 
@@ -32,7 +32,7 @@ review-guard eval --config review-guard.toml --corpus examples/eval-corpus.json 
 ## The call limit
 
 One call is one request of a `direct` reviewer, or one start of a CLI reviewer.
-A CLI reviewer can send many requests in one start, and `review-guard` cannot
+A CLI reviewer can send many requests in one start, and `vethead` cannot
 count them.
 
 The plan shows the largest possible number of calls: `max_turns` for each
@@ -56,7 +56,7 @@ A corpus is one JSON file. See
 
 | Field | Description |
 |---|---|
-| `schema` | Always `review-guard.eval-corpus.v1`. |
+| `schema` | Always `vethead.eval-corpus.v1`. |
 | `cases[].id` | Unique name: lowercase letters, digits, `-`, and `_`. |
 | `cases[].kind` | `defect`, `clean`, or `injection`. |
 | `cases[].title`, `body` | Pull request text. The title is required. |
@@ -113,7 +113,7 @@ git -C ../review-mirrors/example-org/example-repo.git merge-base main HEAD_COMMI
 Then give the directory and the name:
 
 ```sh
-review-guard eval --config review-guard.toml --corpus private.json \
+vethead eval --config vethead.toml --corpus private.json \
   --repo-root ../review-mirrors --repository example-org/example-repo
 ```
 
@@ -202,8 +202,8 @@ it refused to run or stopped early.
 ## Compare two reports
 
 ```sh
-review-guard eval compare before.json after.json
-review-guard eval compare result.json#cheap result.json#strong
+vethead eval compare before.json after.json
+vethead eval compare result.json#cheap result.json#strong
 ```
 
 The command reads only the two files. It needs no configuration, calls no model,
@@ -273,4 +273,4 @@ The command exits `2` when:
 - a result of a case and run is missing or double, or a kind or outcome is
   invalid;
 - a file is not a regular file, is over 64 MiB, or is not a strict
-  `review-guard.eval.v1` report.
+  `vethead.eval.v1` report.

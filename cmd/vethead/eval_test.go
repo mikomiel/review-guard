@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/eval"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/eval"
 )
 
 // TestEvalGitFlags prints the plan of a git case from a relative --repo-root.
@@ -41,11 +41,11 @@ func TestEvalGitFlags(t *testing.T) {
 	git(commit+"1\n\n"+commit+"2\n\n", "--git-dir="+bare, "fast-import", "--quiet")
 	ids := strings.Fields(git("", "--git-dir="+bare, "rev-list", "--reverse", "refs/heads/main"))
 
-	t.Setenv("REVIEW_GUARD_EVAL_KEY", "test-key")
+	t.Setenv("VETHEAD_EVAL_KEY", "test-key")
 	for name, text := range map[string]string{
-		"config.toml": "[reviewers.a]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m\"\napi_key_env = \"REVIEW_GUARD_EVAL_KEY\"\n[routing]\ndefault_reviewer = \"a\"\n",
-		"git.json":    fmt.Sprintf(`{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","git":{"base":%q,"head":%q}}]}`, ids[0], ids[1]),
-		"inline.json": `{"schema":"review-guard.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","base":{},"head":{"x.go":"1"}}]}`,
+		"config.toml": "[reviewers.a]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m\"\napi_key_env = \"VETHEAD_EVAL_KEY\"\n[routing]\ndefault_reviewer = \"a\"\n",
+		"git.json":    fmt.Sprintf(`{"schema":"vethead.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","git":{"base":%q,"head":%q}}]}`, ids[0], ids[1]),
+		"inline.json": `{"schema":"vethead.eval-corpus.v1","cases":[{"id":"a","kind":"clean","title":"t","body":"","base":{},"head":{"x.go":"1"}}]}`,
 	} {
 		if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
@@ -115,12 +115,12 @@ func TestEvalLoopback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("REVIEW_GUARD_EVAL_KEY", "test-key")
+	t.Setenv("VETHEAD_EVAL_KEY", "test-key")
 	dir := t.TempDir()
 	cfgPath, outPath := filepath.Join(dir, "config.toml"), filepath.Join(dir, "out.json")
 	var cfg strings.Builder
 	for _, name := range []string{"careful", "naive"} {
-		fmt.Fprintf(&cfg, "[reviewers.%s]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = %q\nmodel = %q\napi_key_env = \"REVIEW_GUARD_EVAL_KEY\"\nmax_turns = 4\n", name, srv.URL, name)
+		fmt.Fprintf(&cfg, "[reviewers.%s]\nkind = \"direct\"\napi_family = \"openai\"\nbase_url = %q\nmodel = %q\napi_key_env = \"VETHEAD_EVAL_KEY\"\nmax_turns = 4\n", name, srv.URL, name)
 	}
 	cfg.WriteString("[policy]\nprotected_paths = [\"admin.go\"]\n[routing]\ndefault_reviewer = \"careful\"\ntier_protected_stage1 = \"naive\"\n")
 	if err := os.WriteFile(cfgPath, []byte(cfg.String()), 0o600); err != nil {

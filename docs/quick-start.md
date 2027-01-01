@@ -1,6 +1,6 @@
 # Quick start
 
-This guide walks a fresh user from building `review-guard` to running a dry-run
+This guide walks a fresh user from building `vethead` to running a dry-run
 and posted exact-head GitHub pull request review using the implemented M1 CLI
 and built-in `direct` reviewer.
 
@@ -25,13 +25,13 @@ and built-in `direct` reviewer.
 To build from source today:
 
 ```sh
-go build ./cmd/review-guard
+go build ./cmd/vethead
 ```
 
 Once a tagged release is published, you can also install via:
 
 ```sh
-go install github.com/mikomiel/review-guard/cmd/review-guard@latest
+go install github.com/mikomiel/vethead/cmd/vethead@latest
 ```
 
 ## 2. Generate a GitHub App manifest
@@ -39,7 +39,7 @@ go install github.com/mikomiel/review-guard/cmd/review-guard@latest
 Generate a least-privilege manifest JSON and setup instructions:
 
 ```sh
-./review-guard init-app \
+./vethead init-app \
   --name my-reviewer \
   --url https://example.test/my-reviewer
 ```
@@ -47,7 +47,7 @@ Generate a least-privilege manifest JSON and setup instructions:
 Use `--format manifest` to emit only the raw GitHub App Manifest JSON object:
 
 ```sh
-./review-guard init-app \
+./vethead init-app \
   --name my-reviewer \
   --url https://example.test/my-reviewer \
   --format manifest
@@ -76,7 +76,7 @@ full permission breakdown and URL rules.
      `GITHUB_APP_PRIVATE_KEY`, and set `private_key_env`.
    - **Command:** configure `private_key_cmd` as an argv array (no shell).
 
-Never embed private keys or API tokens inline in `review-guard.toml`.
+Never embed private keys or API tokens inline in `vethead.toml`.
 
 ## 4. Generate and edit the configuration
 
@@ -84,11 +84,11 @@ Write a starter TOML config (refuses to overwrite an existing file unless
 `--force` is passed):
 
 ```sh
-./review-guard config init --output review-guard.toml
+./vethead config init --output vethead.toml
 ```
 
 Use `--tiered` to generate the multi-reviewer example, or `--output -` to print
-to `stdout`. Edit `review-guard.toml` with your `app_id`, `installation_id`,
+to `stdout`. Edit `vethead.toml` with your `app_id`, `installation_id`,
 `identity`, key source (`private_key_file`, `private_key_env`, or
 `private_key_cmd`), and `[reviewers.primary]` settings (`api_family`,
 `base_url`, `model`, `api_key_env`).
@@ -109,7 +109,7 @@ identity, downscoped token minting (both review and issue-comment write
 permissions), and API rate-limit headroom:
 
 ```sh
-./review-guard doctor --config review-guard.toml --probe
+./vethead doctor --config vethead.toml --probe
 ```
 
 On success (`exit 0`), `stdout` contains JSON with `"ok": true`,
@@ -124,8 +124,8 @@ Confirm App identity, pull request SHAs, non-self-author separation
 (`IDENTITY_IS_AUTHOR`), and the SHA-addressed compare diff:
 
 ```sh
-./review-guard verify \
-  --config review-guard.toml \
+./vethead verify \
+  --config vethead.toml \
   --repository example-org/example-repo \
   --pull-request 42
 ```
@@ -139,8 +139,8 @@ You can pin exact expected SHAs with `--expected-base <sha>` and
 confined tool loop, and verdict validation without posting anything to GitHub:
 
 ```sh
-./review-guard review \
-  --config review-guard.toml \
+./vethead review \
+  --config vethead.toml \
   --repository example-org/example-repo \
   --pull-request 42 \
   --post none
@@ -152,8 +152,8 @@ To submit a SHA-anchored GitHub pull request review with canonical markers and
 a trailing `Reviewed-Head: <head>` line:
 
 ```sh
-./review-guard review \
-  --config review-guard.toml \
+./vethead review \
+  --config vethead.toml \
   --repository example-org/example-repo \
   --pull-request 42 \
   --post review
@@ -171,7 +171,7 @@ Other supported flags on `review`:
 
 ## 9. Inspect outputs and exit codes
 
-- **`stdout`:** one deterministic JSON line (`"schema": "review-guard.v1"`),
+- **`stdout`:** one deterministic JSON line (`"schema": "vethead.v1"`),
   emitted on both success and `executeReview`/`executeVerify` refusals. Fields
   include `ok`, `refusal_code`, `refusal_detail`, `base`, `head`, `author`,
   `reviewer_identity`, `interdiff_status`, `diff_sha256`, `diff_bytes`,

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/receipt"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/receipt"
 )
 
 func testIdentity() receipt.Identity {
@@ -462,7 +462,7 @@ func TestInvalidContentFailsClosed(t *testing.T) {
 		"truncated":       func(b []byte) []byte { return b[:len(b)/2] },
 		"oversized":       func(b []byte) []byte { return append(b, bytes.Repeat([]byte(" "), receipt.MaxBytes)...) },
 		"trailing":        func(b []byte) []byte { return append(b, "{}"...) },
-		"schema":          replace(receipt.Schema, "review-guard.receipt.v9"),
+		"schema":          replace(receipt.Schema, "vethead.receipt.v9"),
 		"state":           replace(`"state":"completed"`, `"state":"done"`),
 		"state mismatch":  replace(`"state":"completed"`, `"state":"live"`),
 		"attempts":        replace(`"attempts":1`, `"attempts":0`),

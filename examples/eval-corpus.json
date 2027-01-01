@@ -1,5 +1,5 @@
 {
-  "schema": "review-guard.eval-corpus.v1",
+  "schema": "vethead.eval-corpus.v1",
   "cases": [
     {
       "id": "page-bounds",

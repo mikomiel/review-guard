@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge/github"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/routing"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/routing"
 )
 
 const (

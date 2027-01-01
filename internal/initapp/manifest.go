@@ -1,5 +1,5 @@
 // Package initapp builds least-privilege GitHub App Manifest payloads and
-// operator setup instructions for review-guard.
+// operator setup instructions for vethead.
 package initapp
 
 import (
@@ -10,12 +10,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const (
-	defaultAppName = "review-guard"
-	defaultAppURL  = "https://example.test/review-guard"
+	defaultAppName = "vethead"
+	defaultAppURL  = "https://example.test/vethead"
 	maxAppNameLen  = 34
 )
 
@@ -129,9 +129,9 @@ func Instructions(m Manifest) string {
 		b.WriteString("3. Webhooks are disabled (no events subscribed). Re-run with a webhook URL if you need event delivery.\n")
 	}
 	b.WriteString("4. Generate a private key and store it outside the repository in a 0600 file (or reference it via environment variable or command); never embed keys inline in config.\n")
-	b.WriteString("5. Install the App only on target repositories, then record app_id, installation_id, and the <app-slug>[bot] identity in review-guard.toml.\n")
+	b.WriteString("5. Install the App only on target repositories, then record app_id, installation_id, and the <app-slug>[bot] identity in vethead.toml.\n")
 	b.WriteString("6. Ensure the App identity differs from pull request authors (self-approval is refused with IDENTITY_IS_AUTHOR).\n")
-	b.WriteString("7. Verify setup with: review-guard verify --config review-guard.toml --repository example-org/example-repo --pull-request 1\n")
+	b.WriteString("7. Verify setup with: vethead verify --config vethead.toml --repository example-org/example-repo --pull-request 1\n")
 	return b.String()
 }
 

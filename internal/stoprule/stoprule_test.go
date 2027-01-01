@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/receipt"
-	"github.com/mikomiel/review-guard/internal/stoprule"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/receipt"
+	"github.com/mikomiel/vethead/internal/stoprule"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 var enabled = stoprule.Config{Enabled: true}

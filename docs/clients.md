@@ -1,9 +1,9 @@
 # MCP Client Setup
 
-`review-guard` exposes a stdio Model Context Protocol (MCP) server via:
+`vethead` exposes a stdio Model Context Protocol (MCP) server via:
 
 ```sh
-review-guard mcp --config /path/to/review-guard.toml
+vethead mcp --config /path/to/vethead.toml
 ```
 
 Diagnostic `slog` telemetry is written strictly to `stderr`; `stdout` carries
@@ -17,24 +17,24 @@ Choose one installation method:
 1. **PyPI wheel (once tagged):**
 
    ```sh
-   uv tool install review-guard
+   uv tool install vethead
    ```
 
 2. **GitHub Release archive (once tagged):** download the archive for your OS
    and architecture, verify `SHA256SUMS` and `gh attestation verify`, and
-   extract `review-guard` onto `PATH`. See [Releases](releases.md).
+   extract `vethead` onto `PATH`. See [Releases](releases.md).
 
 3. **Go install / source build:**
 
    ```sh
-   go install github.com/mikomiel/review-guard/cmd/review-guard@latest
+   go install github.com/mikomiel/vethead/cmd/vethead@latest
    # or from a checkout:
-   go build ./cmd/review-guard
+   go build ./cmd/vethead
    ```
 
 ## Prerequisites
 
-- A validated `review-guard.toml` configured with a least-privilege GitHub App
+- A validated `vethead.toml` configured with a least-privilege GitHub App
   (for example `my-reviewer[bot]`) and at least one configured reviewer.
 - Private keys and API keys supplied only via `0600` files, environment
   variables, or `private_key_cmd`—never embedded in client JSON/TOML files.
@@ -43,7 +43,7 @@ Choose one installation method:
 ## Client configurations
 
 Ready-to-copy synthetic templates live under [`examples/mcp/`](../examples/mcp/).
-Replace `/path/to/review-guard.toml` and environment variable names with your
+Replace `/path/to/vethead.toml` and environment variable names with your
 own deployment settings.
 
 ### Claude Code
@@ -52,7 +52,7 @@ Copy [`examples/mcp/claude-code.json`](../examples/mcp/claude-code.json) into
 `.mcp.json`, or run:
 
 ```sh
-claude mcp add review-guard -- review-guard mcp --config /path/to/review-guard.toml
+claude mcp add vethead -- vethead mcp --config /path/to/vethead.toml
 ```
 
 ### Claude Desktop
@@ -93,11 +93,11 @@ Merge [`examples/mcp/opencode.json`](../examples/mcp/opencode.json) into
 
 ## Agent skill, prompts, and outcome metadata
 
-The MCP server embeds [`skills/review-guard/SKILL.md`](../skills/review-guard/SKILL.md)
-as the read-only resource `skill://review-guard/SKILL.md` (`text/markdown`) and
+The MCP server embeds [`skills/vethead/SKILL.md`](../skills/vethead/SKILL.md)
+as the read-only resource `skill://vethead/SKILL.md` (`text/markdown`) and
 exposes the prompts `review_pull_request` and `check_review_status`.
 
-Every tool response includes `_meta["io.github.mikomiel/review-guard-outcome"]`
+Every tool response includes `_meta["io.github.mikomiel/vethead-outcome"]`
 with one of the closed outcome values: `ok`, `invalid_request`, `refused`,
 `canceled`, or `uncertain`. On `PUBLICATION_UNCERTAIN` (or an unexpected panic)
 after a write request, call `review_status` before retrying `review_pr`.

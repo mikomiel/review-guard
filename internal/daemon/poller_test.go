@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge/github"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 type fakeSource struct {
@@ -59,7 +59,7 @@ func intPtr(v int) *int { return &v }
 func baseTriggers() config.TriggersConfig {
 	return config.TriggersConfig{
 		Repositories:        []string{"example-org/example-repo"},
-		Label:               "review-guard",
+		Label:               "vethead",
 		AllowedRequesters:   []string{"maintainer"},
 		MaxReviewsPerPass:   intPtr(2),
 		MaxRetriesPerHead:   intPtr(2),
@@ -217,7 +217,7 @@ func TestPollerAutoRefreshZeroLLMAndNewAuthorCommitSkip(t *testing.T) {
 				State:          "OPEN",
 				HeadSHA:        cleanHead,
 				OwnReviewState: "APPROVED",
-				OwnReviewBody:  "<!-- review-guard:" + oldHead + " -->",
+				OwnReviewBody:  "<!-- vethead:" + oldHead + " -->",
 			},
 			{
 				Repository:     "example-org/example-repo",
@@ -225,7 +225,7 @@ func TestPollerAutoRefreshZeroLLMAndNewAuthorCommitSkip(t *testing.T) {
 				State:          "OPEN",
 				HeadSHA:        newCommitHead,
 				OwnReviewState: "APPROVED",
-				OwnReviewBody:  "<!-- review-guard:" + oldHead + " -->",
+				OwnReviewBody:  "<!-- vethead:" + oldHead + " -->",
 			},
 		},
 	}
@@ -291,7 +291,7 @@ func TestPollerDryRunZeroMutations(t *testing.T) {
 				State:          "OPEN",
 				HeadSHA:        strings.Repeat("2", 40),
 				OwnReviewState: "APPROVED",
-				OwnReviewBody:  "<!-- review-guard:" + strings.Repeat("3", 40) + " -->",
+				OwnReviewBody:  "<!-- vethead:" + strings.Repeat("3", 40) + " -->",
 			},
 		},
 	}
@@ -411,7 +411,7 @@ func TestPollerMergeConflictsAndBaseChange(t *testing.T) {
 	if rep.Decisions[5].RefusalCode != contract.RefusalMergeConflict || len(reviewed) != 2 || reviewed[0] != 5 || reviewed[1] != 6 {
 		t.Fatalf("unexpected reviewed=%v d5=%+v", reviewed, rep.Decisions[5])
 	}
-	if len(src.removed) != 1 || src.removed[0] != "example-org/example-repo#review-guard" {
+	if len(src.removed) != 1 || src.removed[0] != "example-org/example-repo#vethead" {
 		t.Fatalf("removed = %v, want only PR#5 label removed", src.removed)
 	}
 	if len(p.retries) != 0 {
@@ -451,12 +451,12 @@ func TestPollerSkipLabels(t *testing.T) {
 	// (a) authorized non-author skips both review & auto-refresh;
 	// (b) author-applied, unauthorized, missing-actor, and empty-author skip labels do NOT suppress.
 	src := &fakeSource{prs: []github.PolledPullRequest{
-		{Repository: "example-org/example-repo", Number: 1, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 1, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
 		{Repository: "example-org/example-repo", Number: 2, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, OwnReviewState: "APPROVED"},
-		{Repository: "example-org/example-repo", Number: 3, State: "OPEN", Author: "maintainer", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
-		{Repository: "example-org/example-repo", Number: 4, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "outsider"}, HasTargetLabel: true, LabelActor: "maintainer"},
-		{Repository: "example-org/example-repo", Number: 5, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, HasTargetLabel: true, LabelActor: "maintainer"},
-		{Repository: "example-org/example-repo", Number: 6, State: "OPEN", Author: "", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 3, State: "OPEN", Author: "maintainer", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 4, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "outsider"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 5, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead", "pr-guard:hold"}, HasTargetLabel: true, LabelActor: "maintainer"},
+		{Repository: "example-org/example-repo", Number: 6, State: "OPEN", Author: "", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}, HasTargetLabel: true, LabelActor: "maintainer"},
 	}}
 	var reviewed []int
 	var refreshCalls int
@@ -489,8 +489,8 @@ func TestPollerSkipLabels(t *testing.T) {
 
 	// (c) mid-run authorized non-author skip label cancels active review (no label removal, no retry bump).
 	wSrc := &fakeWatchSource{
-		fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 7, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
-		watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}},
+		fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 7, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
+		watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"}},
 	}
 	pw, err := NewPoller(Options{
 		Triggers: mkCfg(), Source: wSrc, WatchInterval: 10 * time.Millisecond,
@@ -510,8 +510,8 @@ func TestPollerSkipLabels(t *testing.T) {
 	// (d) mid-run author-applied or unauthorized skip label does NOT cancel active review.
 	for _, actor := range []string{"contrib", "outsider"} {
 		noCancelSrc := &fakeWatchSource{
-			fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 8, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
-			watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor}},
+			fakeSource: &fakeSource{prs: []github.PolledPullRequest{{Repository: "example-org/example-repo", Number: 8, State: "OPEN", Author: "contrib", BaseSHA: base, HeadSHA: head, Labels: []string{"vethead"}, HasTargetLabel: true, LabelActor: "maintainer"}}},
+			watch:      &github.PullRequestWatchState{State: "OPEN", Author: "contrib", Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": actor}},
 		}
 		pn, err := NewPoller(Options{
 			Triggers: mkCfg(), Source: noCancelSrc, WatchInterval: 5 * time.Millisecond,
@@ -555,12 +555,12 @@ func TestPollerWatchSkipLabelRaceOnCompletion(t *testing.T) {
 		fakeSource: &fakeSource{prs: []github.PolledPullRequest{{
 			Repository: "example-org/example-repo", Number: 11, State: "OPEN",
 			Author: "contrib", BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40),
-			Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer",
+			Labels: []string{"vethead"}, HasTargetLabel: true, LabelActor: "maintainer",
 		}}},
 		entered: make(chan struct{}),
 		watch: &github.PullRequestWatchState{
 			State: "OPEN", Author: "contrib",
-			Labels: []string{"review-guard", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
+			Labels: []string{"vethead", "pr-guard:hold"}, LabelActors: map[string]string{"pr-guard:hold": "maintainer"},
 		},
 	}
 	p, err := NewPoller(Options{
@@ -608,7 +608,7 @@ func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 			pr: github.PolledPullRequest{
 				Repository: "example-org/example-repo", Number: 9, State: "OPEN",
 				Author: "contrib", BaseSHA: oldHead, HeadSHA: head,
-				Labels: []string{"review-guard"}, HasTargetLabel: true, LabelActor: "maintainer",
+				Labels: []string{"vethead"}, HasTargetLabel: true, LabelActor: "maintainer",
 			},
 			watchErr:      contract.NewRefusal(contract.RefusalHistoryUnreadable, "truncated timeline"),
 			wantCapAction: ActionRefused,
@@ -619,7 +619,7 @@ func TestPollerWatchStateUnavailableCancelsRun(t *testing.T) {
 			pr: github.PolledPullRequest{
 				Repository: "example-org/example-repo", Number: 10, State: "OPEN",
 				Author: "contrib", BaseSHA: oldHead, HeadSHA: head,
-				OwnReviewState: "APPROVED", OwnReviewBody: "<!-- review-guard:" + oldHead + " -->",
+				OwnReviewState: "APPROVED", OwnReviewBody: "<!-- vethead:" + oldHead + " -->",
 			},
 			watchErr:      errors.New("watch transport error"),
 			refresh:       true,

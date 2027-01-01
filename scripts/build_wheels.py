@@ -20,16 +20,16 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "review-guard"
-FILE_STEM = "review_guard"
-BINARY = "review-guard"
-MODULE = "github.com/mikomiel/review-guard"
-SOURCE = "https://github.com/mikomiel/review-guard"
+NAME = "vethead"
+FILE_STEM = "vethead"
+BINARY = "vethead"
+MODULE = "github.com/mikomiel/vethead"
+SOURCE = "https://github.com/mikomiel/vethead"
 ENTRY_POINTS = f"[console_scripts]\n{NAME} = {FILE_STEM}:main\n"
-# Bundle the Go executable inside the package directory (review_guard/bin/) so
-# the console_scripts entry point (`review-guard`) never collides with it in
+# Bundle the Go executable inside the package directory (vethead/bin/) so
+# the console_scripts entry point (`vethead`) never collides with it in
 # venv/bin/ or Scripts/.
-LAUNCHER = '''"""Launcher that delegates to the bundled review-guard executable."""
+LAUNCHER = '''"""Launcher that delegates to the bundled vethead executable."""
 
 from __future__ import annotations
 
@@ -40,17 +40,17 @@ from pathlib import Path
 
 
 def main() -> None:
-    exe = "review-guard.exe" if os.name == "nt" else "review-guard"
+    exe = "vethead.exe" if os.name == "nt" else "vethead"
     binary = Path(__file__).resolve().parent / "bin" / exe
     if not binary.is_file():
-        print(f"review-guard: {exe} executable not found", file=sys.stderr)
+        print(f"vethead: {exe} executable not found", file=sys.stderr)
         raise SystemExit(1)
     if os.name == "nt":
         raise SystemExit(subprocess.run([str(binary), *sys.argv[1:]], check=False).returncode)
     os.execv(str(binary), [str(binary), *sys.argv[1:]])
 '''
 SUMMARY = "Confined, exact-head code review CLI and stdio MCP server"
-# Licenses of review-guard (Apache-2.0), the Go stdlib (BSD-3-Clause), and linked modules.
+# Licenses of vethead (Apache-2.0), the Go stdlib (BSD-3-Clause), and linked modules.
 LICENSE_EXPRESSION = "Apache-2.0 AND BSD-3-Clause AND MIT"
 LICENSE_FILES = ("LICENSE*", "COPYING*", "NOTICE*", "PATENTS*")
 # The Linux program is static, so it also runs with musl. Go 1.27 needs macOS 13.

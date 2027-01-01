@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const minimalValidTOML = `
@@ -228,12 +228,12 @@ enabled = true
 max_rejections = 2
 
 [state]
-dir = "/var/lib/review-guard/state"
+dir = "/var/lib/vethead/state"
 `,
 		},
 		{
 			name: "stop_rule at the limit with a state dir",
-			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 999\n[state]\ndir = \"/var/lib/review-guard/state\"\n",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 999\n[state]\ndir = \"/var/lib/vethead/state\"\n",
 		},
 		{
 			name: "docs_forbidden allows distinct tier_docs reviewer",
@@ -351,7 +351,7 @@ enabled = false
 			toml: strings.Replace(
 				minimalValidTOML,
 				`private_key_env = "GITHUB_APP_PRIVATE_KEY"`,
-				"private_key_env = \"GITHUB_APP_PRIVATE_KEY\"\nprivate_key_file = '/var/lib/review-guard/key.pem'",
+				"private_key_env = \"GITHUB_APP_PRIVATE_KEY\"\nprivate_key_file = '/var/lib/vethead/key.pem'",
 				1,
 			),
 			want: contract.RefusalConfigInvalid,
@@ -534,7 +534,7 @@ binary = "./bin/reviewer"
 		},
 		{
 			name: "stop_rule max_rejections over the limit",
-			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 1000\n[state]\ndir = '/var/lib/review-guard/state'\n",
+			toml: minimalValidTOML + "\n[stop_rule]\nenabled = true\nmax_rejections = 1000\n[state]\ndir = '/var/lib/vethead/state'\n",
 			want: contract.RefusalConfigInvalid,
 		},
 		{
@@ -549,7 +549,7 @@ binary = "./bin/reviewer"
 		},
 		{
 			name: "triggers with both secret env and file",
-			toml: minimalValidTOML + "\n[triggers]\nwebhook_secret_env = \"HOOK_SECRET\"\nwebhook_secret_file = '/var/lib/review-guard/hook'\n",
+			toml: minimalValidTOML + "\n[triggers]\nwebhook_secret_env = \"HOOK_SECRET\"\nwebhook_secret_file = '/var/lib/vethead/hook'\n",
 			want: contract.RefusalConfigInvalid,
 		},
 		{
@@ -564,7 +564,7 @@ binary = "./bin/reviewer"
 		},
 		{
 			name: "triggers label surrounding whitespace",
-			toml: minimalValidTOML + "\n[triggers]\nlabel = \" review-guard \"\n",
+			toml: minimalValidTOML + "\n[triggers]\nlabel = \" vethead \"\n",
 			want: contract.RefusalConfigInvalid,
 		},
 		{
@@ -594,7 +594,7 @@ binary = "./bin/reviewer"
 		},
 		{
 			name: "forgejo both token sources",
-			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\ntoken_file = '/var/lib/review-guard/tok'\n",
+			toml: minimalValidTOML + "\n[forge.forgejo]\nbase_url = \"https://forge.example.test\"\nidentity = \"bot\"\ntoken_env = \"TOK\"\ntoken_file = '/var/lib/vethead/tok'\n",
 			want: contract.RefusalConfigInvalid,
 		},
 		{
@@ -811,12 +811,12 @@ func TestStarterAndExampleConfigs(t *testing.T) {
 		{
 			name:        "minimal",
 			tiered:      false,
-			examplePath: filepath.Join("..", "..", "examples", "review-guard.toml"),
+			examplePath: filepath.Join("..", "..", "examples", "vethead.toml"),
 		},
 		{
 			name:        "tiered",
 			tiered:      true,
-			examplePath: filepath.Join("..", "..", "examples", "review-guard-tiered.toml"),
+			examplePath: filepath.Join("..", "..", "examples", "vethead-tiered.toml"),
 		},
 	}
 
@@ -861,7 +861,7 @@ func TestTriggersConfigDefaultsAndValues(t *testing.T) {
 	fullTOML := minimalValidTOML + `
 [triggers]
 repositories = ["example-org/example-repo"]
-label = "review-guard"
+label = "vethead"
 allowed_requesters = ["maintainer", "release-bot[bot]"]
 allow_drafts = false
 max_reviews_per_pass = 3
@@ -874,7 +874,7 @@ poll_interval_seconds = 120
 	if err != nil {
 		t.Fatalf("Parse full triggers: %v", err)
 	}
-	if len(cfg.Triggers.Repositories) != 1 || cfg.Triggers.Label != "review-guard" || !cfg.Triggers.AutoRefreshApproved || !cfg.Triggers.RemoveLabelOnPost {
+	if len(cfg.Triggers.Repositories) != 1 || cfg.Triggers.Label != "vethead" || !cfg.Triggers.AutoRefreshApproved || !cfg.Triggers.RemoveLabelOnPost {
 		t.Fatalf("unexpected triggers: %+v", cfg.Triggers)
 	}
 	if *cfg.Triggers.MaxReviewsPerPass != 3 || *cfg.Triggers.MaxRetriesPerHead != 4 || *cfg.Triggers.PollIntervalSeconds != 120 {
@@ -1006,13 +1006,13 @@ listen_addr = "[::1]:9090"
 max_concurrent = 64
 webhook_max_body_bytes = 10485760
 dedup_max_entries = 100000
-command_prefix = "/review-guard"
+command_prefix = "/vethead"
 `
 	cfg, err = Parse([]byte(validTOML))
 	if err != nil {
 		t.Fatalf("Parse valid webhook triggers: %v", err)
 	}
-	if cfg.Triggers.ListenAddr != "[::1]:9090" || *cfg.Triggers.MaxConcurrent != 64 || *cfg.Triggers.WebhookMaxBodyBytes != 10<<20 || *cfg.Triggers.DedupMaxEntries != 100000 || cfg.Triggers.CommandPrefix != "/review-guard" {
+	if cfg.Triggers.ListenAddr != "[::1]:9090" || *cfg.Triggers.MaxConcurrent != 64 || *cfg.Triggers.WebhookMaxBodyBytes != 10<<20 || *cfg.Triggers.DedupMaxEntries != 100000 || cfg.Triggers.CommandPrefix != "/vethead" {
 		t.Fatalf("unexpected webhook triggers: %+v", cfg.Triggers)
 	}
 
@@ -1037,9 +1037,9 @@ command_prefix = "/review-guard"
 		{"body-too-large", "webhook_max_body_bytes = 10485761"},
 		{"dedup-too-small", "dedup_max_entries = 63"},
 		{"dedup-too-large", "dedup_max_entries = 100001"},
-		{"prefix-no-slash", `command_prefix = "review-guard"`},
+		{"prefix-no-slash", `command_prefix = "vethead"`},
 		{"prefix-len-1", `command_prefix = "/"`},
-		{"prefix-space", `command_prefix = "/review guard"`},
+		{"prefix-space", `command_prefix = "/vet head"`},
 		{"prefix-control", "command_prefix = \"/review\\u000a\""},
 	}
 	for _, tc := range invalid {
@@ -1221,7 +1221,7 @@ func TestPreReviewConfigValidation(t *testing.T) {
 
 func TestTriggersSkipLabelsValidation(t *testing.T) {
 	t.Parallel()
-	cfg, err := Parse([]byte(minimalValidTOML + "\n[triggers]\nlabel = \"review-guard\"\nskip_labels = [\"pr-guard:hold\", \"do-not-review\"]\n"))
+	cfg, err := Parse([]byte(minimalValidTOML + "\n[triggers]\nlabel = \"vethead\"\nskip_labels = [\"pr-guard:hold\", \"do-not-review\"]\n"))
 	if err != nil || len(cfg.Triggers.SkipLabels) != 2 {
 		t.Fatalf("valid skip_labels: cfg=%+v err=%v", cfg, err)
 	}
@@ -1236,7 +1236,7 @@ func TestTriggersSkipLabelsValidation(t *testing.T) {
 		{"control", "skip_labels = [\"hold\\u0007\"]"},
 		{"too-long", `skip_labels = ["` + strings.Repeat("a", 51) + `"]`},
 		{"duplicate", `skip_labels = ["hold", "hold"]`},
-		{"overlaps-target", "label = \"review-guard\"\nskip_labels = [\"review-guard\"]"},
+		{"overlaps-target", "label = \"vethead\"\nskip_labels = [\"vethead\"]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

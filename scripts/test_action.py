@@ -50,8 +50,8 @@ class ActionAndWorkflowTest(unittest.TestCase):
 
         self.assertIn("SHA256SUMS", joined_run)
         self.assertIn("gh attestation verify", joined_run)
-        self.assertIn("--repo mikomiel/review-guard", joined_run)
-        self.assertIn('--source-ref "refs/tags/v${RG_VERSION}"', joined_run)
+        self.assertIn("--repo mikomiel/vethead", joined_run)
+        self.assertIn('--source-ref "refs/tags/v${VH_VERSION}"', joined_run)
         self.assertIn("trap cleanup_stage EXIT", joined_run)
         self.assertIn("--proto '=https' --tlsv1.2", joined_run)
         self.assertNotIn('cat "$out_file"', joined_run)
@@ -240,17 +240,17 @@ class ActionAndWorkflowTest(unittest.TestCase):
         ) -> tuple[int, dict[str, str], str, str]:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                cfg = root / "review-guard.toml"
+                cfg = root / "vethead.toml"
                 cfg.write_text("", encoding="utf-8")
-                fake_bin = root / "review-guard"
+                fake_bin = root / "vethead"
                 fake_bin.write_text(
                     "#!/usr/bin/env python3\n"
                     "import os, sys\n"
-                    "sys.stdout.write(os.environ['FAKE_RG_OUT'])\n"
-                    "err = os.environ.get('FAKE_RG_ERR', '')\n"
+                    "sys.stdout.write(os.environ['FAKE_VH_OUT'])\n"
+                    "err = os.environ.get('FAKE_VH_ERR', '')\n"
                     "if err:\n"
                     "    sys.stderr.write(err)\n"
-                    "raise SystemExit(int(os.environ['FAKE_RG_RC']))\n",
+                    "raise SystemExit(int(os.environ['FAKE_VH_RC']))\n",
                     encoding="utf-8",
                 )
                 fake_bin.chmod(0o755)
@@ -259,24 +259,24 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "RUNNER_TEMP": str(root),
                     "GITHUB_OUTPUT": str(out_file),
-                    "FAKE_RG_OUT": payload,
-                    "FAKE_RG_ERR": fake_stderr,
-                    "FAKE_RG_RC": str(fake_rc),
-                    "RG_BIN": str(fake_bin),
-                    "RG_CONFIG": str(cfg),
-                    "RG_REPOSITORY": "example-org/example-repo",
-                    "RG_PULL_REQUEST": "42",
-                    "RG_POST": "review",
-                    "RG_REVIEWER": "",
-                    "RG_EXPECTED_BASE": "",
-                    "RG_EXPECTED_HEAD": "a" * 40,
-                    "RG_SINCE_HEAD": "",
-                    "RG_FOCUS": "",
-                    "RG_NO_CLEAN_REFRESH": "false",
-                    "RG_ALLOW_EXISTING_REVIEW": allow_existing,
-                    "RG_APP_KEY": "",
-                    "RG_API_KEY": "",
-                    "RG_API_KEY_ENV": "",
+                    "FAKE_VH_OUT": payload,
+                    "FAKE_VH_ERR": fake_stderr,
+                    "FAKE_VH_RC": str(fake_rc),
+                    "VH_BIN": str(fake_bin),
+                    "VH_CONFIG": str(cfg),
+                    "VH_REPOSITORY": "example-org/example-repo",
+                    "VH_PULL_REQUEST": "42",
+                    "VH_POST": "review",
+                    "VH_REVIEWER": "",
+                    "VH_EXPECTED_BASE": "",
+                    "VH_EXPECTED_HEAD": "a" * 40,
+                    "VH_SINCE_HEAD": "",
+                    "VH_FOCUS": "",
+                    "VH_NO_CLEAN_REFRESH": "false",
+                    "VH_ALLOW_EXISTING_REVIEW": allow_existing,
+                    "VH_APP_KEY": "",
+                    "VH_API_KEY": "",
+                    "VH_API_KEY_ENV": "",
                 }
                 res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
                 kv: dict[str, str] = {}
@@ -285,11 +285,11 @@ class ActionAndWorkflowTest(unittest.TestCase):
                     kv[k] = v
                 return res.returncode, kv, res.stdout, res.stderr
 
-        review_exists_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "REVIEW_EXISTS"})
-        head_moved_json = json.dumps({"schema": "review-guard.v1", "ok": False, "refusal_code": "HEAD_MOVED"})
+        review_exists_json = json.dumps({"schema": "vethead.v1", "ok": False, "refusal_code": "REVIEW_EXISTS"})
+        head_moved_json = json.dumps({"schema": "vethead.v1", "ok": False, "refusal_code": "HEAD_MOVED"})
         forge_err_json = json.dumps(
             {
-                "schema": "review-guard.v1",
+                "schema": "vethead.v1",
                 "ok": False,
                 "refusal_code": "FORGE_ERROR",
                 "refusal_detail": 'clean refresh review returned event "COMMENTED", want APPROVED',
@@ -321,7 +321,7 @@ class ActionAndWorkflowTest(unittest.TestCase):
         # Command-like filenames in review JSON stay in output, never raw in logs.
         injected_json = json.dumps(
             {
-                "schema": "review-guard.v1",
+                "schema": "vethead.v1",
                 "ok": True,
                 "changed_paths": ["##[add-path]example", "::error::forged"],
                 "verdict": {"verdict": "APPROVE"},
@@ -336,20 +336,20 @@ class ActionAndWorkflowTest(unittest.TestCase):
         self.assertNotIn("::error::forged", stdout)
         self.assertNotIn("##[add-path]example", stderr)
         self.assertNotIn("::error::forged", stderr)
-        self.assertEqual(stdout.strip(), "review-guard: ok=true exit_code=0 verdict=APPROVE")
+        self.assertEqual(stdout.strip(), "vethead: ok=true exit_code=0 verdict=APPROVE")
 
         # Command-like text on binary stderr is wrapped in stop-commands on stdout.
         rc, _, stdout, stderr = run_action(
             "false",
             2,
             review_exists_json,
-            fake_stderr="review-guard: tarball entry ##[add-path]example refused\n",
+            fake_stderr="vethead: tarball entry ##[add-path]example refused\n",
         )
         self.assertEqual(rc, 2)
         self.assertEqual(stderr, "")
         self.assertRegex(
             stdout,
-            r"::stop-commands::([0-9a-f]{32})\nreview-guard: tarball entry ##\[add-path\]example refused\n::\1::",
+            r"::stop-commands::([0-9a-f]{32})\nvethead: tarball entry ##\[add-path\]example refused\n::\1::",
         )
 
     @unittest.skipIf(os.name == "nt", "runs bash validation script")
@@ -360,21 +360,21 @@ class ActionAndWorkflowTest(unittest.TestCase):
 
         base_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "RG_VERSION": "0.1.0",
-            "RG_CONFIG": ".github/review-guard.toml",
-            "RG_REPOSITORY": "example-org/example-repo",
-            "RG_PULL_REQUEST": "42",
-            "RG_POST": "none",
-            "RG_REVIEWER": "primary",
-            "RG_EXPECTED_BASE": "a" * 40,
-            "RG_EXPECTED_HEAD": "b" * 40,
-            "RG_SINCE_HEAD": "",
-            "RG_FOCUS": "check boundaries",
-            "RG_NO_CLEAN_REFRESH": "false",
-            "RG_ALLOW_EXISTING_REVIEW": "false",
-            "RG_API_KEY_ENV": "OPENAI_API_KEY",
-            "RG_RUNNER_OS": "Linux",
-            "RG_RUNNER_ARCH": "X64",
+            "VH_VERSION": "0.1.0",
+            "VH_CONFIG": ".github/vethead.toml",
+            "VH_REPOSITORY": "example-org/example-repo",
+            "VH_PULL_REQUEST": "42",
+            "VH_POST": "none",
+            "VH_REVIEWER": "primary",
+            "VH_EXPECTED_BASE": "a" * 40,
+            "VH_EXPECTED_HEAD": "b" * 40,
+            "VH_SINCE_HEAD": "",
+            "VH_FOCUS": "check boundaries",
+            "VH_NO_CLEAN_REFRESH": "false",
+            "VH_ALLOW_EXISTING_REVIEW": "false",
+            "VH_API_KEY_ENV": "OPENAI_API_KEY",
+            "VH_RUNNER_OS": "Linux",
+            "VH_RUNNER_ARCH": "X64",
         }
 
         with tempfile.TemporaryDirectory() as td:
@@ -383,31 +383,31 @@ class ActionAndWorkflowTest(unittest.TestCase):
             res = subprocess.run(["bash", "-c", script], env=ok_env, capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
             out_text = out_file.read_text(encoding="utf-8")
-            self.assertIn("archive=review-guard_0.1.0_linux_amd64.tar.gz", out_text)
+            self.assertIn("archive=vethead_0.1.0_linux_amd64.tar.gz", out_text)
 
             bad_cases = [
-                ("version-v-prefix", {"RG_VERSION": "v0.1.0"}),
-                ("version-injection", {"RG_VERSION": "0.1.0;id"}),
-                ("config-leading-dash", {"RG_CONFIG": "--help"}),
-                ("repo-dotdot", {"RG_REPOSITORY": "example-org/.."}),
-                ("repo-extra-slash", {"RG_REPOSITORY": "a/b/c"}),
-                ("pr-zero", {"RG_PULL_REQUEST": "0"}),
-                ("pr-non-numeric", {"RG_PULL_REQUEST": "42;id"}),
-                ("post-invalid", {"RG_POST": "merge"}),
-                ("reviewer-path", {"RG_REVIEWER": "../bin/sh"}),
-                ("expected-head-short", {"RG_EXPECTED_HEAD": "deadbeef"}),
-                ("focus-too-long", {"RG_FOCUS": "x" * 2001}),
-                ("no-clean-refresh-bad", {"RG_NO_CLEAN_REFRESH": "yes"}),
-                ("allow-existing-bad", {"RG_ALLOW_EXISTING_REVIEW": "yes"}),
-                ("reserved-env-ld", {"RG_API_KEY_ENV": "LD_PRELOAD"}),
-                ("reserved-env-path", {"RG_API_KEY_ENV": "PATH"}),
-                ("reserved-env-gh", {"RG_API_KEY_ENV": "GITHUB_ENV"}),
-                ("reserved-env-proxy", {"RG_API_KEY_ENV": "HTTPS_PROXY"}),
-                ("reserved-env-ssl", {"RG_API_KEY_ENV": "SSL_CERT_FILE"}),
-                ("reserved-env-python", {"RG_API_KEY_ENV": "PYTHONPATH"}),
-                ("reserved-env-temp", {"RG_API_KEY_ENV": "TEMP"}),
-                ("reserved-env-tmp", {"RG_API_KEY_ENV": "TMP"}),
-                ("unsupported-win-arm", {"RG_RUNNER_OS": "Windows", "RG_RUNNER_ARCH": "ARM64"}),
+                ("version-v-prefix", {"VH_VERSION": "v0.1.0"}),
+                ("version-injection", {"VH_VERSION": "0.1.0;id"}),
+                ("config-leading-dash", {"VH_CONFIG": "--help"}),
+                ("repo-dotdot", {"VH_REPOSITORY": "example-org/.."}),
+                ("repo-extra-slash", {"VH_REPOSITORY": "a/b/c"}),
+                ("pr-zero", {"VH_PULL_REQUEST": "0"}),
+                ("pr-non-numeric", {"VH_PULL_REQUEST": "42;id"}),
+                ("post-invalid", {"VH_POST": "merge"}),
+                ("reviewer-path", {"VH_REVIEWER": "../bin/sh"}),
+                ("expected-head-short", {"VH_EXPECTED_HEAD": "deadbeef"}),
+                ("focus-too-long", {"VH_FOCUS": "x" * 2001}),
+                ("no-clean-refresh-bad", {"VH_NO_CLEAN_REFRESH": "yes"}),
+                ("allow-existing-bad", {"VH_ALLOW_EXISTING_REVIEW": "yes"}),
+                ("reserved-env-ld", {"VH_API_KEY_ENV": "LD_PRELOAD"}),
+                ("reserved-env-path", {"VH_API_KEY_ENV": "PATH"}),
+                ("reserved-env-gh", {"VH_API_KEY_ENV": "GITHUB_ENV"}),
+                ("reserved-env-proxy", {"VH_API_KEY_ENV": "HTTPS_PROXY"}),
+                ("reserved-env-ssl", {"VH_API_KEY_ENV": "SSL_CERT_FILE"}),
+                ("reserved-env-python", {"VH_API_KEY_ENV": "PYTHONPATH"}),
+                ("reserved-env-temp", {"VH_API_KEY_ENV": "TEMP"}),
+                ("reserved-env-tmp", {"VH_API_KEY_ENV": "TMP"}),
+                ("unsupported-win-arm", {"VH_RUNNER_OS": "Windows", "VH_RUNNER_ARCH": "ARM64"}),
             ]
             for name, override in bad_cases:
                 with self.subTest(name):

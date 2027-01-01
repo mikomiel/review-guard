@@ -1,9 +1,9 @@
 # Configuration reference
 
-`review-guard` loads strict TOML configuration files validated by
+`vethead` loads strict TOML configuration files validated by
 `internal/config`. Complete synthetic examples live in
-[`examples/review-guard.toml`](../examples/review-guard.toml) and
-[`examples/review-guard-tiered.toml`](../examples/review-guard-tiered.toml).
+[`examples/vethead.toml`](../examples/vethead.toml) and
+[`examples/vethead-tiered.toml`](../examples/vethead-tiered.toml).
 
 ## Parsing and security rules
 
@@ -229,7 +229,7 @@ the `direct` reviewer. See
 Every non-empty reviewer name referenced in `[routing]` must exist in
 `[reviewers]`. Setting both a single tier key and its corresponding `*_chain`
 key simultaneously returns `CONFIG_INVALID`. Chains reject empty, unknown, or
-duplicate entries. When resolving an effective chain, `review-guard` checks
+duplicate entries. When resolving an effective chain, `vethead` checks
 `tier_*_chain`, then the single `tier_*` key, then `[default_reviewer]`.
 
 | Key | Status |
@@ -251,7 +251,7 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 | `step_timeout_seconds` | `min(300, budget_seconds)` | Positive integer, `<= budget_seconds`. Hard per-step timeout (`REVIEWER_TIMEOUT`). |
 | `fallback_margin_seconds` | `min(60, budget_seconds - 1)` | Positive integer, `< budget_seconds`. Minimum remaining budget required before starting a fallback attempt or Stage 2 step. |
 | `timeout_seconds` | `300` | Positive integer. Clamps default `first_progress_timeout_seconds` and `idle_timeout_seconds`. |
-| `first_progress_timeout_seconds` | `min(180, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if no forward progress arrives before deadline. *(Note: `examples/review-guard.toml` explicitly sets `60` while the schema default is `180`.)* |
+| `first_progress_timeout_seconds` | `min(180, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if no forward progress arrives before deadline. *(Note: `examples/vethead.toml` explicitly sets `60` while the schema default is `180`.)* |
 | `idle_timeout_seconds` | `min(120, timeout_seconds)` | Positive integer, `<= timeout_seconds`. Fires `REVIEWER_STALLED` if silent past deadline after first progress. |
 | `allow_fork_reviews` | `false` | When `false`, fork PRs fail closed with `FORK_HEAD`. Deleted/unavailable fork source repos also fail closed with `FORK_HEAD`. |
 | `fork_review_repositories` | `[]` | Optional list of allowed `owner/name` repositories for fork PRs (no spaces, control chars, or `..`). When non-empty, unlisted repos fail closed with `FORK_HEAD`. |
@@ -266,7 +266,7 @@ duplicate entries. When resolving an effective chain, `review-guard` checks
 Optional external HTTP classifier integration. Default is off; runtime HTTP
 and classification failures fail open and never block a review, whereas
 configuration and credential-loading errors refuse before the review starts.
-`review-guard eval` with `@routing` refuses an effective tier mode of
+`vethead eval` with `@routing` refuses an effective tier mode of
 `"escalate_only"` (via `classifier.tier.mode` or legacy `classifier.mode`,
 returning `CONFIG_INVALID`; select explicit `--reviewer`, set
 `classifier.tier.enabled = false`, or use `"off"` or `"shadow"`).

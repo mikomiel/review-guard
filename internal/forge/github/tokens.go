@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // ReviewTokenPermissions returns a fresh copy of the downscoped installation

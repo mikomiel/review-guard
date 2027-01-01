@@ -12,7 +12,7 @@ body:
     id: steps
     attributes:
       label: Minimal reproduction with synthetic data
-      description: Do not include secrets, private paths, or live logs. Report vulnerabilities privately via https://github.com/mikomiel/review-guard/security/advisories/new.
+      description: Do not include secrets, private paths, or live logs. Report vulnerabilities privately via https://github.com/mikomiel/vethead/security/advisories/new.
     validations:
       required: true
   - type: textarea

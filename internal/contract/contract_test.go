@@ -313,7 +313,7 @@ func TestMarshalDeterministicJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalDeterministicJSON(minimal) error = %v", err)
 	}
-	wantMinimal := `{"schema":"review-guard.v1","ok":false,"refusal_code":"CONFIG_INVALID"}`
+	wantMinimal := `{"schema":"vethead.v1","ok":false,"refusal_code":"CONFIG_INVALID"}`
 	if string(gotMinimal) != wantMinimal {
 		t.Fatalf("minimal json = %s, want %s", gotMinimal, wantMinimal)
 	}
@@ -397,7 +397,7 @@ func TestMarshalDeterministicJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalDeterministicJSON(withOutcome) error = %v", err)
 	}
-	if string(gotOutcome) != `{"schema":"review-guard.v1","ok":true,"outcome":"ok"}` {
+	if string(gotOutcome) != `{"schema":"vethead.v1","ok":true,"outcome":"ok"}` {
 		t.Fatalf("withOutcome json = %s", gotOutcome)
 	}
 }

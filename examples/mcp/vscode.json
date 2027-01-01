@@ -3,18 +3,18 @@
     {
       "id": "openai-api-key",
       "type": "promptString",
-      "description": "Reviewer API key (referenced by api_key_env in review-guard.toml)",
+      "description": "Reviewer API key (referenced by api_key_env in vethead.toml)",
       "password": true
     }
   ],
   "servers": {
-    "review-guard": {
+    "vethead": {
       "type": "stdio",
-      "command": "review-guard",
+      "command": "vethead",
       "args": [
         "mcp",
         "--config",
-        "/path/to/review-guard.toml"
+        "/path/to/vethead.toml"
       ],
       "env": {
         "OPENAI_API_KEY": "${input:openai-api-key}"

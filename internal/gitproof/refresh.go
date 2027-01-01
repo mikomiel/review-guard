@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // MaxCleanRefreshMerges bounds the number of base-branch merge commits accepted

@@ -12,12 +12,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 const (
 	// ComparisonSchema identifies the output of a comparison.
-	ComparisonSchema = "review-guard.eval-compare.v1"
+	ComparisonSchema = "vethead.eval-compare.v1"
 
 	// The score is WeightBlocked times the difference in defects_blocked minus
 	// WeightRejected times the difference in clean_rejected.

@@ -17,16 +17,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/mcpserver"
-	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/mcpserver"
+	"github.com/mikomiel/vethead/internal/prompt"
 )
 
 func TestRunPreReviewCLIAndMCP(t *testing.T) {
 	// Help, missing --config, and unknown flag.
 	var out, errBuf bytes.Buffer
-	if code := run(context.Background(), []string{"pre-review", "--help"}, &out, &errBuf); code != contract.ExitOK || !strings.Contains(out.String(), "Usage: review-guard pre-review") {
+	if code := run(context.Background(), []string{"pre-review", "--help"}, &out, &errBuf); code != contract.ExitOK || !strings.Contains(out.String(), "Usage: vethead pre-review") {
 		t.Fatalf("--help: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 	out.Reset()
@@ -72,7 +72,7 @@ func TestRunPreReviewCLIAndMCP(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("RG_PREREVIEW_TEST_KEY", "synthetic-prereview-key")
+	t.Setenv("VH_PREREVIEW_TEST_KEY", "synthetic-prereview-key")
 	writeCfg := func(allowedRoot, scanLine string) string {
 		p := filepath.Join(t.TempDir(), "config.toml")
 		body := fmt.Sprintf(`[forge.github]
@@ -86,7 +86,7 @@ kind = "direct"
 api_family = "openai"
 base_url = %q
 model = "gpt-test"
-api_key_env = "RG_PREREVIEW_TEST_KEY"
+api_key_env = "VH_PREREVIEW_TEST_KEY"
 
 [routing]
 tier_ordinary_chain = ["fast"]

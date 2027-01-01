@@ -20,7 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 // Default snapshot resource limits.
@@ -197,7 +197,7 @@ func Build(ctx context.Context, opts BuildOptions) (*Snapshot, error) {
 		changedPaths = []string{}
 	}
 
-	dir, err := os.MkdirTemp(opts.TempBaseDir, "review-guard-snapshot-*")
+	dir, err := os.MkdirTemp(opts.TempBaseDir, "vethead-snapshot-*")
 	if err != nil {
 		return nil, fmt.Errorf("create snapshot dir: %w", err)
 	}

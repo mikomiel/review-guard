@@ -1,5 +1,5 @@
 [repository]
-name = "mikomiel/review-guard"
+name = "mikomiel/vethead"
 base_branch = "main"
 forge = "github"
 
@@ -21,7 +21,7 @@ human_approval_below = "write"
 
 [paths]
 # Allowlist for automatic merge after green checks and exact-head App approval.
-# Everything else requires a maintainer merge, including cmd/review-guard/**,
+# Everything else requires a maintainer merge, including cmd/vethead/**,
 # internal/**, scripts/**, .github/**, action.yml, Containerfile, go.mod,
 # go.sum, AGENTS.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE,
 # and release-please*.
@@ -31,7 +31,7 @@ ordinary = [
     "docs/*.md",
     "examples/*.toml",
     "examples/*.json",
-    "skills/review-guard/SKILL.md",
+    "skills/vethead/SKILL.md",
 ]
 dependency_update_exemption = false
 

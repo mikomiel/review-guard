@@ -3,7 +3,7 @@ package privfile_test
 import (
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/receipt/privfile"
+	"github.com/mikomiel/vethead/internal/receipt/privfile"
 )
 
 func TestKeyKeepsPartBoundaries(t *testing.T) {

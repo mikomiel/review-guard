@@ -14,16 +14,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/mikomiel/review-guard/internal/buildinfo"
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/engine"
-	"github.com/mikomiel/review-guard/internal/forge"
-	"github.com/mikomiel/review-guard/internal/forge/github"
-	"github.com/mikomiel/review-guard/internal/gitproof"
-	"github.com/mikomiel/review-guard/internal/mcpserver"
-	"github.com/mikomiel/review-guard/internal/prompt"
-	"github.com/mikomiel/review-guard/internal/verdict"
+	"github.com/mikomiel/vethead/internal/buildinfo"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/engine"
+	"github.com/mikomiel/vethead/internal/forge"
+	"github.com/mikomiel/vethead/internal/forge/github"
+	"github.com/mikomiel/vethead/internal/gitproof"
+	"github.com/mikomiel/vethead/internal/mcpserver"
+	"github.com/mikomiel/vethead/internal/prompt"
+	"github.com/mikomiel/vethead/internal/verdict"
 )
 
 func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {

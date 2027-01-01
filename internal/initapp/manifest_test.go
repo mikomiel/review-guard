@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func TestBuildManifestDefaults(t *testing.T) {
@@ -15,11 +15,11 @@ func TestBuildManifestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildManifest defaults: %v", err)
 	}
-	if m.Name != "review-guard" {
-		t.Fatalf("name = %q, want review-guard", m.Name)
+	if m.Name != "vethead" {
+		t.Fatalf("name = %q, want vethead", m.Name)
 	}
-	if m.URL != "https://example.test/review-guard" {
-		t.Fatalf("url = %q, want https://example.test/review-guard", m.URL)
+	if m.URL != "https://example.test/vethead" {
+		t.Fatalf("url = %q, want https://example.test/vethead", m.URL)
 	}
 	if m.Public {
 		t.Fatalf("public = true, want false")
@@ -52,7 +52,7 @@ func TestBuildManifestDefaults(t *testing.T) {
 	if !bytes.Equal(gotJSON, gotJSON2) {
 		t.Fatalf("manifest JSON not deterministic:\n%s\nvs\n%s", gotJSON, gotJSON2)
 	}
-	wantJSON := `{"name":"review-guard","url":"https://example.test/review-guard","public":false,"hook_attributes":{"url":"","active":false},"default_permissions":{"checks":"read","contents":"read","issues":"write","metadata":"read","pull_requests":"write"},"default_events":[]}`
+	wantJSON := `{"name":"vethead","url":"https://example.test/vethead","public":false,"hook_attributes":{"url":"","active":false},"default_permissions":{"checks":"read","contents":"read","issues":"write","metadata":"read","pull_requests":"write"},"default_events":[]}`
 	if string(gotJSON) != wantJSON {
 		t.Fatalf("manifest JSON =\n%s\nwant:\n%s", gotJSON, wantJSON)
 	}
@@ -112,13 +112,13 @@ func TestBuildManifestValidationErrors(t *testing.T) {
 		opts Options
 	}{
 		{"name-too-long", Options{Name: strings.Repeat("a", 35)}},
-		{"name-leading-space", Options{Name: " review-guard"}},
-		{"name-trailing-space", Options{Name: "review-guard "}},
+		{"name-leading-space", Options{Name: " vethead"}},
+		{"name-trailing-space", Options{Name: "vethead "}},
 		{"name-control-char", Options{Name: "review\nguard"}},
 		{"name-nul", Options{Name: "review\x00guard"}},
 		{"name-invalid-utf8", Options{Name: "bad\xffname"}},
 		{"description-control", Options{Description: "line1\nline2"}},
-		{"url-http", Options{URL: "http://example.test/review-guard"}},
+		{"url-http", Options{URL: "http://example.test/vethead"}},
 		{"url-loopback-http", Options{URL: "http://127.0.0.1:8080"}},
 		{"url-userinfo", Options{URL: "https://user:pass@example.test"}},
 		{"url-fragment", Options{URL: "https://example.test#frag"}},
@@ -179,7 +179,7 @@ func TestInstructionsDefaultWebhooksDisabled(t *testing.T) {
 	if ins == "" {
 		t.Fatalf("Instructions returned empty string")
 	}
-	for _, want := range []string{"review-guard", "Webhooks are disabled", "contents: read", "pull_requests: write", "issues: write", "metadata: read", "checks: read", "example-org/example-repo"} {
+	for _, want := range []string{"vethead", "Webhooks are disabled", "contents: read", "pull_requests: write", "issues: write", "metadata: read", "checks: read", "example-org/example-repo"} {
 		if !strings.Contains(ins, want) {
 			t.Fatalf("Instructions missing %q:\n%s", want, ins)
 		}

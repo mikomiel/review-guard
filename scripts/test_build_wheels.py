@@ -36,7 +36,7 @@ class BuildWheelsTest(unittest.TestCase):
             "[Mail](mailto:a@example.test)"
         )
         got = build_wheels.description(readme, "0.13.0")
-        base = "https://github.com/mikomiel/review-guard/blob/v0.13.0"
+        base = "https://github.com/mikomiel/vethead/blob/v0.13.0"
         self.assertEqual(
             got,
             f"[CLI]({base}/docs/cli.md) "
@@ -65,9 +65,9 @@ class BuildWheelsTest(unittest.TestCase):
             )
             with zipfile.ZipFile(whl) as zf:
                 names = set(zf.namelist())
-            self.assertIn("review_guard/bin/review-guard.exe", names)
-            self.assertNotIn("review_guard/bin/review-guard", names)
-            self.assertNotIn("review_guard-0.13.0.data/scripts/review-guard.exe", names)
+            self.assertIn("vethead/bin/vethead.exe", names)
+            self.assertNotIn("vethead/bin/vethead", names)
+            self.assertNotIn("vethead-0.13.0.data/scripts/vethead.exe", names)
 
     def test_wheel_is_deterministic_and_valid(self) -> None:
         licenses = {
@@ -85,15 +85,15 @@ class BuildWheelsTest(unittest.TestCase):
             whl_b = build_wheels.wheel(out_b, "0.13.0", platform, b"binary", licenses, readme, 100)
             self.assertEqual(whl_a.read_bytes(), whl_b.read_bytes())
 
-            info = "review_guard-0.13.0.dist-info"
-            binary = "review_guard/bin/review-guard"
-            launcher = "review_guard/__init__.py"
+            info = "vethead-0.13.0.dist-info"
+            binary = "vethead/bin/vethead"
+            launcher = "vethead/__init__.py"
             with zipfile.ZipFile(whl_a) as zf:
                 bin_info = zf.getinfo(binary)
                 self.assertEqual(bin_info.create_system, 3)
                 self.assertEqual(bin_info.external_attr >> 16, 0o100755)
                 self.assertEqual(bin_info.date_time, (1980, 1, 1, 0, 0, 0))
-                self.assertNotIn("review_guard-0.13.0.data/scripts/review-guard", zf.namelist())
+                self.assertNotIn("vethead-0.13.0.data/scripts/vethead", zf.namelist())
 
                 launcher_src = zf.read(launcher).decode()
                 compile(launcher_src, launcher, "exec")
@@ -101,14 +101,14 @@ class BuildWheelsTest(unittest.TestCase):
                 self.assertEqual(zf.getinfo(launcher).external_attr >> 16, 0o100644)
 
                 entry_points = zf.read(f"{info}/entry_points.txt").decode()
-                self.assertEqual(entry_points, "[console_scripts]\nreview-guard = review_guard:main\n")
+                self.assertEqual(entry_points, "[console_scripts]\nvethead = vethead:main\n")
                 self.assertEqual(zf.getinfo(f"{info}/entry_points.txt").external_attr >> 16, 0o100644)
 
                 meta = zf.read(f"{info}/METADATA").decode()
-                self.assertIn("Name: review-guard\n", meta)
+                self.assertIn("Name: vethead\n", meta)
                 self.assertIn("Version: 0.13.0\n", meta)
                 self.assertIn("License-Expression: Apache-2.0 AND BSD-3-Clause AND MIT\n", meta)
-                self.assertIn("https://github.com/mikomiel/review-guard/blob/v0.13.0/docs/cli.md", meta)
+                self.assertIn("https://github.com/mikomiel/vethead/blob/v0.13.0/docs/cli.md", meta)
 
                 wheel_txt = zf.read(f"{info}/WHEEL").decode()
                 self.assertIn("Tag: py3-none-manylinux_2_17_x86_64\n", wheel_txt)
@@ -134,11 +134,11 @@ class BuildWheelsTest(unittest.TestCase):
         harness = (
             "import importlib.util, sys\n"
             "launcher_path, *args = sys.argv[1:]\n"
-            'spec = importlib.util.spec_from_file_location("review_guard", launcher_path)\n'
+            'spec = importlib.util.spec_from_file_location("vethead", launcher_path)\n'
             "assert spec and spec.loader\n"
             "mod = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(mod)\n"
-            'sys.argv = ["review-guard", *args]\n'
+            'sys.argv = ["vethead", *args]\n'
             "mod.main()\n"
         )
 
@@ -159,16 +159,16 @@ class BuildWheelsTest(unittest.TestCase):
                 "",
                 0,
             )
-            pkg = root / "site" / "review_guard"
+            pkg = root / "site" / "vethead"
             pkg.mkdir(parents=True)
             launcher = pkg / "__init__.py"
             with zipfile.ZipFile(whl) as zf:
-                launcher.write_bytes(zf.read("review_guard/__init__.py"))
+                launcher.write_bytes(zf.read("vethead/__init__.py"))
 
             cwd = root / "cwd"
             cwd.mkdir()
-            write_fake(cwd / "review-guard", 'printf "cwd-trap\\n"\nexit 99\n')
-            write_fake(cwd / "bin" / "review-guard", 'printf "cwd-bin-trap\\n"\nexit 98\n')
+            write_fake(cwd / "vethead", 'printf "cwd-trap\\n"\nexit 99\n')
+            write_fake(cwd / "bin" / "vethead", 'printf "cwd-bin-trap\\n"\nexit 98\n')
 
             def run_launcher(*args: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
@@ -183,11 +183,11 @@ class BuildWheelsTest(unittest.TestCase):
             res = run_launcher("--version")
             self.assertEqual(res.returncode, 1)
             self.assertEqual(res.stdout, "")
-            self.assertIn("review-guard: review-guard executable not found", res.stderr)
+            self.assertIn("vethead: vethead executable not found", res.stderr)
 
             # (b) Bundled binary resolves relative to package dir, ignores CWD, forwards args/exit.
             write_fake(
-                pkg / "bin" / "review-guard",
+                pkg / "bin" / "vethead",
                 'printf "bundled\\n"\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\nexit 42\n',
             )
             res = run_launcher("--flag", "hello world")

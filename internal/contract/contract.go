@@ -1,5 +1,5 @@
 // Package contract defines exit codes, closed refusal codes, structured
-// review result types, and deterministic JSON encoding for review-guard.
+// review result types, and deterministic JSON encoding for vethead.
 package contract
 
 import (
@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Exit codes returned by the review-guard CLI.
+// Exit codes returned by the vethead CLI.
 const (
 	ExitOK         = 0
 	ExitUnexpected = 1
@@ -18,7 +18,7 @@ const (
 )
 
 // SchemaVersion identifies the structured ReviewResult JSON schema.
-const SchemaVersion = "review-guard.v1"
+const SchemaVersion = "vethead.v1"
 
 // RefusalCode is a closed enum describing a structured refusal.
 type RefusalCode string
@@ -422,7 +422,7 @@ type PromptInfo struct {
 	Addons  []string `json:"addons,omitzero"` // names of the addons in the prompt
 }
 
-// ReviewResult is the top-level structured output for a review-guard run.
+// ReviewResult is the top-level structured output for a vethead run.
 type ReviewResult struct {
 	Schema           string              `json:"schema"`
 	OK               bool                `json:"ok"`

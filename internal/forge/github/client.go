@@ -25,9 +25,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mikomiel/review-guard/internal/config"
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/forge"
+	"github.com/mikomiel/vethead/internal/config"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/forge"
 )
 
 const (
@@ -40,7 +40,7 @@ const (
 	defaultPageSize          = 100
 	defaultMaxPages          = 10
 	githubAPIVersion         = "2022-11-28"
-	userAgentHeader          = "review-guard/1"
+	userAgentHeader          = "vethead/1"
 )
 
 var (

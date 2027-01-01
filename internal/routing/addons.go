@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mikomiel/review-guard/internal/prompt"
+	"github.com/mikomiel/vethead/internal/prompt"
 )
 
 // SelectAddons returns the addons of p that apply to a change, in the order of

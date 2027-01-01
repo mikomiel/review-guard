@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mikomiel/review-guard/internal/contract"
+	"github.com/mikomiel/vethead/internal/contract"
 )
 
 func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
@@ -90,7 +90,7 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 									"author":            map[string]string{"login": "contrib"},
 									"labels": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false},
-										"nodes":    []map[string]string{{"name": "review-guard"}},
+										"nodes":    []map[string]string{{"name": "vethead"}},
 									},
 									"timelineItems": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
@@ -99,13 +99,13 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T10:00:00Z",
 												"actor":      map[string]string{"login": "untrusted"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 											{
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T11:00:00Z",
 												"actor":      map[string]string{"login": "maintainer"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 										},
 									},
@@ -116,7 +116,7 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 												"databaseId":  5,
 												"id":          "PRR_5",
 												"state":       "APPROVED",
-												"body":        "<!-- review-guard:" + strings.Repeat("c", 40) + " -->",
+												"body":        "<!-- vethead:" + strings.Repeat("c", 40) + " -->",
 												"submittedAt": "2026-01-01T09:00:00Z",
 												"author":      map[string]string{"login": "my-reviewer[bot]"},
 											},
@@ -135,7 +135,7 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 					},
 				},
 			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/repos/example-org/repo-a/issues/10/labels/review-guard":
+		case r.Method == http.MethodDelete && r.URL.Path == "/repos/example-org/repo-a/issues/10/labels/vethead":
 			sawDelete.Store(true)
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -147,7 +147,7 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 
 	_, _, pkcs8 := getTestRSAKey(t)
 	client := newTestClientWithKeyFile(t, srv.URL, pkcs8)
-	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a", "example-org/repo-b"}, "review-guard")
+	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a", "example-org/repo-b"}, "vethead")
 	if err != nil {
 		t.Fatalf("ListPolledPullRequests: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestListPolledPullRequestsBatchedAndActorProvenance(t *testing.T) {
 		t.Fatalf("unexpected own review state: %+v", pr)
 	}
 
-	if err := client.RemoveLabel(context.Background(), "example-org/repo-a", 10, "review-guard"); err != nil {
+	if err := client.RemoveLabel(context.Background(), "example-org/repo-a", 10, "vethead"); err != nil {
 		t.Fatalf("RemoveLabel: %v", err)
 	}
 	if !sawDelete.Load() {
@@ -203,7 +203,7 @@ func TestListPolledPullRequestsMergeabilityVariants(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	prs, err := newTestClientWithKeyFile(t, srv.URL, pkcs8).ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	prs, err := newTestClientWithKeyFile(t, srv.URL, pkcs8).ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "vethead")
 	if err != nil || len(prs) != 3 {
 		t.Fatalf("prs=%d err=%v, want 3", len(prs), err)
 	}
@@ -230,9 +230,9 @@ func TestListPolledPullRequestsLabelActorsAndWatchState(t *testing.T) {
 				Query string `json:"query"`
 			}
 			_ = json.UnmarshalRead(r.Body, &req)
-			labels := []map[string]string{{"name": "review-guard"}, {"name": "pr-guard:hold"}, {"name": "tied"}, {"name": "badts"}}
+			labels := []map[string]string{{"name": "vethead"}, {"name": "pr-guard:hold"}, {"name": "tied"}, {"name": "badts"}}
 			events := []map[string]any{
-				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T10:00:00Z", "actor": map[string]string{"login": "maintainer"}, "label": map[string]string{"name": "review-guard"}},
+				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T10:00:00Z", "actor": map[string]string{"login": "maintainer"}, "label": map[string]string{"name": "vethead"}},
 				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T11:00:00Z", "actor": map[string]string{"login": "lead"}, "label": map[string]string{"name": "pr-guard:hold"}},
 				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T12:00:00Z", "actor": map[string]string{"login": "a"}, "label": map[string]string{"name": "tied"}},
 				{"__typename": "LabeledEvent", "createdAt": "2026-01-01T12:00:00Z", "actor": map[string]string{"login": "b"}, "label": map[string]string{"name": "tied"}},
@@ -261,11 +261,11 @@ func TestListPolledPullRequestsLabelActorsAndWatchState(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	c := newTestClientWithKeyFile(t, srv.URL, pkcs8)
-	prs, err := c.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	prs, err := c.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "vethead")
 	if err != nil || len(prs) != 1 {
 		t.Fatalf("prs=%d err=%v", len(prs), err)
 	}
-	if a := prs[0].LabelActors; a["review-guard"] != "maintainer" || a["pr-guard:hold"] != "lead" || a["tied"] != "" || a["badts"] != "" {
+	if a := prs[0].LabelActors; a["vethead"] != "maintainer" || a["pr-guard:hold"] != "lead" || a["tied"] != "" || a["badts"] != "" {
 		t.Fatalf("unexpected LabelActors: %+v", a)
 	}
 	st, err := c.GetPullRequestWatchState(context.Background(), "example-org/repo-a", 7)
@@ -413,7 +413,7 @@ func TestListPolledPullRequestsTruncationFailsClosed(t *testing.T) {
 
 			_, _, pkcs8 := getTestRSAKey(t)
 			client := newTestClientWithKeyFile(t, srv.URL, pkcs8)
-			_, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+			_, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "vethead")
 			ref, ok := errors.AsType[*contract.RefusalError](err)
 			if !ok || ref.Code != contract.RefusalHistoryUnreadable {
 				t.Fatalf("got err=%v, want %s", err, contract.RefusalHistoryUnreadable)
@@ -461,7 +461,7 @@ func TestListPolledPullRequestsInvalidTimestampFailsClosedActor(t *testing.T) {
 								"state":  "OPEN",
 								"labels": map[string]any{
 									"pageInfo": map[string]bool{"hasNextPage": false},
-									"nodes":    []map[string]string{{"name": "review-guard"}},
+									"nodes":    []map[string]string{{"name": "vethead"}},
 								},
 								"timelineItems": map[string]any{
 									"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
@@ -469,7 +469,7 @@ func TestListPolledPullRequestsInvalidTimestampFailsClosedActor(t *testing.T) {
 										"__typename": "LabeledEvent",
 										"createdAt":  "not-a-timestamp",
 										"actor":      map[string]string{"login": "maintainer"},
-										"label":      map[string]string{"name": "review-guard"},
+										"label":      map[string]string{"name": "vethead"},
 									}},
 								},
 								"reviews": map[string]any{
@@ -489,7 +489,7 @@ func TestListPolledPullRequestsInvalidTimestampFailsClosedActor(t *testing.T) {
 
 	_, _, pkcs8 := getTestRSAKey(t)
 	client := newTestClientWithKeyFile(t, srv.URL, pkcs8)
-	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "vethead")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -538,7 +538,7 @@ func TestListPolledPullRequestsEqualTimestampTieFailsClosedActor(t *testing.T) {
 									"state":  "OPEN",
 									"labels": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false},
-										"nodes":    []map[string]string{{"name": "review-guard"}},
+										"nodes":    []map[string]string{{"name": "vethead"}},
 									},
 									"timelineItems": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
@@ -547,13 +547,13 @@ func TestListPolledPullRequestsEqualTimestampTieFailsClosedActor(t *testing.T) {
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T10:00:00Z",
 												"actor":      map[string]string{"login": "untrusted"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 											{
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T12:00:00+02:00",
 												"actor":      map[string]string{"login": "maintainer"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 										},
 									},
@@ -567,7 +567,7 @@ func TestListPolledPullRequestsEqualTimestampTieFailsClosedActor(t *testing.T) {
 									"state":  "OPEN",
 									"labels": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false},
-										"nodes":    []map[string]string{{"name": "review-guard"}},
+										"nodes":    []map[string]string{{"name": "vethead"}},
 									},
 									"timelineItems": map[string]any{
 										"pageInfo": map[string]bool{"hasNextPage": false, "hasPreviousPage": false},
@@ -576,19 +576,19 @@ func TestListPolledPullRequestsEqualTimestampTieFailsClosedActor(t *testing.T) {
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T10:00:00Z",
 												"actor":      map[string]string{"login": "untrusted"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 											{
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T12:00:00+02:00",
 												"actor":      map[string]string{"login": "other"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 											{
 												"__typename": "LabeledEvent",
 												"createdAt":  "2026-01-01T10:01:00Z",
 												"actor":      map[string]string{"login": "maintainer"},
-												"label":      map[string]string{"name": "review-guard"},
+												"label":      map[string]string{"name": "vethead"},
 											},
 										},
 									},
@@ -610,7 +610,7 @@ func TestListPolledPullRequestsEqualTimestampTieFailsClosedActor(t *testing.T) {
 
 	_, _, pkcs8 := getTestRSAKey(t)
 	client := newTestClientWithKeyFile(t, srv.URL, pkcs8)
-	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "review-guard")
+	prs, err := client.ListPolledPullRequests(context.Background(), []string{"example-org/repo-a"}, "vethead")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

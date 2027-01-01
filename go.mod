@@ -1,4 +1,4 @@
-module github.com/mikomiel/review-guard
+module github.com/mikomiel/vethead
 
 go 1.27.5
 

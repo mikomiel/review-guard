@@ -10,8 +10,8 @@ RUN go mod download
 COPY . .
 RUN git config --global --add safe.directory /src && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath \
-      -ldflags "-s -w -X github.com/mikomiel/review-guard/internal/buildinfo.versionOverride=${VERSION}" \
-      -o /out/review-guard ./cmd/review-guard
+      -ldflags "-s -w -X github.com/mikomiel/vethead/internal/buildinfo.versionOverride=${VERSION}" \
+      -o /out/vethead ./cmd/vethead
 
 FROM docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS git-rootfs
 RUN set -eu; \
@@ -50,17 +50,17 @@ RUN set -eu; \
     done
 
 FROM scratch
-LABEL org.opencontainers.image.title="review-guard" \
+LABEL org.opencontainers.image.title="vethead" \
       org.opencontainers.image.description="Confined, exact-head code review evidence CLI, MCP server, poller, and webhook server." \
-      org.opencontainers.image.source="https://github.com/mikomiel/review-guard" \
+      org.opencontainers.image.source="https://github.com/mikomiel/vethead" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=git-rootfs /rootfs /
 COPY --from=build /src/LICENSE /licenses/LICENSE
-COPY --from=build /out/review-guard /usr/local/bin/review-guard
+COPY --from=build /out/vethead /usr/local/bin/vethead
 ENV PATH="/usr/local/bin:/usr/bin" \
     SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt" \
     TMPDIR="/tmp" \
     HOME="/tmp"
 EXPOSE 8080
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/review-guard"]
+ENTRYPOINT ["/usr/local/bin/vethead"]

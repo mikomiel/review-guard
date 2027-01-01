@@ -21,8 +21,8 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/mikomiel/review-guard/internal/contract"
-	"github.com/mikomiel/review-guard/internal/reviewer"
+	"github.com/mikomiel/vethead/internal/contract"
+	"github.com/mikomiel/vethead/internal/reviewer"
 )
 
 const (
