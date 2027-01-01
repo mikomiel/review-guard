@@ -18,6 +18,49 @@ var (
 	basicRegex      = regexp.MustCompile(`(?i)\b(basic\s+)[A-Za-z0-9+/=]{8,}`)
 )
 
+const (
+	minRedactedSecretLen   = 8
+	minSecretDistinctRunes = 4
+)
+
+func isScrubbableSecret(secret string) bool {
+	trimmed := strings.TrimSpace(secret)
+	if len(trimmed) < minRedactedSecretLen {
+		return false
+	}
+	var seen [minSecretDistinctRunes]rune
+	distinct := 0
+	for _, r := range trimmed {
+		dup := false
+		for i := range distinct {
+			if seen[i] == r {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[distinct] = r
+		distinct++
+		if distinct >= minSecretDistinctRunes {
+			return true
+		}
+	}
+	return false
+}
+
+func filterScrubbableSecrets(secrets []string) []string {
+	var out []string
+	for _, secret := range secrets {
+		if !isScrubbableSecret(secret) {
+			continue
+		}
+		out = append(out, secret)
+	}
+	return out
+}
+
 func scrub(s string, secrets []string) string {
 	if s == "" {
 		return ""
@@ -28,7 +71,7 @@ func scrub(s string, secrets []string) string {
 	out = pemBlockRegex.ReplaceAllString(out, "[redacted-pem]")
 	out = pemOpenRegex.ReplaceAllString(out, "[redacted-pem]")
 	for _, secret := range secrets {
-		if secret == "" {
+		if !isScrubbableSecret(secret) {
 			continue
 		}
 		out = strings.ReplaceAll(out, secret, "[redacted]")

@@ -5,6 +5,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -271,7 +272,7 @@ func New(opts Options, deps Deps) (*Server, error) {
 		allowedReviewers: allowed,
 		maxFocusBytes:    maxFocus,
 		logger:           logger,
-		secrets:          slices.Clone(opts.Secrets),
+		secrets:          filterScrubbableSecrets(opts.Secrets),
 	}
 
 	impl := &mcp.Implementation{
@@ -653,7 +654,34 @@ func (s *Server) handlePreReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	res, err := s.deps.PreReview(ctx, in)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, PreReviewOutput{}, contract.NewRefusal(contract.RefusalCancelled, "request cancelled")
+			cancelErr := contract.NewRefusal(contract.RefusalCancelled, "request cancelled")
+			if res == nil {
+				return nil, PreReviewOutput{}, cancelErr
+			}
+			err = cancelErr
+		}
+		if res != nil {
+			out := s.normalizePreReviewOutput(res)
+			out.OK = false
+			if ref, ok := errors.AsType[*contract.RefusalError](err); ok {
+				if out.RefusalCode == "" {
+					out.RefusalCode = ref.Code
+				}
+				if out.RefusalDetail == "" {
+					out.RefusalDetail = scrub(ref.Detail, s.secrets)
+				}
+			} else if out.RefusalDetail == "" {
+				out.RefusalDetail = scrub(err.Error(), s.secrets)
+			}
+			if !contract.IsValidOutcome(out.Outcome) || out.Outcome == contract.OutcomeOK {
+				out.Outcome = contract.OutcomeFor(nil, err)
+			}
+			errRes := s.errorResult(err, false)
+			if data, merr := contract.MarshalDeterministicJSON(out); merr == nil {
+				errRes.StructuredContent = json.RawMessage(data)
+				errRes.Content = append(errRes.Content, &mcp.TextContent{Text: string(data)})
+			}
+			return errRes, out, nil
 		}
 		return nil, PreReviewOutput{}, err
 	}

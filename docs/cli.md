@@ -155,13 +155,13 @@ Emits a `review-guard.v1` `ReviewResult` JSON object on `stdout` on both success
 Inspects and reviews a local Git worktree without contacting any forge or mutating the worktree. Requires `[pre_review] allowed_roots` in the configuration; paths outside `allowed_roots` fail closed. Local pre-review never skips pull-request review stages.
 
 ```text
-Usage: review-guard pre-review --config PATH --dir PATH [options]
+Usage: review-guard pre-review --config PATH [--dir PATH] [options]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | required | Path to the TOML configuration file (must configure `[pre_review] allowed_roots`). |
-| `--dir PATH` | required | Local Git worktree path inside configured `pre_review.allowed_roots`. |
+| `--dir PATH` | `.` | Local Git worktree path inside configured `pre_review.allowed_roots` (optional; defaults to current directory). |
 | `--base-ref REF` | `""` | Optional base branch or commit ref for the diff. |
 | `--repository OWNER/NAME` | `""` | Optional repository label in `OWNER/NAME` form. |
 | `--reviewer NAME` | `""` | Optional configured reviewer name from `cfg.Reviewers`. |

@@ -702,3 +702,150 @@ func firstText(t *testing.T, res *mcp.CallToolResult) string {
 	}
 	return tc.Text
 }
+
+func TestLowEntropySecretFilterAndPartialPreReviewError(t *testing.T) {
+	const realSecret = "example-prereview-secret-88"
+	const sampleText = "candidate.diff dummy aaaaaaaa 00000000 " + realSecret
+	absWorkdir := filepath.Join(t.TempDir(), "worktree")
+
+	deps := baseDeps()
+	deps.Review = func(_ context.Context, req ReviewInput) (*contract.ReviewResult, error) {
+		return &contract.ReviewResult{
+			Schema:        contract.SchemaVersion,
+			OK:            true,
+			Repository:    req.Repository,
+			PullRequest:   req.PullRequest,
+			ChangedPaths:  []string{"candidate.diff"},
+			RefusalDetail: sampleText,
+		}, nil
+	}
+	deps.Status = func(_ context.Context, req StatusInput) (*StatusOutput, error) {
+		return &StatusOutput{
+			Repository:         req.Repository,
+			PullRequest:        req.PullRequest,
+			State:              "open",
+			BaseSHA:            strings.Repeat("a", 40),
+			HeadSHA:            strings.Repeat("b", 40),
+			Author:             "octocat",
+			ReviewerIdentity:   "my-reviewer[bot]",
+			ExternalVeto:       true,
+			ExternalVetoReason: sampleText,
+		}, nil
+	}
+	deps.PreReview = func(_ context.Context, req PreReviewInput) (*PreReviewOutput, error) {
+		if req.Focus == "partial-error" {
+			return &PreReviewOutput{
+				OK:           true,
+				Outcome:      contract.OutcomeOK,
+				ChangedPaths: []string{"candidate.diff"},
+				SecretScan:   &prereview.SecretScanResult{Ran: true, Passed: false, ExitCode: 1, Summary: "hit " + sampleText},
+				Usage:        &contract.Usage{InputTokens: 42},
+			}, contract.NewRefusal(contract.RefusalSecretScanFailed, "scan failed "+sampleText)
+		}
+		return &PreReviewOutput{
+			OK:            true,
+			ChangedPaths:  []string{"candidate.diff"},
+			RefusalDetail: sampleText,
+			Verdict: &contract.Verdict{
+				Verdict:      contract.VerdictApprove,
+				VerdictBasis: sampleText,
+				Findings: []contract.Finding{{
+					Severity:   contract.SeverityOptional,
+					Path:       "candidate.diff",
+					Summary:    "a dummy note",
+					Detail:     "aaaaaaaa",
+					Suggestion: "00000000 " + realSecret,
+				}},
+			},
+		}, nil
+	}
+
+	session, cleanup := connectInMemory(t, Options{
+		Secrets: []string{"a", "dummy", "aaaaaaaa", "00000000", realSecret},
+	}, deps)
+	defer cleanup()
+	ctx := context.Background()
+
+	assertFiltered := func(label, raw string) {
+		t.Helper()
+		for _, keep := range []string{"candidate.diff", "dummy", "aaaaaaaa", "00000000"} {
+			if !strings.Contains(raw, keep) {
+				t.Fatalf("%s corrupted placeholder %q: %s", label, keep, raw)
+			}
+		}
+		if strings.Contains(raw, realSecret) {
+			t.Fatalf("%s leaked real secret: %s", label, raw)
+		}
+		if !strings.Contains(raw, "[redacted]") {
+			t.Fatalf("%s missing [redacted] marker: %s", label, raw)
+		}
+	}
+
+	// (a) Placeholders are not redacted; real secret is redacted across all 3 tools.
+	rRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "review_pr",
+		Arguments: map[string]any{"repository": "example-org/example-repo", "pull_request": 1},
+	})
+	if err != nil || rRes.IsError {
+		t.Fatalf("review_pr failed: err=%v res=%+v", err, rRes)
+	}
+	rJSON, err := json.Marshal(rRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal review_pr: %v", err)
+	}
+	assertFiltered("review_pr", string(rJSON))
+
+	sRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "review_status",
+		Arguments: map[string]any{"repository": "example-org/example-repo", "pull_request": 1},
+	})
+	if err != nil || sRes.IsError {
+		t.Fatalf("review_status failed: err=%v res=%+v", err, sRes)
+	}
+	sJSON, err := json.Marshal(sRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal review_status: %v", err)
+	}
+	assertFiltered("review_status", string(sJSON))
+
+	pRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "pre_review",
+		Arguments: map[string]any{"workdir": absWorkdir},
+	})
+	if err != nil || pRes.IsError {
+		t.Fatalf("pre_review failed: err=%v res=%+v", err, pRes)
+	}
+	pJSON, err := json.Marshal(pRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal pre_review: %v", err)
+	}
+	assertFiltered("pre_review", string(pJSON))
+
+	// (b) Partial pre_review output survives SECRET_SCAN_FAILED error with IsError=true and redaction.
+	errRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "pre_review",
+		Arguments: map[string]any{"workdir": absWorkdir, "focus": "partial-error"},
+	})
+	if err != nil {
+		t.Fatalf("pre_review partial-error protocol error: %v", err)
+	}
+	if !errRes.IsError || errRes.Meta[OutcomeMetaKey] != string(contract.OutcomeRefused) {
+		t.Fatalf("partial-error unexpected flags: isError=%v meta=%+v", errRes.IsError, errRes.Meta)
+	}
+	errText := firstText(t, errRes)
+	if !strings.Contains(errText, "SECRET_SCAN_FAILED") {
+		t.Fatalf("partial-error text missing SECRET_SCAN_FAILED: %q", errText)
+	}
+	assertFiltered("pre_review partial text", errText)
+	partJSON, err := json.Marshal(errRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal partial pre_review: %v", err)
+	}
+	partStr := string(partJSON)
+	for _, want := range []string{`"ok":false`, `"outcome":"refused"`, `"refusal_code":"SECRET_SCAN_FAILED"`, `"input_tokens":42`, `"untracked_paths":[]`, `"fallback_attempts":[]`, `"files_read":[]`} {
+		if !strings.Contains(partStr, want) {
+			t.Fatalf("partial pre_review missing %s: %s", want, partStr)
+		}
+	}
+	assertFiltered("pre_review partial structured", partStr)
+}
