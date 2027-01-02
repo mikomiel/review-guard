@@ -109,6 +109,10 @@ Everything else requires a human maintainer merge, including
 `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `LICENSE`,
 `release-please*`, every release PR, and every PR from a fork.
 
+If a pull request receives review feedback or a follow-up question and there is
+no reply within 48 hours, the maintainer may take over the task to finish it in
+a fresh pull request (crediting you) and close the stalled pull request.
+
 ## Releases
 
 Release Please collects Conventional Commit titles on `main` into one release
